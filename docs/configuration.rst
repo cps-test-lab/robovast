@@ -1242,7 +1242,10 @@ simulation
 
 Simulation backend passed to scenario-execution as ``--simulation``, in either form it accepts: an
 importable ``module:Class``, or a Python file in the container (``/config/<path>`` for a file
-staged with ``run_files``), whose single class is taken when no ``:Class`` names one. Required by scenarios that use ``wait_for_simulation_end()`` (e.g. MagBotSim); omit it for ROS/Gazebo scenarios that bring their own simulation.
+staged with ``run_files``), whose single class is taken when no ``:Class`` names one. Set it
+when scenario-execution is to step the simulation itself; a simulator backend supplies its own
+where it is stepped, and a scenario whose simulator runs on its own (a ROS stack with Gazebo)
+omits it.
 
 .. code-block:: yaml
 
