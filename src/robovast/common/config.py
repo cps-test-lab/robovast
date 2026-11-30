@@ -660,9 +660,9 @@ class ContainerConfig(BaseModel):
     #: resolves against the sibling being built beside it, rather than against a released Debian
     #: that for a source-only package does not exist.
     ros_packages: Optional[list[RosPackageConfig]] = None
-    #: What the container runs. Omitted for the roles RoboVAST drives itself (the
-    #: scenario runner, a sidecar's scenario-execution server); required for an ad-hoc
-    #: container, which nothing else knows how to start.
+    #: What the container runs. Refused on ``scenario``, which always runs scenario-execution;
+    #: omitted for a sidecar RoboVAST drives itself (a scenario-execution server); required for
+    #: an ad-hoc container, which nothing else knows how to start.
     command: Optional[list[str]] = None
     #: What this container may have: its request under ``sizing: fixed``, and under
     #: ``calibrated`` both what it starts at and the ceiling a measured figure may not
@@ -1387,6 +1387,31 @@ class ExecutionConfig(BaseModel):
                    if self.mode == "ros2" else
                    "is resolved inside the container, to the ROS shape wherever ros2 is "
                    "installed"))
+        return self
+
+    @model_validator(mode='after')
+    def _the_scenario_container_runs_no_command(self):
+        """The ``scenario`` container always runs scenario-execution on ``scenario_file``.
+
+        A ``command`` there would be carried and never run, and so would one on a
+        ``simulation`` block that a backend steps in-process (``mode: base``), which is
+        the scenario container too. Refused by name instead.
+        """
+        scenario = self.containers.get(SCENARIO_CONTAINER)
+        if scenario is not None and scenario.command:
+            raise ValueError(
+                f"execution.containers.{SCENARIO_CONTAINER} sets 'command', which is never "
+                "run: that container always runs scenario-execution on scenario_file. Start "
+                "a program from the scenario (run_process), or give it a container of its "
+                "own with an image and a command.")
+        simulation = self.containers.get(SIMULATION_CONTAINER)
+        if (simulation is not None and simulation.backend and simulation.command
+                and self.mode == "base"):
+            raise ValueError(
+                f"execution.containers.{SIMULATION_CONTAINER} sets 'command' with "
+                "mode: base, where the backend steps the simulator inside the "
+                f"{SCENARIO_CONTAINER} container and the command is never run. Use mode: "
+                "ros2 for a simulator that runs as its own process, or drop the command.")
         return self
 
     @model_validator(mode='after')

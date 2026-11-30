@@ -180,14 +180,13 @@ def plan_containers(execution: dict, *, images: Optional[dict] = None,
     containers = [PlannedContainer(
         name=SCENARIO_CONTAINER,
         image=next((b.get('image') for b in scenario_blocks if b.get('image')), None),
-        command=next((b.get('command') for b in scenario_blocks if b.get('command')), None),
         resources=scenario.get('resources') or {},
         roles=(SCENARIO_CONTAINER, SIMULATION_CONTAINER) if folded else (SCENARIO_CONTAINER,),
         system_packages=_merged(scenario_blocks, 'system_packages'),
         python_packages=_merged(scenario_blocks, 'python_packages'),
         ros_packages=_merged(scenario_blocks, 'ros_packages'),
         # First block that states one, so a folded simulation block can supply the rule when
-        # the scenario block does not -- the same precedence `image` and `command` use above.
+        # the scenario block does not -- the same precedence `image` uses above.
         calibration=next((b.get('calibration') for b in scenario_blocks
                           if b.get('calibration') is not None), None),
     )]

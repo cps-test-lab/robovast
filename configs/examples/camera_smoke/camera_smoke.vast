@@ -25,8 +25,8 @@ execution:
   mode: base
   containers:
   # Stepped, so this collapses into the scenario's container and its image is the combined
-  # robovast_roqsim one. The backend supplies the command, the GL libraries and the recording
-  # variables; this file states only which simulator and which world.
+  # robovast_roqsim one. The backend supplies the simulation class, the GL libraries and the
+  # recording variables; this file states only which simulator and which world.
     simulation:
       backend: roqsim
       config: world/camera_smoke.yaml
