@@ -1175,7 +1175,9 @@ simulator is built once per job rather than once per run.
 - **It needs an image that gives each run its own directory:** a scenario-execution that
   hands the simulation's ``reset()`` each scenario's ``output_dir``, and a simulation whose
   ``reset()`` takes it. A job of several runs on any other image fails at its start, saying
-  so, rather than putting every run's recording into the job's directory.
+  so, rather than putting every run's recording into the job's directory. The check resolves
+  ``simulation`` in both of its forms without instantiating it; a reference that does not
+  resolve fails the job naming the reference.
 
 Every other per-run artifact is written per run by the process that owns it -- ``test.xml``,
 the behaviour log, the simulator's recording -- so results are keyed by configuration name and
@@ -1234,11 +1236,13 @@ Path to the OpenSCENARIO 2 scenario file (``.osc``), relative to the ``.vast`` c
 simulation
 ^^^^^^^^^^
 
-**Type:** String (``module:Class``)
+**Type:** String (``module:Class``, or ``path/to/file.py`` with or without ``:Class``)
 
 **Required:** No
 
-Simulation backend passed to scenario-execution as ``--simulation <module:Class>``. Required by scenarios that use ``wait_for_simulation_end()`` (e.g. MagBotSim); omit it for ROS/Gazebo scenarios that bring their own simulation.
+Simulation backend passed to scenario-execution as ``--simulation``, in either form it accepts: an
+importable ``module:Class``, or a Python file in the container (``/config/<path>`` for a file
+staged with ``run_files``), whose single class is taken when no ``:Class`` names one. Required by scenarios that use ``wait_for_simulation_end()`` (e.g. MagBotSim); omit it for ROS/Gazebo scenarios that bring their own simulation.
 
 .. code-block:: yaml
 

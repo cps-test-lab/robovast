@@ -322,18 +322,50 @@ else
     # needs each run's results in that run's directory, the simulator's recording among
     # them: scenario-execution hands reset() each scenario's directory as `output_dir`, and the
     # simulation's reset() takes it. An image lacking either would put every run's recording
-    # into the job's directory, so the job fails here instead.
+    # into the job's directory, so the job fails here instead. The simulation is resolved in
+    # both forms `--simulation` accepts -- `module:Class`, and `path/file.py` with or without
+    # `:Class` -- and is not instantiated. A reference that does not resolve is reported as
+    # such, not as an image lacking the capability.
     if [ -z "${RUN_OUTPUT_DIR:-}" ] && [ "${OUTPUT_RESULT_PER_SCENARIO:-}" = "true" ]; then
-        if ! python3 -c '
-import importlib, inspect, sys
-from scenario_execution.scenario_execution_base import RUNNER_RESET_ARGS
-assert "output_dir" in RUNNER_RESET_ARGS
-module, _, name = sys.argv[1].partition(":")
-if module:
-    reset = getattr(importlib.import_module(module), name).reset
-    assert "output_dir" in inspect.signature(reset).parameters
-' "${SIMULATION}"; then
-            log "ERROR: This job holds several runs (execution.runs_per_job), and this image cannot give each run its own directory: its scenario-execution does not hand reset() an output_dir, or the simulation's reset() takes none. Use an image that has both, or runs_per_job: 1."
+        if ! reason=$(python3 -c '
+import importlib, importlib.util, inspect, os, sys
+try:
+    from scenario_execution.scenario_execution_base import RUNNER_RESET_ARGS
+except ImportError:
+    RUNNER_RESET_ARGS = ()
+if "output_dir" not in RUNNER_RESET_ARGS:
+    sys.exit("its scenario-execution does not hand reset() an output_dir")
+spec = sys.argv[1]
+if not spec:
+    sys.exit(0)
+target, _, name = spec.rpartition(":") if ":" in spec else (spec, "", "")
+try:
+    if "/" in target or target.endswith(".py"):
+        path = os.path.abspath(target)
+        loader = importlib.util.spec_from_file_location(
+            os.path.splitext(os.path.basename(path))[0], path)
+        if loader is None or not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        module = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(module)
+    elif name:
+        module = importlib.import_module(target)
+    else:
+        raise ValueError("expected module:Class or a path to a .py file")
+    if name:
+        cls = getattr(module, name)
+    else:
+        found = [c for _, c in inspect.getmembers(module, inspect.isclass)
+                 if c.__module__ == module.__name__]
+        if len(found) != 1:
+            raise ValueError(f"{len(found)} classes defined; name one as {target}:Class")
+        cls = found[0]
+except Exception as error:  # every way the reference fails to resolve is reported as one
+    sys.exit(f"its simulation {spec} does not resolve here ({type(error).__name__}: {error})")
+if "output_dir" not in inspect.signature(cls.reset).parameters:
+    sys.exit(f"its simulation {spec} has a reset() that takes no output_dir")
+' "${SIMULATION}" 2>&1); then
+            log "ERROR: This job holds several runs (execution.runs_per_job), and cannot give each run its own directory: ${reason}. Fix that, or use runs_per_job: 1."
             exit 1
         fi
     fi

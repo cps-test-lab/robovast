@@ -304,7 +304,7 @@ def test_a_campaign_stages_the_preset_into_its_transient_dir(tmp_path, cluster):
 
 # -- a job of several runs needs an image that gives each run its directory ----------------------
 
-def _packing_check(tmp_path, env, *, marker, reset_args):
+def _packing_check(tmp_path, env, *, marker, reset_args, simulation="fakesim:Sim"):
     """The shipped check, against a fake scenario-execution and simulation on PYTHONPATH."""
     pkg = tmp_path / "scenario_execution"
     pkg.mkdir()
@@ -320,7 +320,7 @@ def _packing_check(tmp_path, env, *, marker, reset_args):
                         "echo PASSED"])
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
                           env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path),
-                               "SIMULATION": "fakesim:Sim", **env})
+                               "SIMULATION": simulation, **env})
 
 
 _PACKED = {"OUTPUT_RESULT_PER_SCENARIO": "true"}
@@ -338,6 +338,30 @@ def test_a_job_of_several_runs_fails_on_an_image_that_cannot(tmp_path, marker, r
     out = _packing_check(tmp_path, _PACKED, marker=marker, reset_args=reset_args)
     assert out.returncode == 1 and "PASSED" not in out.stdout
     assert "cannot give each run its own directory" in out.stdout
+
+
+@pytest.mark.parametrize("simulation", ["{sims}/fakesim.py:Sim", "{sims}/fakesim.py"])
+def test_a_simulation_given_as_a_file_is_checked_as_the_runner_loads_it(tmp_path, simulation):
+    """scenario-execution takes `--simulation path/file.py[:Class]` as well as `module:Class`;
+    the check resolves the same reference, so a file-path simulation can be packed."""
+    sims = tmp_path / "sims"
+    sims.mkdir()
+    (sims / "fakesim.py").write_text("class Sim:\n    def reset(self, output_dir=None):\n"
+                                     "        pass\n")
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation=simulation.format(sims=sims))
+    assert out.returncode == 0 and "PASSED" in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("simulation", ["{tmp}/missing.py:Sim", "missing_module:Sim",
+                                        "fakesim:Missing", "fakesim"])
+def test_a_simulation_that_does_not_resolve_is_named_as_such(tmp_path, simulation):
+    """A reference that does not resolve is a wrong reference, not an image lacking the
+    capability: the job fails naming the reference."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation=simulation.format(tmp=tmp_path))
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "does not resolve here" in out.stdout, out.stdout
 
 
 def test_a_job_of_one_run_is_not_checked(tmp_path):
