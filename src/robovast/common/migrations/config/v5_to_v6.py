@@ -1,12 +1,16 @@
-"""Config version 5 -> 6: a job is one run, and ``execution.runs_per_job`` is gone.
+"""Config version 5 -> 6: ``execution.timeout`` is the budget of one run.
 
-In v5 ``runs_per_job`` packed several runs into one job, and ``timeout`` was the budget of that
-whole job. In v6 every run is its own job, so ``timeout`` is the budget of one run. A file that
-packed ``k`` runs behind ``timeout: T`` asked for ``T`` seconds for ``k`` runs; each run is now
-given ``ceil(T / k)``, the share the file allotted it.
+In v5 ``timeout`` was the budget of a whole job, which ``runs_per_job`` could pack with several
+runs. In v6 it is the budget of one run, and a job's deadline is that budget times the runs it
+holds. A file that packed ``k`` runs behind ``timeout: T`` asked for ``T`` seconds for ``k``
+runs; each run is now given ``ceil(T / k)``, the share the file allotted it.
 
-At ``runs_per_job: 1`` the two meanings coincide, so the key is dropped and ``timeout`` is left
-exactly as the author wrote it, comments and all.
+``runs_per_job`` itself is kept as written: it means the same in both versions. Where the
+current schema refuses it -- more than one run per job outside ``mode: base`` -- validation
+names it, rather than the step dropping a packing the author asked for.
+
+At ``runs_per_job: 1`` the two meanings of ``timeout`` coincide, so it is left exactly as the
+author wrote it, comments and all.
 
 **Pure ``dict`` -> ``dict``.** Nothing here may import :mod:`robovast.common.config`;
 ``test_migration_purity`` enforces it. Deep-copy the input and mutate the copy -- never
@@ -22,7 +26,7 @@ def migrate(raw: dict) -> dict:
 
     execution = out.get("execution")
     if isinstance(execution, dict):
-        runs_per_job = execution.pop("runs_per_job", None)
+        runs_per_job = execution.get("runs_per_job")
         # Guarded on both values being sane rather than coerced: a malformed timeout is the
         # schema's to reject, and rewriting it here would hide where it came from.
         timeout = execution.get("timeout")

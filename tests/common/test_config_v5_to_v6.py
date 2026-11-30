@@ -1,9 +1,10 @@
 # Copyright (C) 2026 Frederik Pasch
 # SPDX-License-Identifier: Apache-2.0
-"""Config 5 -> 6: a job is one run, so ``runs_per_job`` goes and ``timeout`` is one run's budget."""
+"""Config 5 -> 6: ``timeout`` becomes one run's budget, and ``runs_per_job`` is kept."""
 
 import pytest
 
+from robovast.common.migrations.config import upgrade_config
 from robovast.common.migrations.config.v5_to_v6 import migrate
 
 
@@ -13,11 +14,21 @@ def _v5(**execution):
             "execution": {"runs": 1, "scenario_file": "s.osc", **execution}}
 
 
-def test_v6_drops_runs_per_job():
-    out = migrate(_v5(runs_per_job=1))
+@pytest.mark.parametrize("runs_per_job", [1, 20])
+def test_v6_keeps_runs_per_job(runs_per_job):
+    """The current schema still packs runs; dropping the key would quietly run a packed
+    campaign as one job per run."""
+    out = migrate(_v5(runs_per_job=runs_per_job))
 
-    assert "runs_per_job" not in out["execution"]
+    assert out["execution"]["runs_per_job"] == runs_per_job
     assert out["version"] == 6
+
+
+def test_a_packed_v5_file_reaches_the_current_version_still_packed():
+    out, _ = upgrade_config(_v5(timeout=600, runs_per_job=20, mode="base"))
+
+    assert out["execution"]["runs_per_job"] == 20
+    assert out["execution"]["timeout"] == 30
 
 
 def test_v6_gives_each_run_its_share_of_a_packed_job_budget():
@@ -46,4 +57,4 @@ def test_v6_does_not_rewrite_a_malformed_timeout(execution):
     out = migrate(_v5(**execution))
 
     assert out["execution"]["timeout"] == execution["timeout"]
-    assert "runs_per_job" not in out["execution"]
+    assert out["execution"]["runs_per_job"] == execution["runs_per_job"]
