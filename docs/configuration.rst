@@ -716,10 +716,9 @@ Two things are refused rather than left to go wrong quietly:
 * a source declared on the ``simulation`` or ``scenario`` container — their configuration is
   addressed by ``sim:`` and ``scenario:``, and two channels addressing one surface is how
   they come to disagree;
-* a destination on the ``env`` carrier naming a variable RoboVAST sets for itself
-  (``CAMPAIGN_ID`` and its siblings). ``execution.env`` refuses these already; this carrier
-  reaches the same environment by a different route, so it is guarded against the same set
-  rather than becoming a way around the rule.
+* a destination on ``env``, a source name reserved for the environment: no execution backend
+  delivers an environment per configuration, so a factor written there would not vary. It is
+  refused before any variation runs; a campaign-wide value goes in ``execution.env``.
 
 A source whose path would land on a file the run itself owns at ``/config`` — the
 entrypoint, the scenario, a parameter document — is refused at composition, naming the set.

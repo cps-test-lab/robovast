@@ -1215,8 +1215,7 @@ def _resolve_config_sut_blocks(configs, parameters, vast_dir, output_dir):
     half needs nothing from the backend.
     """
     from robovast.common.sut_channel import (  # pylint: disable=import-outside-toplevel
-        ENV_SOURCE, SutChannelError, check_destinations, declared_sources, materialize,
-        merge_sut_block, split_destination)
+        check_destinations, declared_sources, materialize, merge_sut_block)
 
     execution = parameters.get("execution", {}) or {}
     authored = {c.get("name"): channel(c, SUT)
@@ -1245,16 +1244,6 @@ def _resolve_config_sut_blocks(configs, parameters, vast_dir, output_dir):
         # copy of every declared source. `materialize` writes an untouched source out as loaded, so
         # an empty block yields a file equivalent to the campaign's own -- which is exactly what a
         # control cell should run.
-        # The environment is the channel's second carrier and no execution backend
-        # delivers it per configuration yet. Refused rather than dropped: a destination
-        # that quietly does nothing is a campaign whose factor did not vary, reported
-        # nowhere.
-        env_bound = [d for d in block if split_destination(d)[0] == ENV_SOURCE]
-        if env_bound:
-            raise SutChannelError(
-                f"{', '.join(sorted(env_bound))}: the sut: channel's environment carrier "
-                "is not delivered per configuration yet, so these would silently do "
-                "nothing. Address a declared config file instead.")
         contribution = materialize(execution, vast_dir, block, output_dir,
                                    config.get("name", ""))
         config["sut"] = block

@@ -783,11 +783,6 @@ DEFAULT_SHM_SIZE = "512Mi"
 #: Those steer how a container renders, not whether its results mean what they say, and a
 #: campaign has legitimate reasons to set them.
 #:
-#: **Module level, not inline in the validator below**, because ``execution.env`` is no
-#: longer the only way into a run's environment: the ``sut:`` channel's ``env`` carrier
-#: reaches the same place by a different route, and a guard living inside one field's
-#: validator would protect that field and silently not the other.
-#:
 #: This list is checked against the emitters by ``tests/common/test_reserved_env.py``, which
 #: fails when the backend starts injecting a name that is not registered here. A hand-maintained
 #: denylist goes stale silently -- it passes while it protects nothing -- and that test is
