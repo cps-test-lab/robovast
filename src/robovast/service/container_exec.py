@@ -120,7 +120,7 @@ def user_pool_max() -> int:
     raw = os.environ.get(USER_POOL_MAX_ENV, "").strip()
     if not raw:
         return USER_POOL_MAX
-    if not raw.isdecimal() or int(raw) < 1:
+    if not (raw.isascii() and raw.isdecimal()) or int(raw) < 1:
         raise ValueError(f"{USER_POOL_MAX_ENV} must be a positive number of exec containers; "
                          f"it is {raw!r}")
     return int(raw)
