@@ -99,14 +99,31 @@ QUERY_IDLE_WAIT_CAP_S = 3600
 #: workspaces would otherwise accumulate a container per project, which is a leak wearing
 #: a reaper.
 QUERY_POOL_MAX = 3
-#: How many containers callers may have at once: user slots held plus one-shots running.
-#: Refused beyond it rather than evicted, since every one of them is somebody's work. Each
-#: is a pod on the node reserve the service keeps for its own short-lived work, and a held
-#: one can carry a whole stack's memory.
+#: How many containers callers may have at once while :data:`USER_POOL_MAX_ENV` is unset:
+#: user slots held plus one-shots running. Refused beyond it rather than evicted, since
+#: every one of them is somebody's work. Each is a pod on the node reserve the service keeps
+#: for its own short-lived work, and a held one can carry a whole stack's memory.
 USER_POOL_MAX = 6
+#: Set in the service's environment to allow callers another number of containers.
+USER_POOL_MAX_ENV = "ROBOVAST_EXEC_CONTAINERS_MAX"
 #: Added to a workload's own limit before the hard stop, so the workload hits its
 #: timeout first and reports it, rather than vanishing with the container.
 DEADLINE_GRACE_S = 30
+
+
+def user_pool_max() -> int:
+    """How many containers callers may have at once, as the service's environment states it.
+
+    Raises, naming :data:`USER_POOL_MAX_ENV`, on a value that is not a positive integer: a
+    cap that silently fell back to the default would not be the one its operator meant.
+    """
+    raw = os.environ.get(USER_POOL_MAX_ENV, "").strip()
+    if not raw:
+        return USER_POOL_MAX
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"{USER_POOL_MAX_ENV} must be a positive number of exec containers; "
+                         f"it is {raw!r}")
+    return int(raw)
 
 def container_name(slot: str) -> str:
     """The container/pod name backing *slot*."""
@@ -579,7 +596,7 @@ class ContainerExecManager:
       holding somebody's state for a long time is a liability.
     * one-shot slots — a fresh one per one-shot call, gone when the call returns, so a
       one-shot never stops a container somebody holds. User and one-shot slots together are
-      bounded by :data:`USER_POOL_MAX`, and a call beyond it is refused.
+      bounded by :func:`user_pool_max`, and a call beyond it is refused.
     * query slots — a bounded pool (:data:`QUERY_POOL_MAX`), keyed by the identity tuple a
       user slot compares, for the read-only introspection commands. They hold nothing but a
       warm image, so reaping one costs only latency, the pool is LRU-evicted and the windows
@@ -598,7 +615,10 @@ class ContainerExecManager:
         #: slot -> record. Insertion order is the LRU order for query eviction, kept by
         #: re-inserting a record on every touch.
         self._held: dict[str, dict] = {}
-        #: User and one-shot slots counted against :data:`USER_POOL_MAX` before their
+        #: The cap on user and one-shot slots together, read once so a bad value fails the
+        #: first exec rather than a later one.
+        self._user_pool_max = user_pool_max()
+        #: User and one-shot slots counted against :attr:`_user_pool_max` before their
         #: container is recorded in :attr:`_held`: a one-shot's for as long as it runs, a
         #: user slot's while its container starts.
         self._starting: set[str] = set()
@@ -666,7 +686,7 @@ class ContainerExecManager:
 
         Raises:
             ExecContainersFull: When the call would start a container beyond
-                :data:`USER_POOL_MAX`.
+                :func:`user_pool_max`.
         """
         if query:
             if slot:
@@ -741,11 +761,11 @@ class ContainerExecManager:
                     del self._slot_locks[slot]
 
     def _claim(self, slot: str) -> None:
-        """Count *slot* against :data:`USER_POOL_MAX`, or refuse it."""
+        """Count *slot* against the cap on callers' containers, or refuse it."""
         with self._lock:
             taken = {s for s in self._held if is_user_slot(s)} | self._starting
             taken.discard(slot)
-            if len(taken) >= USER_POOL_MAX:
+            if len(taken) >= self._user_pool_max:
                 raise ExecContainersFull(
                     f"the service already runs {len(taken)} exec containers for its callers, "
                     f"its limit; a held one is reaped once it has been idle for "
@@ -1020,8 +1040,8 @@ __all__ = [
     "CONTAINER_NAME", "POD_LABEL", "OUTPUT_DIR", "COMMAND_LIMIT_S",
     "DEFAULT_SCENARIO_LIMIT_S", "IDLE_REAP_S", "IDLE_WAIT_CAP_S",
     "SLOT_USER_PREFIX", "SLOT_ONCE_PREFIX", "SLOT_QUERY_PREFIX", "QUERY_IDLE_REAP_S",
-    "QUERY_IDLE_WAIT_CAP_S", "QUERY_POOL_MAX", "USER_POOL_MAX", "container_name",
-    "query_slot", "user_slot", "is_user_slot",
+    "QUERY_IDLE_WAIT_CAP_S", "QUERY_POOL_MAX", "USER_POOL_MAX", "USER_POOL_MAX_ENV",
+    "user_pool_max", "container_name", "query_slot", "user_slot", "is_user_slot",
     "LIMIT_SOURCE_COMMAND", "LIMIT_SOURCE_CONFIG", "LIMIT_SOURCE_DEFAULT",
     "ExecRunner", "ExecSpec", "ContainerExecManager",
     "validate", "derive_limit", "deadline_for", "build_env", "stage", "result_from",

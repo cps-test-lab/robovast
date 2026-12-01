@@ -397,7 +397,7 @@ def test_a_run_outside_the_query_pool_needs_a_user_slot():
 
 def test_beyond_the_cap_a_new_container_is_refused_and_none_is_taken(monkeypatch):
     from robovast.common.errors import ExecContainersFull
-    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, "2")
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
     mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
@@ -418,12 +418,29 @@ def test_beyond_the_cap_a_new_container_is_refused_and_none_is_taken(monkeypatch
     assert runner.live[third] is True
 
 
+def test_the_cap_is_the_default_while_the_service_states_none(monkeypatch):
+    monkeypatch.delenv(ce.USER_POOL_MAX_ENV, raising=False)
+    assert ce.user_pool_max() == ce.USER_POOL_MAX
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, " ")
+    assert ce.user_pool_max() == ce.USER_POOL_MAX
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, "12")
+    assert ce.user_pool_max() == 12
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "two", "1.5"])
+def test_a_cap_that_is_not_a_positive_integer_refuses_the_manager(monkeypatch, raw):
+    """Named and refused, not replaced by the default the operator did not mean."""
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, raw)
+    with pytest.raises(ValueError, match=ce.USER_POOL_MAX_ENV):
+        ce.ContainerExecManager(FakeRunner())
+
+
 def test_two_calls_starting_one_slot_start_it_once_and_keep_the_cap(monkeypatch):
     """The second call for a slot waits for the first's container and joins it; the
     first's release must not uncount the slot while the second still starts it."""
     import threading
     from robovast.common.errors import ExecContainersFull
-    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, "2")
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
     mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
@@ -457,7 +474,7 @@ def test_two_calls_starting_one_slot_start_it_once_and_keep_the_cap(monkeypatch)
 
 def test_a_held_slot_reaped_before_it_is_reused_is_counted_again(monkeypatch):
     from robovast.common.errors import ExecContainersFull
-    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, "2")
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
     mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
@@ -481,7 +498,7 @@ def test_a_held_slot_reaped_before_it_is_reused_is_counted_again(monkeypatch):
 
 def test_a_running_one_shot_counts_against_the_cap(monkeypatch):
     from robovast.common.errors import ExecContainersFull
-    monkeypatch.setattr(ce, "USER_POOL_MAX", 1)
+    monkeypatch.setenv(ce.USER_POOL_MAX_ENV, "1")
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
     refused = []

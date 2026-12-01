@@ -559,8 +559,8 @@ naming that source again, so no other caller's exec or stop reaches it. The sour
 not the credential: every caller presents the same shared token, a principal's name is
 self-declared and may be absent, while a source is named on every call and is what access
 already turns on. A one-shot runs in a container of its own and touches no held one. Held
-and one-shot containers together are capped (``USER_POOL_MAX`` in
-``robovast.service.container_exec``), and a call beyond it is refused with
+and one-shot containers together are capped (``ROBOVAST_EXEC_CONTAINERS_MAX``, read by
+``user_pool_max`` in ``robovast.service.container_exec``), and a call beyond it is refused with
 ``ExecContainersFull`` rather than taking anyone's container. Every exec container carries one
 label, so strays are found and reaped by it at service start. Their cost is reported instead
 of hidden — ``ResourceUsage`` carries ``exec_containers``, so a cluster with no room can be

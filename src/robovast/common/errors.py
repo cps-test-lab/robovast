@@ -197,7 +197,7 @@ class ExecContainersFull(ActionableError):
 
     Refused rather than made room for: every container counted is some caller's -- held for
     a source, or running a one-shot -- and taking one away would destroy work its caller is
-    still doing. The count is :data:`~robovast.service.container_exec.USER_POOL_MAX`.
+    still doing. The count is :func:`~robovast.service.container_exec.user_pool_max`.
     """
 
 
