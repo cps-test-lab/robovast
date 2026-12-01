@@ -135,7 +135,7 @@ def test_a_validation_failure_is_returned_as_an_error_dict(monkeypatch):
 def test_no_service_is_reported_not_worked_around(monkeypatch):
     monkeypatch.setattr(service_access, "service_client", lambda: None)
     assert "error" in execution.exec_in_container(command="ls", workspace_id="w")
-    assert "error" in execution.stop_container()
+    assert "error" in execution.stop_container(workspace_id="w")
 
 
 # -- output trimming is the log tools' own filter ---------------------------
@@ -173,6 +173,17 @@ def test_stop_routes_the_source_and_reports(service):
     assert execution.stop_container(campaign_id="c-1") == {
         "stopped": True, "target": "robovast-exec-u0"}
     assert service.calls == [("stop", "", "c-1", "")]
+
+
+@pytest.mark.parametrize("kwargs, named", [({}, "not 0"),
+                                            ({"workspace_id": "w", "campaign_id": "c"},
+                                             "not 2")])
+def test_stop_names_only_the_sources_it_takes(service, kwargs, named):
+    """The refusal names this tool's own arguments, never one only another surface has."""
+    out = execution.stop_container(**kwargs)
+    assert "exactly one of workspace_id or campaign_id" in out["error"]
+    assert named in out["error"] and "image_family" not in out["error"]
+    assert service.calls == []
 
 
 def test_resource_usage_names_a_held_container(service):

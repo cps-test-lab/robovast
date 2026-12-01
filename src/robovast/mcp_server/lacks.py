@@ -25,8 +25,8 @@ error; a tool only declares it::
     @lacks(timeout="a command gets a fixed cap, a scenario its execution.timeout")
     def exec_in_container(...): ...
 
-    @lacks("there is one at a time, so there is nothing to name")
-    def stop_container(): ...
+    @lacks(offset="write OFFSET in the sql; a capped reply's csv_url has the full result")
+    def query_campaign_data_sql(...): ...
 
 Stored on the function, and read from the registered tool, so a declaration goes wherever
 the function is registered and nowhere else.

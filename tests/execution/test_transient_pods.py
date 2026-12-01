@@ -45,7 +45,8 @@ def test_an_aux_pod_reserves_what_its_queries_run_in(monkeypatch):
 def test_an_exec_session_reserves_what_its_commands_run_in(tmp_path):
     spec = ce.ExecSpec(image="alpine:latest", command="", config_dir=str(tmp_path),
                        env={}, config_name="c1")
-    pod = _pod_manifest(spec, 300, "ns", None, "tok")["spec"]
+    pod = _pod_manifest(spec, 300, "ns", None, "tok",
+                        slot=ce.user_slot(("workspace", "w")))["spec"]
     assert pod["containers"][0]["resources"] == TRANSIENT_POD_RESOURCES
     assert _prefers_the_build_node(pod)
 

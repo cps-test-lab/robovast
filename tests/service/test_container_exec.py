@@ -418,6 +418,67 @@ def test_beyond_the_cap_a_new_container_is_refused_and_none_is_taken(monkeypatch
     assert runner.live[third] is True
 
 
+def test_two_calls_starting_one_slot_start_it_once_and_keep_the_cap(monkeypatch):
+    """The second call for a slot waits for the first's container and joins it; the
+    first's release must not uncount the slot while the second still starts it."""
+    import threading
+    from robovast.common.errors import ExecContainersFull
+    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+    starting, release = threading.Event(), threading.Event()
+    start_held = runner.start_held
+
+    def slow_start(spec, deadline_s, slot):
+        starting.set()
+        assert release.wait(5)
+        start_held(spec, deadline_s, slot)
+
+    runner.start_held = slow_start
+    calls = [threading.Thread(target=mgr.run, args=(_spec(), 300),
+                              kwargs={"keep_alive": True, "slot": MINE, "identity": ("a",)})
+             for _ in range(2)]
+    for call in calls:
+        call.start()
+    assert starting.wait(5)
+    # Full while MINE starts: a third source is refused, not started alongside it.
+    with pytest.raises(ExecContainersFull):
+        mgr.run(_spec(), 300, keep_alive=False, slot=ce.user_slot(("campaign", "c")),
+                identity=("c",))
+    release.set()
+    for call in calls:
+        call.join(5)
+        assert not call.is_alive()
+    assert [slot for _c, _d, slot in runner.starts].count(MINE) == 1
+    assert mgr.state(MINE).reused is True
+    assert not mgr._starting and not mgr._slot_locks
+
+
+def test_a_held_slot_reaped_before_it_is_reused_is_counted_again(monkeypatch):
+    from robovast.common.errors import ExecContainersFull
+    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+    third = ce.user_slot(("campaign", "c"))
+    claim = mgr._claim
+
+    def reaped_then_claim(slot):
+        # The reaper drops MINE and another source takes its place before MINE's
+        # caller is counted: restarting MINE now would make three.
+        if slot == MINE:
+            mgr.stop(MINE)
+            mgr.run(_spec(), 300, keep_alive=True, slot=third, identity=("c",))
+        claim(slot)
+
+    mgr._claim = reaped_then_claim
+    with pytest.raises(ExecContainersFull):
+        mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert MINE not in runner.live and len(runner.live) == 2
+
+
 def test_a_running_one_shot_counts_against_the_cap(monkeypatch):
     from robovast.common.errors import ExecContainersFull
     monkeypatch.setattr(ce, "USER_POOL_MAX", 1)

@@ -27,6 +27,7 @@ Two invariants worth stating, because both were deliberate choices:
   the run.
 """
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -586,6 +587,8 @@ class ContainerExecManager:
 
     Threading: one lock guards the whole slot map. The reaper runs on its own thread and
     takes the same lock, so a reap cannot race a call that is about to reuse a container.
+    A user slot also has a lock of its own, held while a call claims and starts its
+    container, so two calls for one slot neither start it twice nor count it wrongly.
     """
 
     def __init__(self, runner: ExecRunner, *, poll_s: float = 5.0):
@@ -599,6 +602,9 @@ class ContainerExecManager:
         #: container is recorded in :attr:`_held`: a one-shot's for as long as it runs, a
         #: user slot's while its container starts.
         self._starting: set[str] = set()
+        #: slot -> [lock, number of calls holding or waiting on it], for user slots while
+        #: a call claims and starts their container (:meth:`_slot_guard`).
+        self._slot_locks: dict[str, list] = {}
         self._reaper: Optional[threading.Thread] = None
         self._stop_reaper = threading.Event()
 
@@ -692,30 +698,47 @@ class ContainerExecManager:
             finally:
                 spec.close()
 
-        if fresh:
-            self.stop(slot)
-        with self._lock:
-            new = slot not in self._held
-        if new:
+        # Claim, start and release under the slot's own lock: a second call for the slot
+        # waits for the first's container and joins it, rather than starting it again or
+        # releasing the first's claim while it still starts. The claim is taken whether or
+        # not the slot is held, since the reaper may drop it before it is reused.
+        with self._slot_guard(slot):
+            if fresh:
+                self.stop(slot)
             try:
                 self._claim(slot)
             except BaseException:
                 spec.close()
                 raise
-        try:
-            reused = self._ensure_held(spec, limit_s, identity, slot)
-        finally:
+            try:
+                reused = self._ensure_held(spec, limit_s, identity, slot)
+            finally:
+                with self._lock:
+                    self._starting.discard(slot)
             with self._lock:
-                self._starting.discard(slot)
-        with self._lock:
-            if slot in self._held:
-                self._held[slot]["reused"] = reused
+                if slot in self._held:
+                    self._held[slot]["reused"] = reused
         # A scenario is detached so this call can return and the next one inspect it;
         # a command runs in the foreground and its output is the answer.
         result = self._runner.exec_in_held(spec, limit_s, detach=spec.runs_scenario,
                                          slot=slot)
         self._touch(slot)
         return result
+
+    @contextlib.contextmanager
+    def _slot_guard(self, slot: str):
+        """Hold *slot*'s own lock; the lock is dropped once no call waits on it."""
+        with self._lock:
+            entry = self._slot_locks.setdefault(slot, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    del self._slot_locks[slot]
 
     def _claim(self, slot: str) -> None:
         """Count *slot* against :data:`USER_POOL_MAX`, or refuse it."""

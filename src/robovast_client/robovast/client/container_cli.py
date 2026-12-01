@@ -120,6 +120,11 @@ def stop_container(workspace_id, campaign_id):
     Name the source the ``--keep-alive`` exec named; containers held for others are left
     alone.
     """
+    named = [flag for flag, value in (("--workspace", workspace_id),
+                                      ("--campaign", campaign_id)) if value]
+    if len(named) != 1:
+        raise click.UsageError("name the source the container is held for: exactly one of "
+                               f"--workspace or --campaign, not {len(named)}")
     try:
         with service_client() as (client, label):
             _echo_target(label)

@@ -947,6 +947,11 @@ def stop_container(workspace_id: str = "", campaign_id: str = "") -> dict:
     """Stop the container ``exec_in_container`` holds for one source, named as that call
     named it. Others' are left alone; nothing held is ``stopped: false``, not an error."""
     client = service_access.require_service()
+    named = [name for name, value in (("workspace_id", workspace_id),
+                                      ("campaign_id", campaign_id)) if value]
+    if len(named) != 1:
+        raise ValueError("name the source the container is held for: exactly one of "
+                         f"workspace_id or campaign_id, not {len(named)}")
     return client.stop_exec_container(workspace_id=workspace_id,
                                       campaign_id=campaign_id).model_dump()
 
