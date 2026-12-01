@@ -128,7 +128,8 @@ def test_editing_a_workspace_is_a_different_container(local, monkeypatch):
     calls = []
 
     class _Mgr:
-        def run(self, spec, limit_s, *, keep_alive, identity, query=False, fresh=False):
+        def run(self, spec, limit_s, *, keep_alive, identity, slot="", query=False,
+                fresh=False):
             calls.append(identity)
             return (0, "", "", False)
 
@@ -169,7 +170,8 @@ def test_an_untouched_workspace_still_reuses_its_container(local, monkeypatch):
     calls = []
 
     class _Mgr:
-        def run(self, spec, limit_s, *, keep_alive, identity, query=False, fresh=False):
+        def run(self, spec, limit_s, *, keep_alive, identity, slot="", query=False,
+                fresh=False):
             calls.append(identity)
             return (0, "", "", False)
 
@@ -199,3 +201,76 @@ def test_an_untouched_workspace_still_reuses_its_container(local, monkeypatch):
     local.exec_in_container(request)
 
     assert calls[0] == calls[1]
+
+
+def test_each_workspace_holds_its_own_container(local, monkeypatch):
+    # The caller's container is the source's: a second workspace's exec must reach a slot of
+    # its own, and the workspace's name and id must reach the same one.
+    from robovast.service.container_exec import user_slot
+    slots = []
+
+    class _Mgr:
+        def run(self, spec, limit_s, *, keep_alive, identity, slot="", query=False,
+                fresh=False):
+            slots.append(slot)
+            return (0, "", "", False)
+
+        def state(self, slot=None):
+            return None
+
+    first = local.store.registry.create("first")["workspace_id"]
+    second = local.store.registry.create("second")["workspace_id"]
+    for workspace in (first, second):
+        local.store.registry.project_dir(workspace).mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(NullService, "_exec_manager", property(lambda self: _Mgr()))
+    monkeypatch.setattr(NullService, "_exec_vast_file", lambda self, request: "x.vast")
+    monkeypatch.setattr(
+        NullService, "_resolve_exec_image",
+        lambda self, vast, container=None, campaign_id="", image_family="": ImageRef(
+            ref="img", identity="img", build_id=""))
+    monkeypatch.setattr("robovast.service.container_exec.stage",
+                        lambda *a, **kw: (_spec(), {}, 300, "command"))
+    monkeypatch.setattr("robovast.service.container_exec.result_from",
+                        lambda out, **kw: out)
+
+    for workspace in (first, second, "first"):
+        local.exec_in_container(ExecRequest(command="true", workspace_id=workspace,
+                                            keep_alive=True))
+
+    assert slots == [user_slot(("workspace", first)), user_slot(("workspace", second)),
+                     user_slot(("workspace", first))]
+
+
+@pytest.mark.parametrize("hold_by, call_by", [("id", "name"), ("name", "id")])
+def test_a_workspace_held_by_one_of_its_names_is_reused_by_the_other(local, monkeypatch,
+                                                                     hold_by, call_by):
+    # One slot is not enough: the container held there must also match the call's identity,
+    # or a call by the other name restarts it and loses what the holder started in it.
+    from robovast.service import container_exec as ce
+    from tests.service.test_container_exec import FakeRunner
+
+    workspace = local.store.registry.create("named")["workspace_id"]
+    local.store.registry.project_dir(workspace).mkdir(parents=True, exist_ok=True)
+    named = {"id": workspace, "name": "named"}
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+
+    monkeypatch.setattr(NullService, "_exec_manager", property(lambda self: mgr))
+    monkeypatch.setattr(NullService, "_exec_vast_file", lambda self, request: "x.vast")
+    monkeypatch.setattr(
+        NullService, "_resolve_exec_image",
+        lambda self, vast, container=None, campaign_id="", image_family="": ImageRef(
+            ref="img", identity="img", build_id=""))
+    monkeypatch.setattr("robovast.service.container_exec.stage",
+                        lambda *a, **kw: (_spec(), {}, 300, "command"))
+    monkeypatch.setattr("robovast.service.container_exec.result_from",
+                        lambda out, **kw: kw["container"])
+
+    held = local.exec_in_container(ExecRequest(command="true", workspace_id=named[hold_by],
+                                               keep_alive=True))
+    again = local.exec_in_container(ExecRequest(command="true", workspace_id=named[call_by],
+                                                keep_alive=True))
+
+    assert held.reused is False and again.reused is True
+    assert len(runner.starts) == 1

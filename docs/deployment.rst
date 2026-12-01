@@ -464,6 +464,24 @@ and carried the same way:
 
    ROBOVAST_TABLE_PART_RUNS=100   # runs a table-building part starts with; halved on OOM
 
+.. _bounding-exec-containers:
+
+Bounding exec containers
+------------------------
+
+The containers callers start with ``exec_in_container`` -- one held per source and one per
+running one-shot -- run on the node reserve the service keeps for its own short-lived work, and
+a held one can carry a whole stack's memory. How many callers may have at once is read and
+carried the same way as the query bounds:
+
+.. code-block:: bash
+
+   ROBOVAST_EXEC_CONTAINERS_MAX=6   # held and one-shot exec containers together
+
+Unset, the cap is 6. An exec that would start one beyond it is refused with
+``ExecContainersFull`` rather than taking anyone's container. The value must be a positive
+integer; anything else is an error naming the variable, not a fallback.
+
 Checking a deployment
 ---------------------
 

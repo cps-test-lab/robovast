@@ -1511,17 +1511,21 @@ To ask why a *campaign* is wedged: ``get_campaign_status`` (``stalled`` / ``stal
 then ``get_job_state``, then ``get_campaign_log`` / ``get_job_log``; and to *see* what a
 finished run did, ``get_camera_frame`` or ``get_simulation_screenshot``.
 
-**At most one container exists at a time.** That is what keeps this from growing session
-ids, a listing tool, and a leak class. ``keep_alive=True`` holds it open; every result
-reports ``container.reused``, and ``reused: false`` on a ``keep_alive`` call means a fresh
-container — anything the previous one was running is gone. ``stop_container`` ends it, and
-``get_resource_usage`` reports it while it lives, so a cluster with no room for a campaign
-can be traced to your own held container instead of guessed at.
+**One container per source.** ``keep_alive=True`` holds a container for the workspace or
+campaign the call names, and only calls naming that source reach it: another caller's exec
+or stop on another source leaves it alone. Every result reports ``container.reused``, and
+``reused: false`` on a ``keep_alive`` call means a fresh container — anything the source's
+previous one was running is gone. A call without ``keep_alive`` runs in a container of its
+own and leaves the held one alone. ``stop_container`` with the same source ends it, and
+``get_resource_usage`` reports held containers (``exec_containers``) while they live, so a
+cluster with no room for a campaign can be traced to them instead of guessed at. The service
+caps how many exec containers its callers have at once; a call beyond the cap is refused
+with what to do next, never answered by taking someone else's container.
 
-Asking for a different project while something is still running in the held container is
-**refused**, naming ``stop_container``: replacing it would kill a scenario you deliberately
-started, inferred from a changed argument rather than asked for. An idle container is
-replaced freely.
+Asking the same source for a different configuration or image while something is still
+running in its held container is **refused**, naming ``stop_container``: replacing it would
+kill a scenario you deliberately started, inferred from a changed argument rather than asked
+for. An idle container is replaced freely.
 
 **Time limits are derived, not passed.** A command gets a fixed cap; a scenario gets the
 project's own ``execution.timeout``; a project that sets none gets the same fixed cap,
@@ -1545,7 +1549,7 @@ that started it, which looks like "the stack died" rather than "I killed it":
                      command="ros2 node list; ros2 topic list")
    # -> the live stack, reused: true
 
-   stop_container()
+   stop_container(campaign_id=cid)
 
 There are no ``grep`` / ``min_severity`` parameters, unlike the three log tools: the
 command *is* a shell, so ``| grep``, ``tail`` and ``sed`` are already available and

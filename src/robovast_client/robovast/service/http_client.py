@@ -562,9 +562,13 @@ class HTTPTransport(RobovastInterface):
             self._post(Routes.EXEC, json=request.model_dump(),
                        timeout=COMMAND_LIMIT_S + 30))
 
-    def stop_exec_container(self):
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = ""):
         from robovast.service.interface import ExecStopResult
-        return ExecStopResult.model_validate(self._delete(Routes.EXEC))
+        params = {k: v for k, v in (("workspace_id", workspace_id),
+                                    ("campaign_id", campaign_id),
+                                    ("image_family", image_family)) if v}
+        return ExecStopResult.model_validate(self._delete(Routes.EXEC, **params))
 
     def resolve_image(self, request):
         from robovast.service.interface import ImageResolution
