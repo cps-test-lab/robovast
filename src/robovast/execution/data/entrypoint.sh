@@ -311,8 +311,9 @@ else
     if [ "${OUTPUT_RESULT_PER_SCENARIO}" = "true" ]; then
         PER_SCENARIO_PARAM="--output-result-per-scenario"
     fi
-    # Optional simulation backend (execution.simulation in the .vast). Required by
-    # scenarios using wait_for_simulation_end(); passed as --simulation <module:Class>.
+    # Optional simulation backend (execution.simulation in the .vast), set when
+    # scenario-execution steps the simulation itself; passed as --simulation, either
+    # `module:Class` or `path/file.py` with or without `:Class`.
     SIMULATION="${SIMULATION:-}"
     SIMULATION_PARAM=""
     if [ -n "${SIMULATION}" ]; then

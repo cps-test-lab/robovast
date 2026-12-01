@@ -1141,8 +1141,8 @@ class ExecutionConfig(BaseModel):
     # `auto` becomes `ros2` inside any image that has ros2. A job holds runs of configurations
     # whose pod would be the same; one that stages a file of its own keeps jobs of its own.
     runs_per_job: int = 1
-    # Simulation backend passed to scenario_execution as ``--simulation <module:Class>``.
-    # Required by scenarios using wait_for_simulation_end() (e.g. MagBotSim).
+    # Simulation backend passed to scenario_execution as ``--simulation``: ``module:Class``, or
+    # ``path/file.py`` with or without ``:Class``. Set when scenario-execution steps the simulation.
     simulation: Optional[str] = None
     # Runner selection for scenario-execution inside the container, threaded to the entrypoint as
     # SCENARIO_MODE. ``auto`` (default) keeps the entrypoint's detection: use the ROS runner
