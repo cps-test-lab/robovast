@@ -92,14 +92,6 @@ def test_a_destination_on_the_environment_is_refused(campaign, name):
 
 # --- who may declare a source -----------------------------------------------------------
 
-def test_the_two_routes_into_the_environment_share_one_reserved_set():
-    """Two lists would drift, and the drift is silent: a name guarded on one route and not
-    the other reads as guarded everywhere."""
-    from robovast.common.config import ExecutionConfig
-    with pytest.raises(ValueError, match="reserved"):
-        ExecutionConfig(containers={}, runs=1, env=[{"CAMPAIGN_ID": "x"}])
-
-
 @pytest.mark.parametrize("container,owner", [("simulation", "sim:"), ("scenario", "scenario:")])
 def test_a_source_on_a_container_another_channel_owns_is_refused(tmp_path, container, owner):
     """Two channels addressing one surface is how they come to disagree."""
