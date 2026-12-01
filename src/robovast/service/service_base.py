@@ -3259,8 +3259,6 @@ class ServiceBase(RobovastInterface):
         from robovast.common.execution import is_build_image_ref
         from robovast.service.container_exec import query_slot, result_from, stage, validate
         validate(request)
-        slot = self._exec_user_slot(request.workspace_id, request.campaign_id,
-                                    getattr(request, "image_family", ""))
         vast_file = self._exec_vast_file(request)
         # Staging a configuration composes the file, and composition reaches whatever it asks
         # a container for -- a variation's helper image, a generator's, the simulator's
@@ -3301,6 +3299,11 @@ class ServiceBase(RobovastInterface):
                     request.workspace_id)["workspace_id"]
                 spec.workspace_dir = str(
                     self.store.registry.project_dir(spec.workspace_id))
+            # Keyed once the source is resolved, so a workspace's name and its id hold one
+            # container.
+            slot = self._exec_user_slot(spec.workspace_id if request.workspace_id else "",
+                                        request.campaign_id,
+                                        getattr(request, "image_family", ""))
         except Exception:
             spec.close()
             raise
