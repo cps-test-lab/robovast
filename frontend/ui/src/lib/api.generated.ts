@@ -1522,7 +1522,10 @@ export interface paths {
         put?: never;
         /** Exec In Container */
         post: operations["exec_in_container_exec_post"];
-        /** Stop Exec Container */
+        /**
+         * Stop Exec Container
+         * @description Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.
+         */
         delete: operations["stop_exec_container_exec_delete"];
         options?: never;
         head?: never;
@@ -2909,10 +2912,10 @@ export interface components {
         };
         /**
          * ExecContainerState
-         * @description State of the single exec container, as of one call.
+         * @description State of one exec container, as of one call.
          *
          *     Also embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can
-         *     attribute the shortfall to its own held container instead of guessing.
+         *     attribute the shortfall to held containers instead of guessing.
          */
         ExecContainerState: {
             /**
@@ -4082,7 +4085,10 @@ export interface components {
             disk_node: string | null;
             /** Disk Unavailable */
             disk_unavailable: string | null;
-            exec_container: components["schemas"]["ExecContainerState"] | null;
+            /** Exec Containers */
+            exec_containers: {
+                [key: string]: components["schemas"]["ExecContainerState"];
+            };
             /**
              * Jobs Pending
              * @default 0
@@ -7906,7 +7912,11 @@ export interface operations {
     };
     stop_exec_container_exec_delete: {
         parameters: {
-            query?: never;
+            query?: {
+                workspace_id?: string;
+                campaign_id?: string;
+                image_family?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7920,6 +7930,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExecStopResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

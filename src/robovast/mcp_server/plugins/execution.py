@@ -889,11 +889,11 @@ def exec_in_container(command: str = "", workspace_id: str = "", config_path: st
     implicitly, so ``build_experiment_image`` first. ``campaign_id`` runs the image that
     campaign recorded: "what did that run actually see?". ``container.image`` names what ran.
 
-    **At most one container exists at a time**, so ``reused: false`` means a fresh one and
-    whatever the previous ran is gone; ``stop_container`` ends it. A started scenario logs
-    to ``log_path`` *inside* the container, not ``stdout`` — read it with a follow-up
-    ``command="tail -200 <log_path>"``. Reuse keys on the image ref, so ``fresh`` is how you
-    ask whether a re-pushed floating tag's bytes landed.
+    ``keep_alive`` holds **one container per source**, reached only by calls naming it;
+    ``reused: false`` means a fresh one. ``stop_container`` with the source ends it. A
+    started scenario logs to ``log_path`` *inside* the container — ``tail`` it in a follow-up.
+    Reuse keys on the image ref, so ``fresh`` is how you ask whether a re-pushed floating
+    tag's bytes landed.
 
     Args:
         command: Shell command; pipes and ``&&`` work. Empty needs ``config_name``.
@@ -934,21 +934,21 @@ def exec_in_container(command: str = "", workspace_id: str = "", config_path: st
     if not out.get("log_path"):
         out.pop("log_path", None)
     # A held container is a real resource — it can hold a stack's worth of memory and shows
-    # up in get_resource_usage as `exec_container` — and nothing else reaps it while the
+    # up in get_resource_usage under `exec_containers` — and nothing else reaps it while the
     # caller thinks it is done. That is worth one line; a plain call gets no hint.
     if (out.get("container") or {}).get("kept"):
-        out["next_step"] = "stop_container() when done with this container"
+        source = (f"workspace_id={workspace_id!r}" if workspace_id
+                  else f"campaign_id={campaign_id!r}")
+        out["next_step"] = f"stop_container({source}) when done with this container"
     return out
 
 
-@lacks("exec_in_container holds one container at a time, so there is nothing to name")
-def stop_container() -> dict:
-    """Stop the held ``exec_in_container`` container. Frees the memory it holds.
-
-    Nothing held reports ``stopped: false``, which is an empty result rather than an error.
-    """
+def stop_container(workspace_id: str = "", campaign_id: str = "") -> dict:
+    """Stop the container ``exec_in_container`` holds for one source, named as that call
+    named it. Others' are left alone; nothing held is ``stopped: false``, not an error."""
     client = service_access.require_service()
-    return client.stop_exec_container().model_dump()
+    return client.stop_exec_container(workspace_id=workspace_id,
+                                      campaign_id=campaign_id).model_dump()
 
 
 # -- Plugin class ------------------------------------------------------------

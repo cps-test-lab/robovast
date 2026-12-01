@@ -25,14 +25,16 @@ from robovast.service import container_exec as ce
 from robovast.service.interface import ExecRequest
 
 VAST = "configs/examples/ros2_basic/ros2_service.vast"
+#: The slot of the container held for one source, which almost every test is about.
+MINE = ce.user_slot(("workspace", "w"))
 
 
 class FakeRunner:
     """Records what a runner was asked to do, and can pretend to be busy.
 
-    Slot-aware, because the runner is: ``alive`` and ``busy`` stay scalars meaning *the user
-    slot*, which is what almost every test is about, while ``live`` carries every slot so a
-    test can assert that one slot's teardown left another alone.
+    Slot-aware, because the runner is: ``alive`` means :data:`MINE`'s container, which is
+    what almost every test is about, ``busy`` answers for every slot, and ``live`` carries
+    every slot so a test can assert that one slot's teardown left another alone.
     """
 
     def __init__(self):
@@ -43,35 +45,34 @@ class FakeRunner:
         self.stops = 0
         self.live = {}
 
-    # ``alive`` is the user slot's, so the tests that predate slots read unchanged.
     @property
     def alive(self):
-        return self.live.get(ce.SLOT_USER, False)
+        return self.live.get(MINE, False)
 
     @alive.setter
     def alive(self, value):
-        self.live[ce.SLOT_USER] = bool(value)
+        self.live[MINE] = bool(value)
 
-    def run_once(self, spec, limit_s):
-        self.once.append((spec.command, limit_s))
+    def run_once(self, spec, limit_s, slot):
+        self.once.append((spec.command, limit_s, slot))
         return (0, "once-out", "", False)
 
-    def start_held(self, spec, deadline_s, slot=ce.SLOT_USER):
+    def start_held(self, spec, deadline_s, slot):
         self.live[slot] = True
         self.starts.append((spec.config_name, deadline_s, slot))
 
-    def exec_in_held(self, spec, limit_s, detach, slot=ce.SLOT_USER):
+    def exec_in_held(self, spec, limit_s, detach, slot):
         self.execs.append((spec.command, limit_s, detach, slot))
         return (0, "held-out", "", False)
 
-    def stop_held(self, slot=ce.SLOT_USER):
+    def stop_held(self, slot):
         self.stops += 1
         return bool(self.live.pop(slot, False))
 
-    def held_workload_running(self, slot=ce.SLOT_USER):
+    def held_workload_running(self, slot):
         return self.busy
 
-    def held_container_alive(self, slot=ce.SLOT_USER):
+    def held_container_alive(self, slot):
         return bool(self.live.get(slot, False))
 
     def sweep_held(self):
@@ -233,34 +234,36 @@ def test_the_runner_starts_a_detached_scenario_from_the_shared_script():
             f"the runner builds the start script inline again ({built_inline})"
 
 
-# -- lifetime: at most one container ----------------------------------------
+# -- lifetime: at most one container per slot --------------------------------
 
 
 def test_a_one_shot_leaves_nothing_behind():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=False, identity=("a",))
-    assert mgr.state() is None
+    mgr.run(_spec(), 300, keep_alive=False, slot=MINE, identity=("a",))
+    assert mgr.state(MINE) is None
     assert not runner.alive
 
 
-def test_a_one_shot_first_discards_a_held_container():
-    # Otherwise "one-shot" would quietly inherit whatever the held container was left in.
+def test_a_one_shot_runs_in_a_container_of_its_own_and_leaves_the_held_one():
+    # A clean container either way: the one-shot inherits nothing, and takes nothing away.
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    mgr.run(_spec(), 300, keep_alive=False, identity=("a",))
-    assert mgr.state() is None
-    assert not runner.alive
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=False, slot=MINE, identity=("a",))
+    (_command, _limit, once_slot), = runner.once
+    assert once_slot not in (MINE, "") and not ce.is_user_slot(once_slot)
+    assert mgr.state(MINE) is not None
+    assert runner.alive
 
 
 def test_the_same_source_reuses_the_container():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    assert mgr.state().reused is False
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    assert mgr.state().reused is True
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert mgr.state(MINE).reused is False
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert mgr.state(MINE).reused is True
     assert len(runner.starts) == 1
 
 
@@ -275,10 +278,10 @@ def test_fresh_replaces_a_container_the_same_source_would_have_reused():
     """
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",), fresh=True)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",), fresh=True)
 
-    assert mgr.state().reused is False, "a replaced container is not a reused one"
+    assert mgr.state(MINE).reused is False, "a replaced container is not a reused one"
     assert len(runner.starts) == 2
 
 
@@ -291,10 +294,10 @@ def test_fresh_is_not_part_of_the_identity():
     """
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",), fresh=True)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",), fresh=True)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
 
-    assert mgr.state().reused is True, "the container a fresh call made is reusable"
+    assert mgr.state(MINE).reused is True, "the container a fresh call made is reusable"
     assert len(runner.starts) == 1
 
 
@@ -316,43 +319,142 @@ def test_fresh_replaces_a_query_pool_container_too():
     assert len(runner.starts) == starts_after_first + 1
 
 
-def test_a_different_source_replaces_an_idle_container_and_says_so():
+def test_a_different_configuration_replaces_an_idle_container_and_says_so():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    mgr.run(_spec(), 300, keep_alive=True, identity=("b",))
-    assert mgr.state().reused is False
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("b",))
+    assert mgr.state(MINE).reused is False
     assert len(runner.starts) == 2
 
 
-def test_a_different_source_is_refused_while_something_is_still_running():
+def test_a_different_configuration_is_refused_while_something_is_still_running():
     # Replacing would kill a scenario the caller deliberately started — a destructive
     # act inferred from a changed argument rather than asked for.
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     runner.busy = True
     with pytest.raises(ValueError, match="stop_container"):
-        mgr.run(_spec(), 300, keep_alive=True, identity=("b",))
+        mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("b",))
     assert len(runner.starts) == 1, "the live container must not have been replaced"
+
+
+# -- callers: one held container per source, out of each other's reach -------
+
+THEIRS = ce.user_slot(("workspace", "other"))
+
+
+def test_two_callers_hold_a_container_each_at_once():
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+
+    assert runner.live[MINE] is True and runner.live[THEIRS] is True
+    assert mgr.state(MINE).reused is False and mgr.state(THEIRS).reused is False
+    assert [slot for _c, _l, _d, slot in runner.execs] == [MINE, THEIRS]
+    # Each keeps its own: a follow-up joins the caller's container, not the newest one.
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert mgr.state(MINE).reused is True
+    assert len(runner.starts) == 2
+
+
+def test_one_callers_one_shot_leaves_anothers_held_container_alone():
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+    runner.busy = True     # their scenario is running
+    stops = runner.stops
+
+    mgr.run(_spec(), 300, keep_alive=False, slot=MINE, identity=("a",))
+
+    assert runner.live[THEIRS] is True
+    assert mgr.state(THEIRS) is not None
+    assert runner.stops == stops, "a one-shot stopped a held container"
+
+
+def test_one_callers_stop_leaves_anothers_held_container_alone():
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+
+    stopped = mgr.stop(MINE)
+
+    assert stopped.stopped is True and stopped.target == ce.container_name(MINE)
+    assert MINE not in runner.live
+    assert runner.live[THEIRS] is True and mgr.state(THEIRS) is not None
+    assert mgr.stop(MINE).stopped is False, "nothing of theirs is reached by asking again"
+
+
+def test_a_run_outside_the_query_pool_needs_a_user_slot():
+    mgr = ce.ContainerExecManager(FakeRunner())
+    for slot in ("", ce.query_slot(("q",))):
+        with pytest.raises(ValueError, match="not a user slot"):
+            mgr.run(_spec(), 300, keep_alive=True, slot=slot, identity=("a",))
+
+
+def test_beyond_the_cap_a_new_container_is_refused_and_none_is_taken(monkeypatch):
+    from robovast.common.errors import ExecContainersFull
+    monkeypatch.setattr(ce, "USER_POOL_MAX", 2)
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+
+    third = ce.user_slot(("campaign", "c"))
+    with pytest.raises(ExecContainersFull, match="limit") as refused:
+        mgr.run(_spec(), 300, keep_alive=True, slot=third, identity=("c",))
+    assert "stop_container" in refused.value.next_step
+    with pytest.raises(ExecContainersFull):
+        mgr.run(_spec(), 300, keep_alive=False, slot=third, identity=("c",))
+    assert runner.live == {MINE: True, THEIRS: True} and not runner.once
+
+    # A source that already holds one keeps using it, and a stop makes room.
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.stop(THEIRS)
+    mgr.run(_spec(), 300, keep_alive=True, slot=third, identity=("c",))
+    assert runner.live[third] is True
+
+
+def test_a_running_one_shot_counts_against_the_cap(monkeypatch):
+    from robovast.common.errors import ExecContainersFull
+    monkeypatch.setattr(ce, "USER_POOL_MAX", 1)
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+    refused = []
+
+    def run_once(spec, limit_s, slot):
+        try:
+            mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
+        except ExecContainersFull as e:
+            refused.append(e)
+        return (0, "", "", False)
+
+    runner.run_once = run_once
+    mgr.run(_spec(), 300, keep_alive=False, slot=MINE, identity=("a",))
+    assert refused, "a held container started while the one-shot ran"
+    # Over once it returned.
+    mgr.run(_spec(), 300, keep_alive=True, slot=THEIRS, identity=("b",))
 
 
 def test_a_scenario_is_detached_but_a_command_is_not():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(command=""), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(command=""), 300, keep_alive=True, slot=MINE, identity=("a",))
     assert runner.execs[-1][2] is True
-    mgr.run(_spec(command="ls"), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(command="ls"), 300, keep_alive=True, slot=MINE, identity=("a",))
     assert runner.execs[-1][2] is False
 
 
 def test_stopping_reports_truthfully_and_is_idempotent():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    assert mgr.stop().stopped is True
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert mgr.stop(MINE).stopped is True
     # "there was nothing to stop" is an empty result, not a failure.
-    assert mgr.stop().stopped is False
+    assert mgr.stop(MINE).stopped is False
 
 
 def test_a_stray_container_is_stopped_even_without_a_record():
@@ -361,7 +463,7 @@ def test_a_stray_container_is_stopped_even_without_a_record():
     runner = FakeRunner()
     runner.alive = True
     mgr = ce.ContainerExecManager(runner)
-    assert mgr.stop().stopped is True
+    assert mgr.stop(MINE).stopped is True
 
 
 # -- a record is not a container --------------------------------------------
@@ -374,11 +476,11 @@ def test_a_slot_whose_container_died_is_not_reused():
     can exec at all -- a verdict about the cluster drawn from one dead pod."""
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     assert len(runner.starts) == 1
 
     runner.alive = False                      # its deadline killed it; the record remains
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
 
     assert len(runner.starts) == 2, "a dead container was reused instead of replaced"
 
@@ -388,13 +490,13 @@ def test_the_reaper_drops_a_slot_whose_container_is_gone():
     notices it."""
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     runner.alive = False
 
     deadline = time.monotonic() + 5
-    while mgr.state() is not None and time.monotonic() < deadline:
+    while mgr.state(MINE) is not None and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert mgr.state() is None, "a slot whose container is gone was kept"
+    assert mgr.state(MINE) is None, "a slot whose container is gone was kept"
 
 
 def test_a_probe_that_cannot_answer_replaces_rather_than_reuses():
@@ -404,13 +506,13 @@ def test_a_probe_that_cannot_answer_replaces_rather_than_reuses():
     deployment being unable to exec."""
 
     class Unanswerable(FakeRunner):
-        def held_container_alive(self, slot=ce.SLOT_USER):
+        def held_container_alive(self, slot):
             raise RuntimeError("the runner could not be asked")
 
     runner = Unanswerable()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     assert len(runner.starts) == 2, "an unconfirmable container was reused"
 
 
@@ -420,14 +522,14 @@ def test_a_probe_that_cannot_answer_does_not_reap_a_live_container():
     answer is not evidence that there is nothing there."""
 
     class Unanswerable(FakeRunner):
-        def held_container_alive(self, slot=ce.SLOT_USER):
+        def held_container_alive(self, slot):
             raise RuntimeError("the runner could not be asked")
 
     runner = Unanswerable()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     time.sleep(0.3)
-    assert mgr.state() is not None, "a live container was reaped on a failed probe"
+    assert mgr.state(MINE) is not None, "a live container was reaped on a failed probe"
 
 
 # -- the reaper's two clocks ------------------------------------------------
@@ -437,11 +539,11 @@ def test_an_idle_container_is_reaped(monkeypatch):
     monkeypatch.setattr(ce, "IDLE_REAP_S", 0.2)
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     deadline = time.monotonic() + 5
-    while mgr.state() is not None and time.monotonic() < deadline:
+    while mgr.state(MINE) is not None and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert mgr.state() is None
+    assert mgr.state(MINE) is None
     assert not runner.alive
 
 
@@ -452,33 +554,33 @@ def test_a_running_workload_is_not_idle_reaped(monkeypatch):
     runner = FakeRunner()
     runner.busy = True
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
     time.sleep(0.6)
-    assert mgr.state() is not None
-    assert mgr.state().idle_expires_in_s is None, "no idle countdown while busy"
+    assert mgr.state(MINE) is not None
+    assert mgr.state(MINE).idle_expires_in_s is None, "no idle countdown while busy"
 
 
 def test_the_hard_deadline_fires_even_with_a_running_workload():
     runner = FakeRunner()
     runner.busy = True
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    mgr._held[ce.SLOT_USER]["deadline"] = time.monotonic() + 0.1
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    mgr._held[MINE]["deadline"] = time.monotonic() + 0.1
     deadline = time.monotonic() + 5
-    while mgr.state() is not None and time.monotonic() < deadline:
+    while mgr.state(MINE) is not None and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert mgr.state() is None
+    assert mgr.state(MINE) is None
 
 
 def test_an_unanswerable_probe_counts_as_busy_rather_than_reaping_a_live_run():
     class Unreachable(FakeRunner):
-        def held_workload_running(self, slot=ce.SLOT_USER):
+        def held_workload_running(self, slot):
             raise RuntimeError("docker unreachable")
 
     runner = Unreachable()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("a",))
-    assert mgr.state().idle_expires_in_s is None
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("a",))
+    assert mgr.state(MINE).idle_expires_in_s is None
 
 
 # -- staging ----------------------------------------------------------------
@@ -565,10 +667,10 @@ def test_staging_is_cleaned_up_and_survives_a_held_container():
     staging = spec._staging_dir
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner)
-    mgr.run(spec, 300, keep_alive=True, identity=("a",))
+    mgr.run(spec, 300, keep_alive=True, slot=MINE, identity=("a",))
     # Still mounted as /config while the container is held.
     assert os.path.isdir(staging)
-    mgr.stop()
+    mgr.stop(MINE)
     assert not os.path.exists(staging), "the held container's /config leaked"
 
 
@@ -591,7 +693,8 @@ def test_a_result_names_the_image_it_ran_even_without_a_held_container():
 def test_a_one_shot_cleans_up_its_own_staging():
     spec, _data, _limit, _src = _staged("minimal", "ls")
     staging = spec._staging_dir
-    ce.ContainerExecManager(FakeRunner()).run(spec, 300, keep_alive=False, identity=("a",))
+    ce.ContainerExecManager(FakeRunner()).run(spec, 300, keep_alive=False, slot=MINE,
+                                              identity=("a",))
     assert not os.path.exists(staging)
 
 
@@ -615,37 +718,28 @@ def test_a_project_directory_with_no_vast_file_is_an_error(tmp_path):
 
 
 def test_a_one_shot_does_not_touch_a_held_query_container():
-    """The regression the single slot caused, from the user slot's side.
-
-    ``run()`` with ``keep_alive=False`` stops what is held — that is deliberate, so a
-    one-shot never inherits state. Before slots it stopped the *only* container, so a
-    plain exec threw away a query container that had cost 7-15 s to start.
-    """
+    """A plain exec must not throw away a query container that cost 7-15 s to start."""
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
     mgr.run(_spec(), 300, keep_alive=True, identity=("q",), query=True)
     slot = ce.query_slot(("q",))
     assert runner.live[slot] is True
 
-    mgr.run(_spec(), 300, keep_alive=False, identity=("user",))
+    mgr.run(_spec(), 300, keep_alive=False, slot=MINE, identity=("user",))
     assert runner.live.get(slot) is True, "a one-shot must not reap the query pool"
 
 
 def test_a_query_does_not_destroy_the_callers_held_container():
-    """And from the query's side — the failure this whole split exists to stop.
-
-    Measured against the live service before the fix: hold a container, write a file in
-    it, make one read-only introspection call, and both the file and the container are
-    gone. Six MCP tools did exactly that on every call.
-    """
+    """A read-only introspection call must leave a held container, and what was written
+    in it, where it was."""
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("mine",))
-    assert mgr.state() is not None
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("mine",))
+    assert mgr.state(MINE) is not None
 
     mgr.run(_spec(), 300, keep_alive=True, identity=("q",), query=True)
-    assert mgr.state() is not None, "the caller's container must survive a query"
-    assert runner.live[ce.SLOT_USER] is True
+    assert mgr.state(MINE) is not None, "the caller's container must survive a query"
+    assert runner.live[MINE] is True
 
 
 def test_two_images_of_one_campaign_get_two_query_containers():
@@ -675,7 +769,7 @@ def test_the_query_pool_evicts_rather_than_growing():
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
     for i in range(ce.QUERY_POOL_MAX + 2):
         mgr.run(_spec(), 300, keep_alive=True, identity=(f"w{i}",), query=True)
-    held = [s for s in runner.live if s != ce.SLOT_USER]
+    held = [s for s in runner.live if s.startswith(ce.SLOT_QUERY_PREFIX)]
     assert len(held) <= ce.QUERY_POOL_MAX
     # The oldest went, the newest stayed.
     assert ce.query_slot(("w0",)) not in runner.live
@@ -698,11 +792,11 @@ def test_stop_container_leaves_the_query_pool_alone():
     make the next introspection call pay a cold start they never asked for."""
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("mine",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("mine",))
     mgr.run(_spec(), 300, keep_alive=True, identity=("q",), query=True)
 
-    mgr.stop()
-    assert ce.SLOT_USER not in runner.live
+    mgr.stop(MINE)
+    assert MINE not in runner.live
     assert runner.live[ce.query_slot(("q",))] is True
 
     # Shutdown, by contrast, takes everything.
@@ -713,10 +807,10 @@ def test_stop_container_leaves_the_query_pool_alone():
 def test_every_slot_is_reported_so_the_runner_is_not_read_as_emptier_than_it_is():
     runner = FakeRunner()
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
-    mgr.run(_spec(), 300, keep_alive=True, identity=("mine",))
+    mgr.run(_spec(), 300, keep_alive=True, slot=MINE, identity=("mine",))
     mgr.run(_spec(), 300, keep_alive=True, identity=("q",), query=True)
     states = mgr.states()
-    assert set(states) == {ce.SLOT_USER, ce.query_slot(("q",))}
+    assert set(states) == {MINE, ce.query_slot(("q",))}
 
 
 def test_a_query_slot_key_is_a_usable_container_name():
@@ -726,8 +820,7 @@ def test_a_query_slot_key_is_a_usable_container_name():
     name = ce.container_name(slot)
     assert name.startswith(ce.CONTAINER_NAME + "-")
     assert "/" not in name and len(name) < 64
-    # The user slot keeps the bare name, so an older service's stray is still found.
-    assert ce.container_name(ce.SLOT_USER) == ce.CONTAINER_NAME
+    assert ce.container_name(MINE).startswith(ce.CONTAINER_NAME + "-")
 
 
 # -- holding a variation's auxiliary container -------------------------------
@@ -790,7 +883,7 @@ def test_an_aux_hold_shares_the_query_pools_cap():
     mgr = ce.ContainerExecManager(runner, poll_s=0.05)
     for i in range(ce.QUERY_POOL_MAX + 2):
         mgr.hold(_held_aux(), ("aux", f"preview-{i}", "aux-builder"), 300)
-    held = [s for s in runner.live if s != ce.SLOT_USER]
+    held = [s for s in runner.live if s != MINE]
     assert len(held) <= ce.QUERY_POOL_MAX
 
 

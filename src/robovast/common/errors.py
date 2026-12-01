@@ -192,6 +192,15 @@ class ImageNotBuilt(ActionableError):
     """
 
 
+class ExecContainersFull(ActionableError):
+    """An exec would start a container while callers already have as many as the service allows.
+
+    Refused rather than made room for: every container counted is some caller's -- held for
+    a source, or running a one-shot -- and taking one away would destroy work its caller is
+    still doing. The count is :data:`~robovast.service.container_exec.USER_POOL_MAX`.
+    """
+
+
 class AuxContainerUnavailable(ActionableError):
     """A variation needs an auxiliary container and nothing can provide one here.
 

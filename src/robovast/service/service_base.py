@@ -1927,8 +1927,8 @@ class ServiceBase(RobovastInterface):
         # than the sampling window, and a stale "still holding 6 GB" would be worse than
         # not reporting it at all.
         return usage.model_copy(update={
-            "exec_container": self._exec_container_state(),
-            "query_containers": self._query_container_states()})
+            "exec_containers": self._exec_container_states(user=True),
+            "query_containers": self._exec_container_states(user=False)})
 
     def service_cache(self) -> ServiceCache:
         return self._sweep_caches(clear=False)
@@ -2116,35 +2116,21 @@ class ServiceBase(RobovastInterface):
         return CampaignTablesCleared(campaign_id=campaign_id,
                                      freed_bytes=clear_tables(str(campaign_dir)))
 
-    def _exec_container_state(self):
-        """The held exec container, or ``None`` — without creating a manager.
+    def _exec_container_states(self, *, user: bool) -> dict:
+        """The held exec containers by slot -- the sources' with *user*, else the query
+        pool's -- ``{}`` when there are none, without creating a manager.
 
         Reading capacity must not start a reaper thread or reap a stray container as a
         side effect; a service that never execs should behave exactly as before.
         """
-        if self._exec_mgr is None:
-            return None
-        try:
-            return self._exec_mgr.state()
-        except Exception as e:  # noqa: BLE001 - capacity must still be answerable
-            logger.debug("could not read exec container state: %s", e)
-            return None
-
-    def _query_container_states(self) -> dict:
-        """The held query containers by slot, ``{}`` when there are none.
-
-        Separate from the one above because they are separate occupancy: a service holding
-        three query containers while reporting only the caller's would look like it had
-        capacity it does not have. Same no-side-effects rule.
-        """
-        from robovast.service.container_exec import SLOT_USER
+        from robovast.service.container_exec import is_user_slot
         if self._exec_mgr is None:
             return {}
         try:
             return {slot: state for slot, state in self._exec_mgr.states().items()
-                    if slot != SLOT_USER}
+                    if is_user_slot(slot) == user}
         except Exception as e:  # noqa: BLE001 - capacity must still be answerable
-            logger.debug("could not read query container states: %s", e)
+            logger.debug("could not read exec container states: %s", e)
             return {}
 
     @abstractmethod
@@ -3214,7 +3200,7 @@ class ServiceBase(RobovastInterface):
 
     @property
     def _exec_manager(self):
-        """The single-container manager, created on first use.
+        """The exec container manager, created on first use.
 
         Lazily built so a service that never execs starts no reaper thread, and so a
         stray container from a previous process is reaped exactly once, when the
@@ -3239,9 +3225,9 @@ class ServiceBase(RobovastInterface):
     def _reap_stray_exec_container(self) -> None:
         """Remove every exec workload left behind by a previous service process.
 
-        Through the runner's own sweep (:meth:`_exec_runner`) rather than removing one fixed
-        name: the user slot has a fixed name, but a query workload's carries a hash of the
-        identity it was started for, and nothing persists those across a restart.
+        Through the runner's own sweep (:meth:`_exec_runner`) rather than by name: a
+        workload's name carries a hash of the source or identity it was started for, and
+        nothing persists those across a restart.
         """
         try:
             removed = self._exec_runner().sweep_held()
@@ -3271,9 +3257,10 @@ class ServiceBase(RobovastInterface):
 
     def exec_in_container(self, request) -> "ExecResult":  # noqa: F821
         from robovast.common.execution import is_build_image_ref
-        from robovast.service.container_exec import (SLOT_USER, query_slot, result_from,
-                                                     stage, validate)
+        from robovast.service.container_exec import query_slot, result_from, stage, validate
         validate(request)
+        slot = self._exec_user_slot(request.workspace_id, request.campaign_id,
+                                    getattr(request, "image_family", ""))
         vast_file = self._exec_vast_file(request)
         # Staging a configuration composes the file, and composition reaches whatever it asks
         # a container for -- a variation's helper image, a generator's, the simulator's
@@ -3333,15 +3320,39 @@ class ServiceBase(RobovastInterface):
         query = bool(getattr(request, "query", False))
         out = self._exec_manager.run(spec, limit_s,
                                     keep_alive=request.keep_alive,
-                                    identity=identity, query=query,
+                                    identity=identity, slot="" if query else slot,
+                                    query=query,
                                     fresh=bool(getattr(request, "fresh", False)))
-        # Report the slot this call actually used. Reporting the user's for a query would
-        # tell a caller their container had been replaced when it had not been touched.
-        slot = query_slot(identity) if query else SLOT_USER
+        # Report the container this call actually used: a query's is in the pool, and a
+        # one-shot's is gone, whatever the source holds.
+        if query:
+            used = self._exec_manager.state(query_slot(identity))
+        elif request.keep_alive:
+            used = self._exec_manager.state(slot)
+        else:
+            used = None
         return result_from(out, spec=spec, limit_s=limit_s,
                            limit_source=limit_source,
                            duration_s=time.monotonic() - started,
-                           container=self._exec_manager.state(slot))
+                           container=used)
+
+    def _exec_user_slot(self, workspace_id: str, campaign_id: str, image_family: str) -> str:
+        """The slot of the container held for the one source named.
+
+        A workspace is resolved to its id, so its name and its id address one container.
+        """
+        from robovast.service.container_exec import user_slot
+        named = [(kind, value) for kind, value in (("workspace", workspace_id),
+                                                   ("campaign", campaign_id),
+                                                   ("image_family", image_family)) if value]
+        if len(named) != 1:
+            raise ValueError(
+                "name the source the container is held for: exactly one of workspace_id, "
+                f"campaign_id or image_family, not {len(named)}")
+        kind, value = named[0]
+        if kind == "workspace":
+            value = self.store.registry.require(value)["workspace_id"]
+        return user_slot((kind, value))
 
     def _exec_image(self, vast_file: str, container: "str | None" = None,
                     campaign_id: str = "") -> str:
@@ -3477,10 +3488,10 @@ class ServiceBase(RobovastInterface):
         message, next_step = not_built_message(container_name, build_id, status)
         raise ImageNotBuilt(message, next_step=next_step)
 
-    def stop_exec_container(self) -> "ExecStopResult":  # noqa: F821
-        # Every test of this verb uses a fake transport, so nothing here is exercised by
-        # them: a stale name in this body raises NameError in production only.
-        return self._exec_manager.stop()
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = "") -> "ExecStopResult":  # noqa: F821
+        return self._exec_manager.stop(
+            self._exec_user_slot(workspace_id, campaign_id, image_family))
 
     def resolve_image(self, request) -> "ImageResolution":  # noqa: F821
         """Same resolution :meth:`exec_in_container` runs internally, without the run.

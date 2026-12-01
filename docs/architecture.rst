@@ -553,11 +553,18 @@ of that output.
 job's container or pod. To inspect a live stack, the caller starts that stack in its own exec
 container.
 
-**One container, so there is no state to manage.** At most one exists at a time, under a
-fixed name (``robovast-exec``). That removes
-session ids, a listing operation, and the leak class: a stray container is found and reaped
-by name at service start. Its cost is reported instead of hidden — ``ResourceUsage`` carries
-``exec_container``, so a cluster with no room can be attributed to the caller's own container.
+**One container per source, so there is no session to manage.** A held container belongs to
+the source the exec names -- a workspace, a campaign or an image family -- and is addressed by
+naming that source again, so no other caller's exec or stop reaches it. The source is the key,
+not the credential: every caller presents the same shared token, a principal's name is
+self-declared and may be absent, while a source is named on every call and is what access
+already turns on. A one-shot runs in a container of its own and touches no held one. Held
+and one-shot containers together are capped (``USER_POOL_MAX`` in
+``robovast.service.container_exec``), and a call beyond it is refused with
+``ExecContainersFull`` rather than taking anyone's container. Every exec container carries one
+label, so strays are found and reaped by it at service start. Their cost is reported instead
+of hidden — ``ResourceUsage`` carries ``exec_containers``, so a cluster with no room can be
+attributed to held containers.
 
 Two clocks bound it, and keeping them apart is load-bearing: an **idle** reap that runs
 only while nothing the tool started is alive (otherwise a running scenario would be killed

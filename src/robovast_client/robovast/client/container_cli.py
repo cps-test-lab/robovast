@@ -68,10 +68,11 @@ def exec_command(shell_command, workspace_id, config_path, campaign_id, config_n
     matters is often not in the same one as the thing being debugged, and only the
     simulation container has the simulator in it.
 
-    There is at most one such container at a time; ``vast container stop``
-    ends it. No ``--timeout``: the limit is derived from what is being run (the
-    project's ``execution.timeout`` for a scenario, a fixed cap for a command) and
-    reported with the result.
+    ``--keep-alive`` holds one container per workspace or campaign, which only calls naming
+    the same one reach; ``vast container stop`` with that ``--workspace`` or ``--campaign``
+    ends it. Without it the command runs in a container of its own. No ``--timeout``: the
+    limit is derived from what is being run (the project's ``execution.timeout`` for a
+    scenario, a fixed cap for a command) and reported with the result.
 
     A command that fails or times out makes this exit as failed. Its own exit status is on
     the ``[exit ...]`` line and not passed through, where it would read as one of ``vast``'s.
@@ -109,12 +110,21 @@ def exec_command(shell_command, workspace_id, config_path, campaign_id, config_n
 
 
 @container.command('stop')
-def stop_container():
-    """Stop the held container-exec container, if there is one."""
+@click.option('--workspace', 'workspace_id', default='',
+              help='The workspace the container is held for.')
+@click.option('--campaign', 'campaign_id', default='',
+              help='The campaign the container is held for.')
+def stop_container(workspace_id, campaign_id):
+    """Stop the container held for one workspace or campaign, if there is one.
+
+    Name the source the ``--keep-alive`` exec named; containers held for others are left
+    alone.
+    """
     try:
         with service_client() as (client, label):
             _echo_target(label)
-            result = client.stop_exec_container()
+            result = client.stop_exec_container(workspace_id=workspace_id,
+                                                campaign_id=campaign_id)
     except Exception as e:  # noqa: BLE001
         handle_cli_exception(e)
         return

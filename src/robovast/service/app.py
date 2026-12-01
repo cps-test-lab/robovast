@@ -1908,9 +1908,14 @@ def build_app(impl: RobovastInterface, mount_mcp: bool = True,
     def exec_in_container(request: ExecRequest) -> ExecResult:
         return _guard(lambda: impl.exec_in_container(request))
 
-    @app.delete(Routes.EXEC, response_model=ExecStopResult, tags=["exec"])
-    def stop_exec_container() -> ExecStopResult:
-        return _guard(impl.stop_exec_container)
+    @app.delete(Routes.EXEC, response_model=ExecStopResult, tags=["exec"],
+                description="Stop the container held for the one source a query parameter "
+                            "names (workspace_id, campaign_id or image_family); other "
+                            "sources' containers are left alone.")
+    def stop_exec_container(workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = "") -> ExecStopResult:
+        return _guard(lambda: impl.stop_exec_container(
+            workspace_id=workspace_id, campaign_id=campaign_id, image_family=image_family))
 
     @app.post(Routes.EXEC_RESOLVE_IMAGE, response_model=ImageResolution, tags=["exec"])
     def resolve_image(request: ExecRequest) -> ImageResolution:

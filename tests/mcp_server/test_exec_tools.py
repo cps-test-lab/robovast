@@ -28,16 +28,16 @@ class _FakeClient:
         self.calls.append(("exec", request))
         return self._result
 
-    def stop_exec_container(self):
-        self.calls.append(("stop",))
-        return ExecStopResult(stopped=True, target="robovast-exec")
+    def stop_exec_container(self, workspace_id="", campaign_id="", image_family=""):
+        self.calls.append(("stop", workspace_id, campaign_id, image_family))
+        return ExecStopResult(stopped=True, target="robovast-exec-u0")
 
     def resource_usage(self):
         return ResourceUsage(
             backend="docker", cpu_capacity=8, cpu_used=1,
             memory_capacity_bytes=16, memory_used_bytes=2, parallel_runs=False,
-            exec_container=ExecContainerState(kept=True, image="img:1",
-                                              deadline_in_s=300))
+            exec_containers={"u0": ExecContainerState(kept=True, image="img:1",
+                                                      deadline_in_s=300)})
 
 
 @pytest.fixture
@@ -73,8 +73,8 @@ def test_the_docstring_explains_that_a_scenarios_output_is_a_file_not_stdout():
     assert "tail" in doc
 
 
-def test_the_single_container_rule_is_stated():
-    assert "At most one container" in execution.exec_in_container.__doc__
+def test_the_one_container_per_source_rule_is_stated():
+    assert "one container per source" in execution.exec_in_container.__doc__
 
 
 # -- no route to a running campaign's container -----------------------------
@@ -169,15 +169,17 @@ def test_a_started_scenario_reports_its_log_path(monkeypatch):
 # -- stop, and attributing the memory it frees -----------------------------
 
 
-def test_stop_routes_and_reports(service):
-    assert execution.stop_container() == {"stopped": True, "target": "robovast-exec"}
+def test_stop_routes_the_source_and_reports(service):
+    assert execution.stop_container(campaign_id="c-1") == {
+        "stopped": True, "target": "robovast-exec-u0"}
+    assert service.calls == [("stop", "", "c-1", "")]
 
 
 def test_resource_usage_names_a_held_container(service):
     """A caller told only "the cluster is full" cannot discover its own container is why."""
     out = execution.get_resource_usage()
-    assert out["exec_container"]["kept"] is True
-    assert out["exec_container"]["image"] == "img:1"
+    assert out["exec_containers"]["u0"]["kept"] is True
+    assert out["exec_containers"]["u0"]["image"] == "img:1"
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +238,6 @@ def test_a_held_container_is_the_one_success_worth_a_hint(monkeypatch):
     monkeypatch.setattr(service_access, "service_client", lambda: _Client(True))
     assert execution.exec_in_container(command="ls", workspace_id="ws1",
                                 keep_alive=True)["next_step"] == (
-        "stop_container() when done with this container")
+        "stop_container(workspace_id='ws1') when done with this container")
     monkeypatch.setattr(service_access, "service_client", lambda: _Client(False))
     assert "next_step" not in execution.exec_in_container(command="ls", workspace_id="ws1")
