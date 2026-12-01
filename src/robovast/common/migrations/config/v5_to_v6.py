@@ -5,9 +5,10 @@ runs. In v6 it is the budget of one run, and a job's deadline is that budget tim
 holds. A file that packed ``k`` runs behind ``timeout: T`` asked for ``T`` seconds for ``k``
 runs; each run is now given ``ceil(T / k)``, the share the file allotted it.
 
-``runs_per_job`` itself is kept as written: it means the same in both versions. Where the
-current schema refuses it -- more than one run per job outside ``mode: base`` -- validation
-names it, rather than the step dropping a packing the author asked for.
+``runs_per_job`` itself is kept as written: in both versions it bounds the runs one job holds,
+and the current schema packs a configuration's own runs by it. Where that schema refuses it --
+more than one run per job outside ``mode: base`` -- validation names it, rather than the step
+dropping a packing the author asked for.
 
 At ``runs_per_job: 1`` the two meanings of ``timeout`` coincide, so it is left exactly as the
 author wrote it, comments and all.
