@@ -240,3 +240,37 @@ def test_each_workspace_holds_its_own_container(local, monkeypatch):
 
     assert slots == [user_slot(("workspace", first)), user_slot(("workspace", second)),
                      user_slot(("workspace", first))]
+
+
+@pytest.mark.parametrize("hold_by, call_by", [("id", "name"), ("name", "id")])
+def test_a_workspace_held_by_one_of_its_names_is_reused_by_the_other(local, monkeypatch,
+                                                                     hold_by, call_by):
+    # One slot is not enough: the container held there must also match the call's identity,
+    # or a call by the other name restarts it and loses what the holder started in it.
+    from robovast.service import container_exec as ce
+    from tests.service.test_container_exec import FakeRunner
+
+    workspace = local.store.registry.create("named")["workspace_id"]
+    local.store.registry.project_dir(workspace).mkdir(parents=True, exist_ok=True)
+    named = {"id": workspace, "name": "named"}
+    runner = FakeRunner()
+    mgr = ce.ContainerExecManager(runner)
+
+    monkeypatch.setattr(NullService, "_exec_manager", property(lambda self: mgr))
+    monkeypatch.setattr(NullService, "_exec_vast_file", lambda self, request: "x.vast")
+    monkeypatch.setattr(
+        NullService, "_resolve_exec_image",
+        lambda self, vast, container=None, campaign_id="", image_family="": ImageRef(
+            ref="img", identity="img", build_id=""))
+    monkeypatch.setattr("robovast.service.container_exec.stage",
+                        lambda *a, **kw: (_spec(), {}, 300, "command"))
+    monkeypatch.setattr("robovast.service.container_exec.result_from",
+                        lambda out, **kw: kw["container"])
+
+    held = local.exec_in_container(ExecRequest(command="true", workspace_id=named[hold_by],
+                                               keep_alive=True))
+    again = local.exec_in_container(ExecRequest(command="true", workspace_id=named[call_by],
+                                                keep_alive=True))
+
+    assert held.reused is False and again.reused is True
+    assert len(runner.starts) == 1

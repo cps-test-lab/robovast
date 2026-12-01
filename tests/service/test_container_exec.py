@@ -427,7 +427,7 @@ def test_the_cap_is_the_default_while_the_service_states_none(monkeypatch):
     assert ce.user_pool_max() == 12
 
 
-@pytest.mark.parametrize("raw", ["0", "-1", "two", "1.5"])
+@pytest.mark.parametrize("raw", ["0", "-1", "two", "1.5", "²"])
 def test_a_cap_that_is_not_a_positive_integer_refuses_the_manager(monkeypatch, raw):
     """Named and refused, not replaced by the default the operator did not mean."""
     monkeypatch.setenv(ce.USER_POOL_MAX_ENV, raw)

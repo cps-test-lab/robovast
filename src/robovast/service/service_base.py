@@ -3315,7 +3315,9 @@ class ServiceBase(RobovastInterface):
         # it was staged from, and an edited workspace is answered for by the bytes it no
         # longer holds -- a validate that keeps reporting the problem its own fix already
         # removed.
-        identity = (request.workspace_id, request.campaign_id,
+        # The resolved id, not the name the caller wrote: a workspace's name and its id reach
+        # one slot, and must match the container held there too.
+        identity = (spec.workspace_id if request.workspace_id else "", request.campaign_id,
                     getattr(request, "image_family", ""),
                     request.config_path, request.config_name, spec.image,
                     _workspace_sha(spec))
