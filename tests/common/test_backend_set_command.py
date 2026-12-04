@@ -63,3 +63,17 @@ def test_a_campaign_that_sets_no_such_key_composes_as_before(tmp_path, simulatio
     """An authored ``image:`` is the campaign's to choose, as documented: no refusal."""
     with pytest.raises(_Composing):
         validate_project_file(_project(tmp_path, **simulation), before_composing=_compose_marker)
+
+
+def test_composing_it_is_refused_before_a_container_is_asked_for(tmp_path, monkeypatch):
+    """Composition reached without validation refuses it too, before any generator, variation
+    or backend query starts a container for the campaign."""
+    import robovast.common.config_generation as gen  # pylint: disable=import-outside-toplevel
+
+    def _no_runner(*_args, **_kwargs):
+        raise AssertionError("a container was asked for before the refusal")
+
+    monkeypatch.setattr(gen, "_make_container_runner", _no_runner)
+    vast = _project(tmp_path, image="family:robovast-roqsim", command=["bash", "-c", "echo mine"])
+    with pytest.raises(ValueError, match=r"execution\.containers\.simulation\.command .*'roqsim'"):
+        gen.generate_scenario_variations(vast)
