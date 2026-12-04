@@ -795,7 +795,7 @@ def keys_the_backend_starts_with(execution: dict, base_dir: str = "") -> list:
     authored = containers.get(target) or {}
     found = []
     for key in _BACKEND_STARTED_KEYS:
-        if contributed.get(key) is None or authored.get(key) is None:
+        if not contributed.get(key) or authored.get(key) is None:
             continue
         found.append((target, key, (
             f"execution.containers.{target}.{key} is set, but simulator backend '{name}' "

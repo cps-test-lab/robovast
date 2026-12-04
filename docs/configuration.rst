@@ -975,8 +975,8 @@ Every block takes the same keys:
 ``backend``
    **``simulation`` only** — a simulator backend, which supplies the image, packages,
    environment and start command so the campaign does not restate them. The campaign may
-   set its own ``image`` and environment over the backend's; the start command is the
-   backend's alone. See :doc:`simulators`.
+   set its own ``image`` over the backend's; the start command is the backend's alone. See
+   :doc:`simulators`.
 
 A version-1 file spreads the same settings across four keys — ``execution.image``,
 ``execution.resources``, ``execution.secondary_containers`` and a top-level ``build:``
