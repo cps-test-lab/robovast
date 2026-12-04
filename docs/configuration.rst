@@ -968,13 +968,15 @@ Every block takes the same keys:
 ``command``
    What the container runs. Omitted for the roles RoboVAST drives itself — the scenario
    runner, and a sidecar's scenario-execution server (which is what makes it drivable
-   from a scenario with ``remote()``). Required for an ad-hoc container.
+   from a scenario with ``remote()``). Required for an ad-hoc container. Refused on a
+   container whose command the simulator ``backend`` sets: the run starts it with that one.
 ``resources``
    ``cpu`` / ``memory``, per container. See :ref:`resources <config-resources>`.
 ``backend``
    **``simulation`` only** — a simulator backend, which supplies the image, packages,
-   environment and start command so the campaign does not restate them. See
-   :doc:`simulators`.
+   environment and start command so the campaign does not restate them. The campaign may
+   set its own ``image`` and environment over the backend's; the start command is the
+   backend's alone. See :doc:`simulators`.
 
 A version-1 file spreads the same settings across four keys — ``execution.image``,
 ``execution.resources``, ``execution.secondary_containers`` and a top-level ``build:``
