@@ -158,6 +158,23 @@ def test_only_a_command_the_backend_sets_is_refused():
         "simulation": {"image": "sim:1", "command": ["sim"]}}}) == []
 
 
+def test_a_command_on_another_container_the_backend_contributes_stays_the_campaigns(monkeypatch):
+    """The run takes only the simulation container's command from the backend, so an authored
+    command on a sidecar the backend also contributes is the one that runs: no refusal."""
+    import robovast.common.simulators as mod
+
+    class SidecarBackend(RosOnlyBackend):
+        def containers(self, cfg, execution):
+            return {**super().containers(cfg, execution),
+                    "bridge": {"image": "bridge:1", "command": ["bridge", "--default"]}}
+
+    monkeypatch.setattr(mod, "resolve_backend", lambda name, base_dir="": SidecarBackend())
+    ex = {"mode": "ros2", "containers": {"simulation": {"backend": "side"},
+                                         "bridge": {"command": ["bridge", "--mine"]}}}
+    assert keys_the_backend_starts_with(ex) == []
+    assert apply_backend(ex)["containers"]["bridge"]["command"] == ["bridge", "--mine"]
+
+
 def test_a_query_is_asked_in_the_image_the_run_will_use():
     """``simulator_image`` and ``apply_backend`` answer one question, so they answer it alike.
 

@@ -160,11 +160,12 @@ class SimulatorBackend:
     def containers(self, cfg, execution: dict) -> dict:
         """Container blocks this backend contributes, keyed by container name.
 
-        Merged *underneath* what the campaign declared, so an author wins every key but a
-        ``command``. This is where a backend supplies its default image, and -- in the ``ros``
-        shape -- the command that starts the simulator in its own container. That command is
-        the backend's alone: the run takes it from here for each job, so a campaign that sets
-        one on the same container is refused (:func:`keys_the_backend_starts_with`).
+        Merged *underneath* what the campaign declared, so an author wins every key but the
+        ``simulation`` container's ``command``. This is where a backend supplies its default
+        image, and -- in the ``ros`` shape -- the command that starts the simulator in its own
+        container. That command is the backend's alone: the run takes it from here for each job,
+        so a campaign that sets one on ``simulation`` is refused
+        (:func:`keys_the_backend_starts_with`).
         """
         return {}
 
@@ -775,13 +776,13 @@ def apply_backend(execution: dict, base_dir: str = "") -> dict:
 
 def keys_the_backend_starts_with(execution: dict, base_dir: str = "") -> list:
     """``[(container, key, message)]`` for each key the campaign sets that its backend sets too
-    and the run takes from the backend: a container's ``command``.
+    and the run takes from the backend: the ``simulation`` container's ``command``.
 
     Every other key a backend contributes is a default the campaign may override
-    (:meth:`SimulatorBackend.containers`). A command is not: the run starts the container with
-    the backend's command for each job (:func:`sim_job_overlay`), since that command names the
-    job's world, so the campaign's own would never run. An empty list for a campaign with no
-    backend, or none of these keys set.
+    (:meth:`SimulatorBackend.containers`), and so is a command on any other container. The
+    ``simulation`` container's is not: the run starts it with the backend's command for each job
+    (:func:`sim_job_overlay`), since that command names the job's world, so the campaign's own
+    would never run. An empty list for a campaign with no backend, or none of these keys set.
     """
     name = backend_name(execution)
     if not name:
@@ -789,17 +790,18 @@ def keys_the_backend_starts_with(execution: dict, base_dir: str = "") -> list:
     backend = resolve_backend(name, base_dir)
     containers = fold_stepped_simulation(execution)["containers"]
     cfg = _validated_cfg(backend, containers.get(SIMULATION_CONTAINER) or {}, name)
+    target = SIMULATION_CONTAINER
+    contributed = (backend.containers(cfg, execution) or {}).get(target) or {}
+    authored = containers.get(target) or {}
     found = []
-    for target, contributed in (backend.containers(cfg, execution) or {}).items():
-        authored = containers.get(target) or {}
-        for key in _BACKEND_STARTED_KEYS:
-            if (contributed or {}).get(key) is None or authored.get(key) is None:
-                continue
-            found.append((target, key, (
-                f"execution.containers.{target}.{key} is set, but simulator backend '{name}' "
-                f"sets the {key} of container '{target}' itself and the run starts it with "
-                f"the backend's, so this one would never run. Remove it, or drop 'backend:' "
-                f"and declare the container by its image and {key}.")))
+    for key in _BACKEND_STARTED_KEYS:
+        if contributed.get(key) is None or authored.get(key) is None:
+            continue
+        found.append((target, key, (
+            f"execution.containers.{target}.{key} is set, but simulator backend '{name}' "
+            f"sets the {key} of container '{target}' itself and the run starts it with "
+            f"the backend's, so this one would never run. Remove it, or drop 'backend:' "
+            f"and declare the container by its image and {key}.")))
     return found
 
 
@@ -1325,7 +1327,7 @@ def _validated_cfg(backend: SimulatorBackend, block: dict, name: str):
 _CONTAINER_KEYS = ("image", "command", "resources", "calibration", "system_packages",
                    "python_packages", "ros_packages", "provenance")
 
-#: Container keys a backend may set that the run takes from the backend, never from the campaign:
+#: Keys of the ``simulation`` container the run takes from the backend, never from the campaign:
 #: what :func:`keys_the_backend_starts_with` refuses an author.
 _BACKEND_STARTED_KEYS = ("command",)
 

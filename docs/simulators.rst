@@ -156,9 +156,10 @@ Hooks, all optional except as noted:
    (the default) means everything the backend needs is already on argv.
 ``containers(cfg, execution)``
    Container blocks it contributes, merged **underneath** what the campaign declared, so
-   an author wins every key but ``command``. A command it contributes is the one the run
-   starts that container with, for each job; a campaign that sets one on the same container
-   is refused at validation, naming the container, the key and the backend.
+   an author wins every key but the ``simulation`` container's ``command``. A command it
+   contributes there is the one the run starts that container with, for each job; a campaign
+   that sets one on ``simulation`` too is refused at validation, naming the container, the key
+   and the backend.
 ``simulation_ref(cfg, execution)``
    ``module:Class`` of the ``SimulationInterface`` — stepped shape only, and never called
    otherwise.

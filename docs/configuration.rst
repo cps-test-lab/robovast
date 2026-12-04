@@ -968,8 +968,8 @@ Every block takes the same keys:
 ``command``
    What the container runs. Omitted for the roles RoboVAST drives itself — the scenario
    runner, and a sidecar's scenario-execution server (which is what makes it drivable
-   from a scenario with ``remote()``). Required for an ad-hoc container. Refused on a
-   container whose command the simulator ``backend`` sets: the run starts it with that one.
+   from a scenario with ``remote()``). Required for an ad-hoc container. Refused on
+   ``simulation`` when its simulator ``backend`` sets a command: the run starts it with that one.
 ``resources``
    ``cpu`` / ``memory``, per container. See :ref:`resources <config-resources>`.
 ``backend``

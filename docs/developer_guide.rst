@@ -1042,8 +1042,8 @@ options in preference order.
 image builds and the run environment all read one already-merged mapping instead of each
 re-asking the backend and risking different answers. The campaign wins: a backend fills in
 keys the author left out and never overrides one they set. The exception is a ``command`` the
-backend sets, which the run takes from the backend for each job: composition and validation
-refuse a campaign that sets one on the same container (``keys_the_backend_starts_with()``).
+backend sets on ``simulation``, which the run takes from the backend for each job: composition
+and validation refuse a campaign that sets one there too (``keys_the_backend_starts_with()``).
 
 .. _extending-input-generation:
 
