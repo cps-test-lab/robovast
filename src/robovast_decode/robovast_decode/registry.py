@@ -78,7 +78,26 @@ NOT_TABULATED = {
 #: Channels of roqsim's recording that are not tables.
 ROQSIM_NOT_TABULATED = {
     "state": "raw simulator state, read by roqsim itself",
+    "state_ticks": ("the state at each tick of a rebuilt sensor, read by roqsim rebuild to draw "
+                    "its frames"),
+    "events": ("what the simulator's plugins reported as it happened (a reset, a stroke); read by "
+               "the run's reset split, not a table"),
+    # A key ending in "/" names every channel below it.
+    "outputs/": ("what the simulator gave on this endpoint, in roqsim's own types; the topic a "
+                 "ROS 2 bridge published it on is a table of the run's ROS bag"),
+    "inputs/": ("what the simulator applied on this endpoint; what the stack sent is a table of "
+                "the run's ROS bag"),
 }
+
+
+def roqsim_untabulated(channel: str) -> Optional[str]:
+    """Why *channel* of roqsim's recording is no table, or ``None`` where nothing says."""
+    if channel in ROQSIM_NOT_TABULATED:
+        return ROQSIM_NOT_TABULATED[channel]
+    for key, reason in ROQSIM_NOT_TABULATED.items():
+        if key.endswith("/") and channel.startswith(key):
+            return reason
+    return None
 
 #: The reason a channel that would fill a table another recording of the run already gives
 #: is not tabulated a second time.
@@ -222,8 +241,8 @@ def _plan_roqsim(plan: Plan, recorded: Dict[str, str], taken: Dict[str, str]) ->
     for topic in sorted(recorded):
         if topic in handled or topic in plan.untabulated:
             continue
-        plan.untabulated[topic] = ROQSIM_NOT_TABULATED.get(
-            topic, "no table is defined for this channel of roqsim's recording")
+        plan.untabulated[topic] = (roqsim_untabulated(topic)
+                                   or "no table is defined for this channel of roqsim's recording")
 
 
 def narrow(plan: Plan, tables: Optional[Iterable[str]]) -> Tuple[List[Handler], List[str]]:
@@ -248,4 +267,4 @@ def narrow(plan: Plan, tables: Optional[Iterable[str]]) -> Tuple[List[Handler], 
 
 
 __all__ = ["BULK_TYPES", "INFRA_BAG", "NOT_TABULATED", "Plan", "ROQSIM_BAG",
-           "ROQSIM_NOT_TABULATED", "SCENARIO_BAG", "narrow", "plan_for"]
+           "ROQSIM_NOT_TABULATED", "SCENARIO_BAG", "narrow", "plan_for", "roqsim_untabulated"]
