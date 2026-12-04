@@ -53,6 +53,7 @@ receive time *is* the simulated time, taken inside the simulator: ``timestamp`` 
 from __future__ import annotations
 
 import base64
+import bisect
 import contextlib
 import json
 import math
@@ -68,7 +69,7 @@ import numpy as np
 import pyarrow as pa
 
 from .tables import TableBuffer, fixed
-from .tf import TransformBuffer, TransformError
+from .tf import ExtrapolationError, TransformBuffer, TransformError
 from .types import json_text
 from .values import (DEFAULT_CLOCK_TOLERANCE_S, ClockDecimator, column_values, flatten,
                      message_to_dict, table_columns)
@@ -181,8 +182,19 @@ class TfPoses(Handler):
     was not published or is not connected to ``map``, and an empty trajectory must not read
     as a measured one. An explicit ``frames`` list requires itself.
 
-    A frame published once on ``/tf_static`` before the chain to ``map`` exists is resolved
-    when it arrives and never again, exactly as a ``tf2`` lookup at that moment would be.
+    **A transform is resolved at its own stamp, once the buffer can answer for that stamp**,
+    not only at the moment it arrives. One that cannot be placed in ``map`` yet -- its
+    ``map -> odom`` partner at or after that stamp has not arrived -- waits, and is tried again
+    whenever a transform stamped at or after it arrives. So the rows do not depend on how the
+    transforms of different publishers were interleaved: as long as each edge's transforms
+    arrive in stamp order, the bracketing samples a lookup interpolates between are the same
+    whatever came in between. One that can no longer be answered -- its time is before an
+    edge's oldest sample, or the buffer's cache has moved past it -- gives no row, as a ``tf2``
+    lookup would.
+
+    A ``/tf_static`` transform stamped zero has no time of its own: it is resolved at the first
+    moment its chain connects to ``map``, at the latest time that chain then has in common, as
+    a ``tf2`` lookup at time zero would be at that moment.
     """
 
     ALL = "all"
@@ -198,6 +210,10 @@ class TfPoses(Handler):
         self._tf = TransformBuffer()
         self._counts: Dict[str, int] = {f: 0 for f in self._frames}
         self._edges: set = set()
+        #: Transforms waiting for the buffer to answer, oldest stamp first:
+        #: ``(stamp_ns, child, log_time, static, stamp_s)``.
+        self._pending: list = []
+        self._newest = 0
 
     def topics(self) -> List[str]:
         return ["/tf", "/tf_static"]
@@ -208,27 +224,51 @@ class TfPoses(Handler):
     def message(self, topic, msg, typename, log_time):
         static = topic == "/tf_static"
         buf = self._buffer(self._table, fixed(POSE_FIELDNAMES))
+        reach = 0
         for transform in msg.transforms:
             child = transform.child_frame_id
             t = transform.transform.translation
             r = transform.transform.rotation
-            self._tf.set_transform(child, transform.header.frame_id,
-                                   _stamp_ns(transform.header.stamp),
+            stamp = _stamp_ns(transform.header.stamp)
+            self._tf.set_transform(child, transform.header.frame_id, stamp,
                                    (t.x, t.y, t.z), (r.x, r.y, r.z, r.w), static=static)
             self._edges.add(f"{transform.header.frame_id} -> {child}")
+            reach = max(reach, stamp)
+            self._newest = max(self._newest, stamp)
             if self._all:
                 self._counts.setdefault(child, 0)
             elif child not in self._counts:
                 continue
+            bisect.insort(self._pending, (stamp, child, log_time, static,
+                                          _seconds(transform.header.stamp)))
+        self._resolve(buf, reach)
+
+    def _resolve(self, buf, reach: int) -> None:
+        """Try every waiting transform stamped at or before *reach*: a transform can only help
+        answer a time at or before its own stamp."""
+        if not self._pending or not self._tf.knows("map"):
+            return
+        horizon = self._newest - self._tf.cache_time
+        upto = bisect.bisect_right(self._pending, (reach, "\uffff"))
+        keep = []
+        for entry in self._pending[:upto]:
+            stamp, child, log_time, static, seconds = entry
+            if stamp and stamp < horizon:
+                continue                    # the buffer has moved past it: tf2 has no answer
             try:
-                (px, py, pz), (qx, qy, qz, qw) = self._tf.lookup(
-                    "map", child, _stamp_ns(transform.header.stamp))
+                (px, py, pz), (qx, qy, qz, qw) = self._tf.lookup("map", child, stamp)
+            except ExtrapolationError as exc:
+                # At time zero the lookup is at the chain's latest common time, which moves on.
+                if not exc.past or stamp == 0:
+                    keep.append(entry)
+                continue
             except TransformError:
+                keep.append(entry)
                 continue
             buf.add({
                 "frame": child,
                 "timestamp": log_time / 1_000_000_000.0,
-                "stamp": None if static else _seconds(transform.header.stamp),
+                "stamp": None if static else seconds,
                 "position.x": px, "position.y": py, "position.z": pz,
                 "orientation.x": qx, "orientation.y": qy, "orientation.z": qz,
                 "orientation.w": qw,
@@ -236,6 +276,7 @@ class TfPoses(Handler):
                 "twist.angular.x": None, "twist.angular.y": None, "twist.angular.z": None,
             })
             self._counts[child] += 1
+        self._pending[:upto] = keep
 
     def end(self, recorded):
         missing = [f for f in self._require if not self._counts.get(f)]
