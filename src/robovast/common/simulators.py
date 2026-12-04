@@ -160,9 +160,12 @@ class SimulatorBackend:
     def containers(self, cfg, execution: dict) -> dict:
         """Container blocks this backend contributes, keyed by container name.
 
-        Merged *underneath* what the campaign declared, so an author always wins. This
-        is where a backend supplies its default image, and -- in the ``ros`` shape --
-        the command that starts the simulator in its own container.
+        Merged *underneath* what the campaign declared, so an author wins every key but the
+        ``simulation`` container's ``command``. This is where a backend supplies its default
+        image, and -- in the ``ros`` shape -- the command that starts the simulator in its own
+        container. That command is the backend's alone: the run takes it from here for each job,
+        so a campaign that sets one on ``simulation`` is refused
+        (:func:`keys_the_backend_starts_with`).
         """
         return {}
 
@@ -726,8 +729,9 @@ def apply_backend(execution: dict, base_dir: str = "") -> dict:
     backend reads, so every consumer downstream -- the container plan, the image builds, the env --
     sees one already-complete picture rather than each re-asking the backend.
 
-    The campaign always wins: a backend supplies defaults for keys the author left out,
-    and never overrides one they set.
+    The campaign wins: a backend supplies defaults for keys the author left out, and never
+    overrides one they set. A ``command`` the backend sets is the exception, refused where a
+    campaign is composed (:func:`refuse_keys_the_backend_starts_with`).
 
     *execution*'s ``recording`` block is handed to :meth:`SimulatorBackend.env` as its model,
     so the environment stored here already carries what the simulator is asked to record; an
@@ -768,6 +772,48 @@ def apply_backend(execution: dict, base_dir: str = "") -> dict:
     if shape == SHAPE_ROS:
         result["_publishes_clock"] = backend.publishes_clock(cfg, execution)
     return result
+
+
+def keys_the_backend_starts_with(execution: dict, base_dir: str = "") -> list:
+    """``[(container, key, message)]`` for each key the campaign sets that its backend sets too
+    and the run takes from the backend: the ``simulation`` container's ``command``.
+
+    Every other key a backend contributes is a default the campaign may override
+    (:meth:`SimulatorBackend.containers`), and so is a command on any other container. The
+    ``simulation`` container's is not: the run starts it with the backend's command for each job
+    (:func:`sim_job_overlay`), since that command names the job's world, so the campaign's own
+    would never run. An empty list for a campaign with no backend, or none of these keys set.
+    """
+    name = backend_name(execution)
+    if not name:
+        return []
+    backend = resolve_backend(name, base_dir)
+    containers = fold_stepped_simulation(execution)["containers"]
+    cfg = _validated_cfg(backend, containers.get(SIMULATION_CONTAINER) or {}, name)
+    target = SIMULATION_CONTAINER
+    contributed = (backend.containers(cfg, execution) or {}).get(target) or {}
+    authored = containers.get(target) or {}
+    found = []
+    for key in _BACKEND_STARTED_KEYS:
+        if not contributed.get(key) or authored.get(key) is None:
+            continue
+        found.append((target, key, (
+            f"execution.containers.{target}.{key} is set, but simulator backend '{name}' "
+            f"sets the {key} of container '{target}' itself and the run starts it with "
+            f"the backend's, so this one would never run. Remove it, or drop 'backend:' "
+            f"and declare the container by its image and {key}.")))
+    return found
+
+
+def refuse_keys_the_backend_starts_with(execution: dict, base_dir: str = "") -> None:
+    """Raise ``ValueError`` naming each key of :func:`keys_the_backend_starts_with`.
+
+    Called where a campaign is composed, not by :func:`apply_backend`: that also reads finished
+    campaigns, which must stay readable whatever their ``.vast`` says.
+    """
+    found = keys_the_backend_starts_with(execution, base_dir)
+    if found:
+        raise ValueError("\n".join(message for _target, _key, message in found))
 
 
 def scenario_use_sim_time(execution: dict) -> bool:
@@ -1281,6 +1327,10 @@ def _validated_cfg(backend: SimulatorBackend, block: dict, name: str):
 _CONTAINER_KEYS = ("image", "command", "resources", "calibration", "system_packages",
                    "python_packages", "ros_packages", "provenance")
 
+#: Keys of the ``simulation`` container the run takes from the backend, never from the campaign:
+#: what :func:`keys_the_backend_starts_with` refuses an author.
+_BACKEND_STARTED_KEYS = ("command",)
+
 #: Keys of the ``simulation`` block that belong to RoboVAST, not to the backend. A
 #: backend's CONFIG_CLASS forbids extras, so offering it these would reject every
 #: campaign that set one.
@@ -1307,7 +1357,9 @@ __all__ = [
     "flatten_sim_block",
     "fold_stepped_simulation",
     "ground_truth_source",
+    "keys_the_backend_starts_with",
     "merge_sim_block",
+    "refuse_keys_the_backend_starts_with",
     "resolve_backend",
     "resolve_sim_path",
     "ros_tap_command",
