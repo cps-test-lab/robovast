@@ -147,8 +147,8 @@ def test_a_command_the_backend_starts_the_container_with_is_refused(name, block)
 
 
 def test_only_a_command_the_backend_sets_is_refused():
-    """The keys a backend only defaults stay the campaign's, and so does a command where the
-    backend contributes none -- the stepped shape, where the simulator is the scenario."""
+    """The keys a backend only defaults stay the campaign's, and a command is not refused where
+    the backend contributes none -- the stepped shape, where the simulator is the scenario."""
     ros = {"mode": "ros2", "containers": {"simulation": {
         "backend": "stub", "stage": "s", "image": "mine:1", "resources": {"cpu": 1}}}}
     stepped = _execution("base", stage="s", command=["mine"])
