@@ -1349,27 +1349,37 @@ seconds wants (see :ref:`one clock per run <run-clock>`); the default is rosbag2
 hidden, rosbag2 drops a hidden topic even when ``topics`` names it, and the
 ``action_<name>_feedback``/``_status`` tables are read from exactly those.
 
-``topics: all`` -- the default -- leaves out the simulator's **on-demand streams**: what the
-simulator renders only while something subscribes, such as a camera image, a depth image and
-their compressed forms. A recorder of every topic is such a
-subscriber, so recording them would make the simulator render each one every frame whether or not
-the stack under test reads it. Which streams those are is the simulator's to say
-(:ref:`on_demand_streams <simulators>`), for each configuration's world and overrides, and it is
+``topics: all`` -- the default -- leaves out what the simulator gives otherwise. Its
+**on-demand streams**: what it renders only while something subscribes, such as a camera
+image, a depth image and their compressed forms; a recorder of every topic is such a
+subscriber, so recording them would make the simulator render each one every frame whether or
+not the stack under test reads it. And, for a simulator that records what it published (roqsim),
+every topic its **own recording gives**: kept as published (``stored``: ``/odom``, ``/scan``,
+``/imu``) or drawn again from the recorded state (``rebuilt``). Their tables are read from that
+recording under the names they have from a bag (``rosbag2_odom``), cut to the span the live bag
+covers; their ``timestamp`` is the simulator's stamp where a bag logs the recorder's receipt.
+The run's **whole bag** is written on request (:ref:`results-export`). Which streams those are
+is the simulator's to say (:ref:`on_demand_streams <simulators>`), for each configuration's
+world and overrides, and it is
 asked when the campaign is composed, in the campaign's own image -- the one it builds, when its
 simulator container adds packages; a campaign that cannot get the answer does not start. A
 preview through the service builds that image first when it is not built yet, a validation
 starts that build and reports the question unchecked until it is done, and composing without a
 service refuses such a campaign rather than asking another image. Every
 run of a configuration therefore records the same topic set, and
-``<config>/_config/recording.config`` lists what was left out and why. Sensor streams the
-simulator does not render, such as ``/scan``, ``/odom`` or ``/imu``, stay in the bag, as does
-everything that exists only in ROS: the stack's commands, plans, transforms and ``/clock``.
+``<config>/_config/recording.config`` lists what was left out, how each is given
+(``given_as``: ``stored``, ``rebuilt`` or ``on_demand``) and why. What the simulator publishes
+and does not give otherwise stays in the bag, as does everything that exists only in ROS: the
+stack's commands, plans and ``/clock``, and ``/tf`` and ``/tf_static``, which the stack's own
+publishers share. A frame, a point cloud or a notebook's ``frames()`` of a topic left out answers
+by saying so and naming the export that writes the run's whole bag.
 
-A stream the campaign names is recorded: listed or matched under ``topics``, or named by a
-``rosbags_*`` entry or a camera panel. ``validate_project`` with its world check names the
-streams a configuration leaves out, and each one the campaign records anyway. To record
-everything, on-demand streams included, list a regex matching every topic
-(``topics: ['^/']``). ``exclude`` and ``exclude_types`` apply either way.
+A drawn stream the campaign names is recorded: listed or matched under ``topics``, or named by
+a ``rosbags_*`` entry or a camera panel. A stored one a ``rosbags_*`` entry names is left out
+all the same: its table is read from the recording. ``validate_project`` with its world check
+names what a configuration leaves out, and each drawn stream the campaign records anyway. To
+record everything, list a regex matching every topic (``topics: ['^/']``). ``exclude`` and
+``exclude_types`` apply either way.
 
 ``roqsim`` is the simulator's own recording (``<run>/roqsim_bag``): the capture rate, and which
 tracks it holds as patterns over ``<entity>/<body-or-joint>`` — ``robot/**`` is all of an entity,
@@ -2019,7 +2029,8 @@ every run, and a table per recorded topic.
 the run's own, ``logs/rosout_bag`` for the job's infrastructure recording):
 
 - ``rosbags_tf_to_csv``: the ``poses`` table — TF resolved against ``map``, one row per frame
-  per sample. ``frames`` is a list of child frame names, or ``all`` for every child frame that
+  per sample, at the sample's own stamp: one that cannot be placed when it arrives waits for the
+  transforms that bracket it, so the rows do not depend on how publishers were interleaved. ``frames`` is a list of child frame names, or ``all`` for every child frame that
   resolves against ``map`` (default ``[base_link]``; with no entry at all, every frame is
   resolved). ``all`` is for the web :ref:`Run view <run-view>`'s 3D panel, which animates one
   scene body per frame: a world with people or movable props has a frame per skeleton bone and

@@ -850,6 +850,17 @@ database beside them. SQL is answered over the directory itself:
   per query from the manifest, never from a directory listing — so a table being rewritten
   is seen whole or not at all.
 
+**The simulator's topics are tables of the bag whether or not the bag holds them.** A roqsim
+run's live bag leaves out what roqsim's recording gives (:ref:`recording-config`), and the
+decoder reads those topics from ``roqsim_bag/`` (role ``roqsim_bag/ros2``,
+:mod:`robovast_decode.recording_topics`): the recording's own metadata lists them, and
+``roqsim_ros_messages`` -- the converter the run's bridge published with, installed in the
+controller image at the commit the simulator image pins -- gives their messages, which go to the
+same handlers a bag's do. A topic the bag holds is read from the bag. A run's whole bag is a
+merge of the two (:mod:`robovast_decode.merge`), written per run for an export by
+``ServiceBase._bag_writer``; on a cluster that is ``cluster_execution.bag_jobs``, on the same
+part and shrinking machinery as a campaign's table build.
+
 The ``rosbags_*`` entries of ``results_processing.postprocessing`` configure the decoder
 (frames, topics, what is required) and run nothing: they are written into
 ``_execution/tables.yaml`` when the campaign is launched and again at postprocessing, and the
