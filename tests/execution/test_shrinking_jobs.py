@@ -116,6 +116,15 @@ def test_every_unit_is_delivered_when_nothing_runs_out_of_memory():
     assert {level for _, level, _ in cluster.created} == {0} and not work.shrinks
 
 
+def test_each_job_is_reported_as_it_is_delivered():
+    cluster = _Cluster(lambda units, level: "succeeded")
+    work = _work(cluster)
+    told = []
+    work.on_delivered = lambda name, units: told.append((name, list(units)))
+    work.run(list(range(6)))
+    assert sorted(told) == [("t-g0-0", [0, 1, 2, 3]), ("t-g0-1", [4, 5])]
+
+
 def test_a_kill_takes_its_level_back_and_the_rest_goes_on_smaller():
     # Level 0 holds four units a job; a job holding unit 5 is killed there. What was
     # delivered stays delivered; everything else is done again two units a job.

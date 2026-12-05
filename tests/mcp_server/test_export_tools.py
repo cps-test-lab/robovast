@@ -53,12 +53,19 @@ def test_the_export_is_started_as_asked_and_answered_as_a_handle(calls):
         tables=["poses", "run_log"], format="csv", bags="sqlite3", records=False))
     assert res["export_id"] == "0123456789ab"
     assert res["status"] == {"export_id": "0123456789ab", "done": False, "error": "",
-                             "bytes": 0, "tables": {"runs": 2}, "started_at": None,
-                             "finished_at": None}
+                             "bytes": 0, "tables": {"runs": 2}, "bags": None,
+                             "started_at": None, "finished_at": None}
     assert res["path"] == f"/data/campaigns/{_CAMPAIGN}/exports/0123456789ab"
     assert res["url"] == f"http://127.0.0.1:8800/data/campaigns/{_CAMPAIGN}/exports/0123456789ab"
     assert res["next_step"] == (f"vast campaign export {_CAMPAIGN} --tables poses,run_log "
                                 "--format csv --bags sqlite3 --no-records")
+
+
+def test_a_runs_whole_bag_is_asked_for_by_run(calls):
+    res = results_lifecycle.export_campaign(_CAMPAIGN, bags="mcap", runs=["goal-1/0"],
+                                            records=False)
+    assert calls[0][2] == ExportRequest(bags="mcap", runs=["goal-1/0"], records=False)
+    assert res["next_step"].endswith("--bags mcap --no-records --run goal-1/0")
 
 
 def test_the_defaults_are_every_table_as_parquet_with_the_records(calls):

@@ -1022,16 +1022,19 @@ def download_cmd(campaigns, output, force, extract, raw):
 @click.option('--format', 'fmt', default='parquet',
               type=click.Choice(['parquet', 'csv']), show_default=True,
               help='One file per table: parquet (the tables as they are) or CSV.')
-@click.option('--bags', default='none', type=click.Choice(['none', 'mcap', 'sqlite3']),
-              show_default=True,
-              help='Which recordings ship: none, as recorded (mcap), or every rosbag2 bag '
-                   'rewritten in sqlite3 storage.')
+@click.option('--bags', default='none',
+              type=click.Choice(['none', 'live', 'mcap', 'sqlite3']), show_default=True,
+              help="Which recordings ship: none; each run's bag as recorded (live); each "
+                   "run's whole bag, the simulator's part its recording gives written and "
+                   "merged in (mcap); or that with every rosbag2 bag in sqlite3 storage.")
+@click.option('--run', 'runs', multiple=True, metavar='CONFIG/RUN',
+              help='Ship the recordings of this run only; repeatable [default: every run].')
 @click.option('--no-records', 'records', flag_value=False, default=True,
               help="Leave the campaign's records out: campaign.db, _config/, _execution/ "
                    "and every run's own files ship by default.")
 @click.option('--output', '-o', 'output', default=None, type=click.Path(dir_okay=False),
               help='Where to write the file [default: <campaign>-export-<id>.tar.gz here]')
-def export_cmd(campaign_id, tables, fmt, bags, records, output):
+def export_cmd(campaign_id, tables, fmt, bags, runs, records, output):
     """Export CAMPAIGN as one ``.tar.gz``: its tables as files, its records, its bags.
 
     The service builds the export -- every table it names for every run, then the file --
@@ -1051,7 +1054,7 @@ def export_cmd(campaign_id, tables, fmt, bags, records, output):
 
     request = ExportRequest(
         tables=[t.strip() for t in tables.split(',') if t.strip()] if tables is not None else None,
-        format=fmt, bags=bags, records=records)
+        format=fmt, bags=bags, runs=list(runs) or None, records=records)
     try:
         with service_client() as (client, label):
             _echo_target(label)
@@ -1063,8 +1066,8 @@ def export_cmd(campaign_id, tables, fmt, bags, records, output):
                 if status.done:
                     break
                 written = len(status.tables)
-                click.echo(f"  {time.monotonic() - start:.0f}s  {written} table(s) written",
-                           err=True)
+                click.echo(f"  {time.monotonic() - start:.0f}s  {written} table(s) written"
+                           f"{_bags_line(status.bags)}", err=True)
                 time.sleep(2)
             if status.error:
                 raise click.ClickException(f"export {ref.export_id} failed: {status.error}")
@@ -1081,5 +1084,19 @@ def export_cmd(campaign_id, tables, fmt, bags, records, output):
         handle_cli_exception(e)
         return
     size = Path(landed).stat().st_size
-    click.echo(f"  {len(status.tables)} table(s), {fmt_size(size)}", err=True)
+    click.echo(f"  {len(status.tables)} table(s), {fmt_size(size)}{_bags_line(status.bags)}",
+               err=True)
+    for key, why in sorted(((status.bags.failed if status.bags else {}) or {}).items()):
+        click.echo(f"  bag of {key}: as recorded, since its whole bag could not be written: "
+                   f"{why}", err=True)
+    for key, what in sorted(((status.bags.incomplete if status.bags else {}) or {}).items()):
+        click.echo(f"  bag of {key} lacks: {what}", err=True)
     click.echo(landed)
+
+
+def _bags_line(bags) -> str:
+    """``, bags: 37/1000 runs written (2 failed)`` while an export writes whole bags."""
+    if not bags:
+        return ""
+    failed = f" ({len(bags.failed)} failed)" if bags.failed else ""
+    return f", bags: {bags.written}/{bags.runs} runs written{failed}, {bags.stage}"

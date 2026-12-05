@@ -858,6 +858,15 @@ class ClusterService(ServiceBase):
             cluster_config=self._cluster_config, admission=self._admission_controller,
             should_stop=stop_checker(state))
 
+    def _bag_writer(self, campaign_id, campaign_dir):
+        """Jobs on this cluster, a part of the runs each, in the campaign's own images
+        (``bag_jobs``)."""
+        from .bag_jobs import cluster_bag_writer  # noqa: PLC0415
+        return cluster_bag_writer(
+            campaign_id, str(campaign_dir), namespace=self.namespace,
+            kube_context=self.kube_context, cluster_config=self._cluster_config,
+            admission=self._admission_controller)
+
     def _admit_scheduling(self, request) -> None:
         """Admit a rank or a hold: see :meth:`_queues_campaigns`."""
         del request

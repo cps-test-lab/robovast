@@ -3075,6 +3075,43 @@ export interface components {
             target: string | null;
         };
         /**
+         * ExportBags
+         * @description Where writing the runs' whole bags has got to, in an export that writes any.
+         *
+         *     Only the runs whose recording gives a part their live bag left out are written; the
+         *     others ship as recorded and are not counted here.
+         */
+        ExportBags: {
+            /** Failed */
+            failed: {
+                [key: string]: string;
+            };
+            /** Incomplete */
+            incomplete: {
+                [key: string]: string;
+            };
+            /**
+             * Renderer
+             * @default run
+             */
+            renderer: string;
+            /**
+             * Runs
+             * @default 0
+             */
+            runs: number;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Written
+             * @default 0
+             */
+            written: number;
+        };
+        /**
          * ExportRef
          * @description A started export: its id, and where its file will be once it is done.
          */
@@ -3101,7 +3138,7 @@ export interface components {
              * @default none
              * @enum {string}
              */
-            bags: "none" | "mcap" | "sqlite3";
+            bags: "none" | "live" | "mcap" | "sqlite3";
             /**
              * Format
              * @default parquet
@@ -3113,6 +3150,8 @@ export interface components {
              * @default true
              */
             records: boolean;
+            /** Runs */
+            runs?: string[] | null;
             /** Tables */
             tables?: string[] | null;
         };
@@ -3121,6 +3160,7 @@ export interface components {
          * @description Where one export has got to (poll like an image build's :class:`ImageBuildStatus`).
          */
         ExportStatus: {
+            bags: components["schemas"]["ExportBags"] | null;
             /**
              * Bytes
              * @default 0

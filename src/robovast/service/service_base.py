@@ -2076,7 +2076,8 @@ class ServiceBase(RobovastInterface):
         nothing), a table the campaign does not have refuses the request, and the reserve
         is checked; only then does the export's directory exist and its thread run.
         """
-        from robovast.service.exports import plan_tables  # pylint: disable=import-outside-toplevel
+        from robovast.service.exports import (  # pylint: disable=import-outside-toplevel
+            plan_run_bags, plan_tables, select_runs)
         from robovast_data import Engine, Scope  # pylint: disable=import-outside-toplevel
 
         campaign_dir = self.campaign_dir(campaign_id)
@@ -2087,10 +2088,19 @@ class ServiceBase(RobovastInterface):
                                "its records and tables are changing as it goes")
         tables = plan_tables(Engine([Scope(str(campaign_dir))], **query_limits()).catalog(),
                              request.tables)
+        try:
+            select_runs(campaign_dir, request.runs)
+            bag_plans = (plan_run_bags(campaign_dir, request.runs)
+                         if request.bags in ("mcap", "sqlite3") else [])
+        except KeyError as exc:
+            raise ValueError(str(exc).strip("'\"")) from exc
+        bag_writer = self._bag_writer(campaign_id, campaign_dir) if bag_plans else None
         self._admit_storage(f"export {campaign_id}")
-        logger.info("Exporting %s: %d table(s) as %s, bags %s, records %s", campaign_id,
-                    len(tables), request.format, request.bags, request.records)
-        return self._exports.start(campaign_dir, campaign_id, request, tables)
+        logger.info("Exporting %s: %d table(s) as %s, bags %s (%d run(s) written whole), "
+                    "records %s", campaign_id, len(tables), request.format, request.bags,
+                    len(bag_plans), request.records)
+        return self._exports.start(campaign_dir, campaign_id, request, tables,
+                                   bag_plans=bag_plans, bag_writer=bag_writer)
 
     def get_export_status(self, campaign_id: str, export_id: str) -> ExportStatus:
         """Where an export has got to; see the interface."""
@@ -2242,6 +2252,18 @@ class ServiceBase(RobovastInterface):
         The cluster answers with Jobs sized from the campaign's own record
         (``cluster_execution.table_jobs``) -- the same builder the campaign-end pass uses, so
         a postprocessing started later, or after a restart, builds as that pass would have.
+        """
+
+    @abstractmethod
+    def _bag_writer(self, campaign_id: str, campaign_dir: Path):
+        """What writes the whole bag of runs whose live bag left out the simulator's part, for
+        an export: ``(plans, out_dir, report) -> {config/run: result}``
+        (:func:`~robovast.service.exports.write_whole_bags` says the shape).
+
+        The part left out is written from the simulator's recording in the run's own simulator
+        image, which runs where the campaign's runs ran; an implementation that cannot start
+        one refuses with :class:`UnsupportedOperation` naming the export of whole bags, before
+        the export starts.
         """
 
     @abstractmethod

@@ -340,6 +340,26 @@ class RoqsimBackend(SimulatorBackend):
                              "type": _ros2_type(endpoint.get("type"))})
         return rows
 
+    def rebuild_bag(self, cfg, execution: dict, *, state: str, out: str, topics: list,
+                    start: Optional[float] = None, stop: Optional[float] = None):
+        """``roqsim rebuild --format rosbag``, in the image this campaign runs.
+
+        roqsim's recording keeps every output the simulator gave and what the run's ROS 2
+        bridge made of each endpoint, so this writes the messages the bridge published on
+        *topics* as it published them -- a camera captured at each tick it had in the run, on
+        this image's renderer. Its JSON record says what it drew on against what the run drew
+        on (``gl``), and exit status 4 with that record means some topics were refused.
+        """
+        command = ["roqsim", "rebuild", "--state", state, "--format", "rosbag",
+                   "--output", out, "--stream", *topics]
+        if start is not None:
+            command += ["--from", repr(float(start))]
+        if stop is not None:
+            command += ["--to", repr(float(stop))]
+        return ContainerQuery(
+            ContainerSpec(image=simulator_image(execution, self.containers(cfg, execution))),
+            command)
+
     def default_panels(self, cfg, execution: dict) -> list:
         """The 3D scene, always -- for the same reason :meth:`env` asks for the recording.
 

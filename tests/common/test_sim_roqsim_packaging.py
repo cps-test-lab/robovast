@@ -233,6 +233,30 @@ def test_roqsim_is_asked_its_on_demand_streams_with_the_configurations_overrides
     assert varied.documents == {SIM_QUERY_OVERRIDES_MOUNT: overrides}
 
 
+def test_roqsim_writes_a_runs_bag_from_its_recording_in_the_campaigns_image():
+    """The part a run's bag left out is written by roqsim's own rebuild, in the image the
+    campaign ran, over the topics and the span asked for."""
+    from robovast.common.simulators import ContainerQuery, sim_rebuild_bag
+    from robovast_sim_roqsim.backend import RoqsimBackend, RoqsimConfig
+
+    execution = {"mode": "ros2",
+                 "containers": {"simulation": {"backend": "roqsim", "image": "sim:1"}}}
+    query = RoqsimBackend().rebuild_bag(
+        RoqsimConfig(config="worlds/depot.yaml"), execution, state="/w/r/roqsim.mcap",
+        out="/w/sim/r", topics=["/odom", "/scan"], start=1.5, stop=99.25)
+    assert isinstance(query, ContainerQuery) and query.spec.image == "sim:1"
+    assert query.command == ["roqsim", "rebuild", "--state", "/w/r/roqsim.mcap", "--format",
+                             "rosbag", "--output", "/w/sim/r", "--stream", "/odom", "/scan",
+                             "--from", "1.5", "--to", "99.25"]
+    assert sim_rebuild_bag(execution, {"config": "worlds/depot.yaml"}, state="s", out="o",
+                           topics=["/odom"]).command[-2:] == ["--stream", "/odom"]
+
+
+def test_a_backend_that_cannot_write_a_bag_says_none():
+    from robovast.common.simulators import SimulatorBackend
+    assert SimulatorBackend().rebuild_bag(None, {}, state="s", out="o", topics=[]) is None
+
+
 def _endpoint(topic, *, namespace="", lazy=True, cost="render", type_=None, direction="out"):
     return {"name": topic.rsplit("/", 1)[-1], "direction": direction, "namespace": namespace,
             "topic": topic, "type": type_, "lazy": lazy, "cost": cost, "rebuildable": True}

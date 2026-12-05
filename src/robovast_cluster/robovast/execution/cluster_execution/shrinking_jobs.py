@@ -84,6 +84,8 @@ class ShrinkingJobs:
     :meth:`~.admitted_jobs.AdmittedJobs.submit` (``started_at``, ``priority``,
     ``sizing_for_node`` ...), or ``(level) -> dict`` gives each level its own, so the queue
     counts a smaller level at its size; *label_selector* selects this work's Jobs and pods.
+    *on_delivered* ``(job name, units)`` is told of each Job as it succeeds, so a caller can
+    report progress before the whole work is done.
     """
 
     def __init__(self, *, admission, owner_prefix: str, batch_api, core_api, namespace: str,
@@ -91,7 +93,8 @@ class ShrinkingJobs:
                  at_floor: Callable[[Item, int], bool], submit_kwargs=None,
                  poll_seconds: float = 5.0, sleep: Callable[[float], None] = time.sleep,
                  find_oom: Optional[Callable[[List[str]], set]] = None,
-                 clock: Optional[Callable[[], float]] = None):
+                 clock: Optional[Callable[[], float]] = None,
+                 on_delivered: Optional[Callable[[str, Sequence], None]] = None):
         self.admission = admission
         self.owner_prefix = owner_prefix
         self.batch_api = batch_api
@@ -112,6 +115,7 @@ class ShrinkingJobs:
         self.delivered: Dict[str, Sequence] = {}
         #: One line per level taken back, for the caller's log.
         self.shrinks: List[str] = []
+        self.on_delivered = on_delivered
 
     def _owner(self, level: int) -> str:
         return f"{self.owner_prefix}/g{level}"
@@ -171,6 +175,8 @@ class ShrinkingJobs:
             for name in rnd.done:
                 if state.outcome.get(name) == "succeeded":
                     self.delivered[name] = state.items[name].units
+                    if self.on_delivered is not None:
+                        self.on_delivered(name, state.items[name].units)
             failed = [n for n in rnd.done if state.outcome.get(n) == "failed"]
             if failed:
                 killed = self._find_oom(failed)

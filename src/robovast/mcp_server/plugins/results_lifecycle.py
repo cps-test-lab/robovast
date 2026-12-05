@@ -235,11 +235,11 @@ def get_campaign_download(campaign_id: str, raw: bool = False) -> dict:
 
 
 def export_campaign(campaign_id: str, tables: list | None = None, format: str = "parquet",  # pylint: disable=redefined-builtin
-                    bags: str = "none", records: bool = True) -> dict:
+                    bags: str = "none", records: bool = True,
+                    runs: list | None = None) -> dict:
     """Export a finished campaign as one tar.gz, for a laptop analysis or a hand-off.
 
-    Its tables as one file each (parquet is the tables as they are, for pandas or DuckDB;
-    csv the same rows as text), its records (what ``robovast-data`` opens) and, if asked,
+    Its tables, one file each, its records (what ``robovast-data`` opens) and, if asked,
     its recordings. Built in the background: poll ``get_export_status``, then fetch
     ``url`` or run ``next_step`` on your own machine.
 
@@ -247,10 +247,11 @@ def export_campaign(campaign_id: str, tables: list | None = None, format: str = 
         campaign_id: The finished campaign.
         tables: Table names to write (``describe_campaign_data`` lists them); every table
             the records can give when omitted. ``runs`` is always written.
-        format: ``parquet`` or ``csv``.
-        bags: ``none``; ``mcap`` copies the recordings as they are; ``sqlite3`` rewrites
-            each rosbag2 bag in sqlite3 storage, for a ROS 2 without the mcap plugin.
+        format: ``parquet`` (for pandas or DuckDB) or ``csv``.
+        bags: ``none``; ``live``, as recorded; ``mcap``, whole bags, the simulator's part
+            written from its recording; ``sqlite3``, that as sqlite3.
         records: Whether the campaign's records ship too.
+        runs: Only these runs' recordings (``config/run``).
 
     Returns:
         ``{campaign_id, export_id, status, path, next_step}`` plus ``url`` when this
@@ -259,7 +260,8 @@ def export_campaign(campaign_id: str, tables: list | None = None, format: str = 
     from robovast.service.interface import ExportRequest
     client = service_access.require_service()
     request = ExportRequest(tables=list(tables) if tables is not None else None,
-                            format=format, bags=bags, records=records)
+                            format=format, bags=bags, records=records,
+                            runs=list(runs) if runs is not None else None)
     ref = client.create_export(campaign_id, request)
     status = client.get_export_status(campaign_id, ref.export_id)
     url = service_access.web_url(client, ref.url)
@@ -268,6 +270,7 @@ def export_campaign(campaign_id: str, tables: list | None = None, format: str = 
         options.insert(0, f"--tables {','.join(tables)}")
     if not records:
         options.append("--no-records")
+    options += [f"--run {run}" for run in runs or []]
     return {
         "campaign_id": campaign_id,
         "export_id": ref.export_id,
@@ -282,8 +285,7 @@ def get_export_status(campaign_id: str, export_id: str) -> dict:
     """Where an export started by :func:`export_campaign` has got to.
 
     ``done`` with an empty ``error`` means its file is ready at the ``url`` that call gave;
-    ``tables`` fills with row counts as they are written; ``bytes``, ``started_at`` and
-    ``finished_at`` say the rest.
+    ``tables`` and ``bags`` fill as they are written.
     """
     return service_access.require_service() \
         .get_export_status(campaign_id, export_id).model_dump()

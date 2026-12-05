@@ -958,11 +958,19 @@ class ExportRequest(BaseModel):
     tables: Optional[list[str]] = None
     #: How each table is written: one parquet file (zstd) or one CSV file per table.
     format: Literal["parquet", "csv"] = "parquet"
-    #: Which recordings ship. ``mcap`` copies each run's ``rosbag2/`` and ``roqsim_bag/``
-    #: and each job's ``logs/rosout_bag/`` as recorded; ``sqlite3`` rewrites each rosbag2
-    #: bag in rosbag2's sqlite3 storage for a ROS 2 install without the mcap plugin (roqsim's
-    #: recording is not a rosbag2 and is copied as mcap); ``none`` ships no recording.
-    bags: Literal["none", "mcap", "sqlite3"] = "none"
+    #: Which recordings ship. ``mcap`` ships each run's whole bag: what the run recorded live,
+    #: and where it left out what the simulator's own recording gives, that part written from
+    #: the recording and merged in, on the cluster, as the export builds (``bags`` in its
+    #: status). ``live`` ships each run's ``rosbag2/`` as recorded, nothing written. Both ship
+    #: each run's ``roqsim_bag/`` and each job's ``logs/rosout_bag/`` as recorded.
+    #: ``sqlite3`` is ``mcap`` with each rosbag2 bag rewritten in rosbag2's sqlite3 storage, for
+    #: a ROS 2 install without the mcap plugin (roqsim's recording is not a rosbag2 and is
+    #: copied as mcap). ``none`` ships no recording.
+    bags: Literal["none", "live", "mcap", "sqlite3"] = "none"
+    #: The runs whose recordings ship, as ``config/run`` (``goal-1/0``); ``None`` is every run.
+    #: The tables and records are the campaign's either way. A run the campaign does not have
+    #: is refused before anything is built.
+    runs: Optional[list[str]] = None
     #: Whether the campaign's records ship: ``campaign.db``, ``_config/``, ``_execution/``,
     #: the metadata documents and every run's own files -- everything the archive carries
     #: except the recordings and the table cache.
@@ -977,6 +985,29 @@ class ExportRef(BaseModel):
     url: str
 
 
+class ExportBags(BaseModel):
+    """Where writing the runs' whole bags has got to, in an export that writes any.
+
+    Only the runs whose recording gives a part their live bag left out are written; the
+    others ship as recorded and are not counted here.
+    """
+
+    #: Runs whose bag is written from the recording and the live bag.
+    runs: int = 0
+    #: Of those, the ones whose whole bag is written.
+    written: int = 0
+    #: ``{config/run: why}`` of runs whose whole bag could not be written; each ships its live
+    #: bag as recorded.
+    failed: dict[str, str] = Field(default_factory=dict)
+    #: ``{config/run: what is missing}`` of runs whose bag is written without some topics, which
+    #: the simulator could not give from its recording.
+    incomplete: dict[str, str] = Field(default_factory=dict)
+    #: ``queued``, ``rebuilding`` or ``done``.
+    stage: str = ""
+    #: What the cameras are drawn with: ``run``, the renderer and kind of device the run had.
+    renderer: str = "run"
+
+
 class ExportStatus(BaseModel):
     """Where one export has got to (poll like an image build's :class:`ImageBuildStatus`)."""
 
@@ -988,6 +1019,8 @@ class ExportStatus(BaseModel):
     bytes: int = 0
     #: Rows written per table, filled as the tables are written.
     tables: dict[str, int] = Field(default_factory=dict)
+    #: The runs' whole bags, when the export writes any (``bags`` ``mcap`` or ``sqlite3``).
+    bags: Optional[ExportBags] = None
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
 

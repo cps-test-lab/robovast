@@ -329,6 +329,25 @@ class SimulatorBackend:
                              f"{{\"on_demand\": [...]}}, got {str(reply)[:200]}")
         return rows
 
+    def rebuild_bag(self, cfg, execution: dict, *, state: str, out: str, topics: list,
+                    start: Optional[float] = None, stop: Optional[float] = None):
+        """The command that writes, from a run's own recording, a ROS 2 bag of *topics*.
+
+        A simulator that records everything it published lets a run's bag leave those topics
+        out; when a whole bag is asked for, this writes them back: a rosbag2 directory at *out*
+        (new), of the messages the run published on *topics* between *start* and *stop* (sim
+        seconds), from the recording at *state*. Both paths are as the container sees them.
+
+        A :class:`ContainerQuery`: the command and the image it runs in, which is the run's
+        simulator image, since the recording is that simulator's. Its stdout is one line of
+        JSON, the simulator's record of what it wrote; an exit status other than 0 with that
+        record means some topics were refused, which the record names.
+
+        ``None`` -- the default -- is a simulator that cannot.
+        """
+        del cfg, execution, state, out, topics, start, stop
+        return None
+
     def default_panels(self, cfg, execution: dict) -> list:
         """Run-view panels this backend contributes, as ``{<type>: <props>}`` entries.
 
@@ -1188,6 +1207,17 @@ def sim_on_demand_streams(execution: dict, block: dict, base_dir: str = "", run_
     return checked_streams(declared, who)
 
 
+def sim_rebuild_bag(execution: dict, block: dict, base_dir: str = "", **kwargs):
+    """:meth:`SimulatorBackend.rebuild_bag` for one resolved ``sim`` block; ``None`` when the
+    campaign has no simulator backend or its backend cannot."""
+    name = backend_name(execution or {})
+    if not name:
+        return None
+    backend = resolve_backend(name, base_dir)
+    cfg = _validated_cfg(backend, dict(block or {}), name)
+    return backend.rebuild_bag(cfg, execution, **kwargs)
+
+
 def declares_on_demand_streams(execution: dict, block: dict, base_dir: str = "") -> bool:
     """Whether the configured backend can say which of its streams are on demand, for *block*."""
     name = backend_name(execution or {})
@@ -1314,5 +1344,6 @@ __all__ = [
     "shape_for",
     "sim_job_overlay",
     "sim_on_demand_streams",
+    "sim_rebuild_bag",
     "tap_command",
 ]
