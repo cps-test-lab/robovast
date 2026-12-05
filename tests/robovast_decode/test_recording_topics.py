@@ -97,3 +97,19 @@ def test_without_the_converter_each_table_fails_by_name(tmp_path, monkeypatch):
     report = build(str(live), tables=SIMULATOR_TABLES)
     for table in SIMULATOR_TABLES:
         assert "roqsim_ros_messages" in report.failed[table]["cfg/0"]
+
+
+def test_a_topic_the_live_bag_left_out_is_named_with_how_to_get_it(tmp_path):
+    import yaml
+    from robovast.common.execution import RECORDING_CONFIG_FILE
+    from robovast_decode.recording_topics import RECORDING_CONFIG, left_out, left_out_note
+    assert RECORDING_CONFIG == RECORDING_CONFIG_FILE
+    (tmp_path / "goal-1" / "_config").mkdir(parents=True)
+    (tmp_path / "goal-1" / "_config" / RECORDING_CONFIG).write_text(yaml.safe_dump({"ros2": {
+        "left_out": [{"topic": "/odom", "given_as": "stored"}, {"topic": "/cam"}]}}))
+    assert left_out(str(tmp_path), "goal-1") == {"/odom": "stored", "/cam": "on_demand"}
+    assert left_out(str(tmp_path), "goal-2") == {}
+    note = left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/cam", {})
+    assert "only while subscribed" in note and "--bags mcap --run goal-1/0" in note
+    assert left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/odom", {"/odom": "x"}) is None
+    assert left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/other", {}) is None

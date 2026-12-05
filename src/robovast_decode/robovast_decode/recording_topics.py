@@ -56,9 +56,44 @@ from .registry import ROQSIM_TOPICS
 #: ``/clock`` is no measurement.
 LEFT_TO_LIVE = frozenset({"/tf", "/tf_static", "/clock"})
 
+#: Where a configuration records which topics its live bag left out, and why
+#: (``<campaign>/<config>/_config/recording.config``); RoboVAST writes it when it composes.
+RECORDING_CONFIG = "recording.config"
+
 _TRANSPORTS = "roqsim.transports"
 _ENDPOINTS = "roqsim.endpoints"
 _OUTPUTS = "outputs/"
+
+
+def left_out(campaign_dir: str, config_name: str) -> Dict[str, str]:
+    """``{topic: given_as}`` of what *config_name*'s live bag left out, from its
+    ``recording.config``: ``stored`` or ``rebuilt`` where the simulator's recording gives the
+    topic, ``on_demand`` for a stream the simulator computed only while subscribed (a row
+    without ``given_as``). Empty without the file."""
+    import yaml  # pylint: disable=import-outside-toplevel
+    path = os.path.join(campaign_dir, config_name, "_config", RECORDING_CONFIG)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh) or {}
+    return {row["topic"]: row.get("given_as", "on_demand")
+            for row in (doc.get("ros2") or {}).get("left_out") or [] if row.get("topic")}
+
+
+def left_out_note(campaign_dir: str, config_name: str, run_key: str, topic: str,
+                  recorded: Dict[str, str]) -> Optional[str]:
+    """Why *topic* is not in run *run_key*'s bag, when its live bag left it out, and where it
+    is to be had; ``None`` when the bag holds it or nothing says it was left out."""
+    given = left_out(campaign_dir, config_name).get(topic)
+    if given is None or topic in recorded:
+        return None
+    campaign = os.path.basename(os.path.normpath(campaign_dir))
+    how = ("the simulator's recording keeps it" if given in ("stored", "rebuilt")
+           else "the simulator computed it only while subscribed, and its recording keeps "
+                "what it needs to draw it again")
+    return (f"{topic} is not in run {run_key}'s bag: the run left it out of what it recorded "
+            f"live ({how}). The run's whole bag, with it, is written on request: "
+            f"vast campaign export {campaign} --bags mcap --run {run_key}")
 
 
 def _canonical(type_name: str) -> str:
@@ -259,4 +294,5 @@ def _sim_at(clock: list, wall: float) -> float:
     return s0 if w1 == w0 else s0 + (s1 - s0) * (wall - w0) / (w1 - w0)
 
 
-__all__ = ["LEFT_TO_LIVE", "ROQSIM_TOPICS", "bridge_topics", "decode_recording", "live_window"]
+__all__ = ["LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "bridge_topics",
+           "decode_recording", "left_out", "left_out_note", "live_window"]

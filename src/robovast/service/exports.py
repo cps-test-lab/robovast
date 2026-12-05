@@ -332,26 +332,14 @@ def select_runs(campaign_dir, runs: Optional[List[str]]):
     return [by_key[key] for key in dict.fromkeys(runs)]
 
 
-def left_out(campaign_dir, config_name: str) -> Dict[str, str]:
-    """``{topic: given_as}`` of what *config_name*'s live bag left out (its ``recording.config``);
-    a row without ``given_as`` is a stream computed only on demand."""
-    from robovast.common.execution import         RECORDING_CONFIG_FILE  # pylint: disable=import-outside-toplevel
-    path = Path(campaign_dir) / config_name / "_config" / RECORDING_CONFIG_FILE
-    if not path.is_file():
-        return {}
-    import yaml  # pylint: disable=import-outside-toplevel
-    with open(path, encoding="utf-8") as fh:
-        doc = yaml.safe_load(fh) or {}
-    return {row["topic"]: row.get("given_as", "on_demand")
-            for row in (doc.get("ros2") or {}).get("left_out") or [] if row.get("topic")}
-
-
 def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
     """The selected runs whose whole bag needs a part written from the simulator's recording:
     a live bag, a recording, and a ``recording.config`` naming what the live bag left out."""
     from robovast_decode.build import (  # pylint: disable=import-outside-toplevel
         roqsim_recording, run_window, scenario_recording)
     from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
+    from robovast_decode.recording_topics import \
+        left_out  # pylint: disable=import-outside-toplevel
     plans = []
     for run in select_runs(campaign_dir, runs):
         live, recording = scenario_recording(run), roqsim_recording(run)
@@ -740,5 +728,5 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
 
 __all__ = ["ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "WHOLE_BAGS", "ExportStore", "RunBag",
            "build_export", "campaign_bags", "export_dir", "export_file", "export_file_name",
-           "iter_file", "left_out", "plan_run_bags", "plan_tables", "read_status",
+           "iter_file", "plan_run_bags", "plan_tables", "read_status",
            "rewrite_sqlite3", "select_runs", "write_tables", "write_whole_bags"]

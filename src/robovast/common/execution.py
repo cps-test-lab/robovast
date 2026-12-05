@@ -1123,7 +1123,8 @@ def scenario_env(campaign_data):
     return env
 
 
-#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``.
+#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``; the
+#: decoder reads it under the same name (``robovast_decode.recording_topics.RECORDING_CONFIG``).
 RECORDING_CONFIG_FILE = "recording.config"
 
 #: Why a stream in that record is absent from the bag, stated with it.
