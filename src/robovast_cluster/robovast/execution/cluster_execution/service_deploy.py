@@ -2082,6 +2082,15 @@ def service_manifests(namespace="default", image=None, env=None,
         env = [*env, {"name": RUNS_PER_PART_ENV,
                       "value": os.environ.get(RUNS_PER_PART_ENV, "").strip()}]
 
+    # The cap on callers' exec containers, carried and parsed the same way.
+    from robovast.service.container_exec import (  # pylint: disable=import-outside-toplevel
+        USER_POOL_MAX_ENV, user_pool_max)
+
+    user_pool_max()
+    if not any(e["name"] == USER_POOL_MAX_ENV for e in env):
+        env = [*env, {"name": USER_POOL_MAX_ENV,
+                      "value": os.environ.get(USER_POOL_MAX_ENV, "").strip()}]
+
     # The pod's timezone (see _host_timezone), carried unconditionally for the same reason
     # as the family env above: "" is UTC to libc -- what an unset TZ already means.
     if not any(e["name"] == "TZ" for e in env):

@@ -47,3 +47,13 @@ def test_the_defaults_leave_the_choice_to_the_service(monkeypatch):
     request = _run(monkeypatch, "--workspace", "ws1", "ls")
     assert request.container == ""
     assert request.fresh is False
+
+
+def test_stop_names_only_the_options_it_takes(monkeypatch):
+    """A stop with no source, or two, is refused naming this command's own options."""
+    monkeypatch.setattr(container_cli, "service_client", None)
+    for args in ([], ["--workspace", "w", "--campaign", "c"]):
+        result = CliRunner().invoke(container_cli.container, ["stop", *args])
+        assert result.exit_code != 0
+        assert "exactly one of --workspace or --campaign" in result.output
+        assert "image_family" not in result.output
