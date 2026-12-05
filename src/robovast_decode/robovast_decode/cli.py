@@ -23,6 +23,8 @@ import json
 import sys
 import time
 
+import yaml
+
 from . import __version__
 from .build import available_tables, build
 from .compact import compact
@@ -62,7 +64,18 @@ def main(argv=None) -> int:
     t = sub.add_parser("tables", help="list the tables the recordings can give, and what is built")
     t.add_argument("campaign_dir")
     t.add_argument("--config")
+    m = sub.add_parser("merge", help="merge a run's live bag with the simulator's part written "
+                                     "from its recording into one bag")
+    m.add_argument("live_dir")
+    m.add_argument("rebuilt_dir")
+    m.add_argument("out_dir")
+    m.add_argument("--record", help="the JSON record `roqsim rebuild --format rosbag` printed, "
+                                    "to say in the bag what its camera frames are")
+    m.add_argument("--recording-config", help="the run's recording.config")
     args = parser.parse_args(argv)
+
+    if args.command == "merge":
+        return _merge(args)
 
     if args.command == "tables":
         for name, counts in sorted(available_tables(args.campaign_dir, _config(args.config)).items()):
@@ -99,6 +112,24 @@ def main(argv=None) -> int:
         print(f"UNKNOWN {table}: no recording of this campaign gives it", file=sys.stderr)
     print(f"{time.perf_counter() - started:.1f}s")
     return 1 if (report.failed or report.incomplete or report.unknown) else 0
+
+
+def _merge(args) -> int:
+    from .merge import merge_bags, simulator_part  # pylint: disable=import-outside-toplevel
+    custom = None
+    if args.record:
+        with open(args.record, encoding="utf-8") as fh:
+            record = json.load(fh)
+        given_as = {}
+        if args.recording_config:
+            with open(args.recording_config, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh) or {}
+            given_as = {row["topic"]: row.get("given_as", "on_demand")
+                        for row in (doc.get("ros2") or {}).get("left_out") or []}
+        custom = simulator_part(record, given_as)
+    counts = merge_bags(args.live_dir, args.rebuilt_dir, args.out_dir, custom_data=custom)
+    print(json.dumps({"topics": counts, "custom_data": custom or {}}))
+    return 0
 
 
 if __name__ == "__main__":

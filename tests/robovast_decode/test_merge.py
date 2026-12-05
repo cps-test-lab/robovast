@@ -1,0 +1,165 @@
+# Copyright (C) 2026 Frederik Pasch
+# SPDX-License-Identifier: Apache-2.0
+"""A run's live bag and the simulator's part written from its recording, merged into one bag.
+
+``fixtures/bridge_run`` holds the bag of every topic the run's bridge published (``rosbag2_all``)
+and the one a recorder keeps once the recording gives the rest (``rosbag2_live``: ``/tf`` and
+``/clock``, both also the bridge's). Merging the second with the first must give the first.
+"""
+
+import json
+import shutil
+import struct
+from pathlib import Path
+
+import pytest
+import yaml
+
+from robovast_decode.cli import main
+from robovast_decode.decode import segments
+from robovast_decode.definitions import SIDECAR_NAME
+from robovast_decode.framing import McapTail, Message
+from robovast_decode.merge import merge_bags, simulator_part
+
+FIXTURE = Path(__file__).parent / "fixtures" / "bridge_run"
+
+
+def _messages(bag: Path) -> list:
+    out = []
+    for path in segments(str(bag)):
+        tail = McapTail(path)
+        for record in tail.read():
+            if isinstance(record, Message):
+                out.append((record.log_time, tail.channels[record.channel_id].topic,
+                            bytes(record.data)))
+    return out
+
+
+def test_the_live_bag_and_the_simulators_part_merge_into_the_whole_bag(tmp_path):
+    counts = merge_bags(str(FIXTURE / "rosbag2_live"), str(FIXTURE / "rosbag2_all"),
+                        str(tmp_path / "merged"))
+    whole = _messages(FIXTURE / "rosbag2_all")
+    assert sorted(_messages(tmp_path / "merged")) == sorted(whole)
+    assert counts == {t: sum(1 for _, topic, _ in whole if topic == t)
+                      for t in {topic for _, topic, _ in whole}}
+    info = yaml.safe_load((tmp_path / "merged" / "metadata.yaml").read_text())
+    info = info["rosbag2_bagfile_information"]
+    assert info["message_count"] == len(whole)
+    assert info["relative_file_paths"] == ["merged_0.mcap"]
+    assert {t["topic_metadata"]["name"] for t in info["topics_with_message_count"]} == set(counts)
+
+
+def _tf_cdr(pairs) -> bytes:
+    """A tf2_msgs/msg/TFMessage of identity transforms between *pairs*, in CDR."""
+    from rosbags.typesys import Stores, get_typestore
+    store = get_typestore(Stores.ROS2_JAZZY)
+    Time = store.types["builtin_interfaces/msg/Time"]
+    Header = store.types["std_msgs/msg/Header"]
+    V = store.types["geometry_msgs/msg/Vector3"]
+    Q = store.types["geometry_msgs/msg/Quaternion"]
+    Tr = store.types["geometry_msgs/msg/Transform"]
+    TS = store.types["geometry_msgs/msg/TransformStamped"]
+    TF = store.types["tf2_msgs/msg/TFMessage"]
+    msg = TF(transforms=[TS(header=Header(stamp=Time(sec=1, nanosec=0), frame_id=parent),
+                            child_frame_id=child,
+                            transform=Tr(translation=V(x=0.0, y=0.0, z=0.0),
+                                         rotation=Q(x=0.0, y=0.0, z=0.0, w=1.0)))
+                         for parent, child in pairs])
+    return bytes(store.serialize_cdr(msg, "tf2_msgs/msg/TFMessage"))
+
+
+def _write_bag(bag: Path, messages, split_name=None) -> Path:
+    """A one-file rosbag2 bag of ``(log_time, topic, type, cdr)`` messages."""
+    from mcap.writer import Writer
+    from rosbags.typesys import Stores, get_typestore
+    store = get_typestore(Stores.ROS2_JAZZY)
+    bag.mkdir(parents=True, exist_ok=True)
+    path = bag / (split_name or f"{bag.name}_0.mcap")
+    with open(path, "wb") as fh:
+        writer = Writer(fh)
+        writer.start(profile="ros2", library="test")
+        channels = {}
+        for log_time, topic, mtype, data in messages:
+            if topic not in channels:
+                text = store.generate_msgdef(mtype)[0]
+                sid = writer.register_schema(mtype, "ros2msg", text.encode())
+                channels[topic] = writer.register_channel(topic, "cdr", sid, {})
+            writer.add_message(channels[topic], log_time, data, log_time)
+        writer.finish()
+    return bag
+
+
+def test_on_the_shared_tf_only_messages_wholly_the_bridges_are_dropped(tmp_path):
+    tf = "tf2_msgs/msg/TFMessage"
+    live = _write_bag(tmp_path / "live", [
+        (1, "/tf", tf, _tf_cdr([("odom", "base_link")])),                  # the bridge's
+        (2, "/tf", tf, _tf_cdr([("map", "odom")])),                        # the localiser's
+        (3, "/tf", tf, _tf_cdr([("odom", "base_link"), ("map", "odom")])),  # both
+    ])
+    rebuilt = _write_bag(tmp_path / "rebuilt", [(1, "/tf", tf, _tf_cdr([("odom", "base_link")]))])
+    merge_bags(str(live), str(rebuilt), str(tmp_path / "merged"))
+    got = [(t, data) for t, topic, data in _messages(tmp_path / "merged")]
+    assert [t for t, _ in got] == [1, 2, 3]
+    assert got[0][1] == _tf_cdr([("odom", "base_link")])
+
+
+def test_at_one_log_time_the_simulators_message_comes_first(tmp_path):
+    u32 = "std_msgs/msg/UInt32"
+    live = _write_bag(tmp_path / "live", [(5, "/stack", u32, b"\0\1\0\0" + struct.pack("<I", 1))])
+    rebuilt = _write_bag(tmp_path / "rebuilt",
+                         [(5, "/sim", u32, b"\0\1\0\0" + struct.pack("<I", 2))])
+    merge_bags(str(live), str(rebuilt), str(tmp_path / "merged"))
+    assert [topic for _, topic, _ in _messages(tmp_path / "merged")] == ["/sim", "/stack"]
+
+
+def test_a_split_live_bag_is_read_in_numeric_order(tmp_path):
+    u32 = "std_msgs/msg/UInt32"
+    live = tmp_path / "live"
+    for index, t in ((10, 30), (2, 20)):
+        _write_bag(live, [(t, "/stack", u32, b"\0\1\0\0" + struct.pack("<I", t))],
+                   split_name=f"live_{index}.mcap")
+    rebuilt = _write_bag(tmp_path / "rebuilt",
+                         [(25, "/sim", u32, b"\0\1\0\0" + struct.pack("<I", 0))])
+    merge_bags(str(live), str(rebuilt), str(tmp_path / "merged"))
+    assert [t for t, _, _ in _messages(tmp_path / "merged")] == [20, 25, 30]
+
+
+def test_the_live_definitions_are_kept_and_the_bag_says_what_its_frames_are(tmp_path):
+    live = tmp_path / "live"
+    shutil.copytree(FIXTURE / "rosbag2_live", live)
+    (live / SIDECAR_NAME).write_text(json.dumps({"my_msgs/msg/Thing": "int32 a\n"}))
+    record = {"gl": {"run": [{"device": "llvmpipe"}], "rebuild": [{"device": "llvmpipe"}],
+                     "same_device": True},
+              "topics": [{"topic": "/cam/image", "source": "rebuilt", "messages": 3},
+                         {"topic": "/cam/depth", "source": "rebuilt", "messages": 3},
+                         {"topic": "/odom", "source": "stored", "messages": 9}]}
+    (tmp_path / "record.json").write_text(json.dumps(record))
+    (tmp_path / "recording.config").write_text(yaml.safe_dump({"ros2": {"left_out": [
+        {"topic": "/cam/image", "type": "sensor_msgs/msg/Image", "given_as": "rebuilt"},
+        {"topic": "/cam/depth", "type": "sensor_msgs/msg/Image", "given_as": "on_demand"}]}}))
+    assert main(["merge", str(live), str(FIXTURE / "rosbag2_all"), str(tmp_path / "merged"),
+                 "--record", str(tmp_path / "record.json"),
+                 "--recording-config", str(tmp_path / "recording.config")]) == 0
+    sidecar = json.loads((tmp_path / "merged" / SIDECAR_NAME).read_text())
+    assert sidecar["my_msgs/msg/Thing"] == "int32 a\n" and "nav_msgs/msg/Odometry" in sidecar
+    custom = yaml.safe_load((tmp_path / "merged" / "metadata.yaml").read_text())[
+        "rosbag2_bagfile_information"]["custom_data"]
+    assert custom["robovast.frames./cam/image"] == "run"
+    assert custom["robovast.frames./cam/depth"] == "as_run_would"
+
+
+@pytest.mark.parametrize("same, label", [(False, "rerendered"), (None, "unknown")])
+def test_frames_drawn_elsewhere_or_unknowably_say_so(same, label):
+    record = {"gl": {"run": [{"device": "a"}], "rebuild": [{"device": "b"}], "same_device": same},
+              "topics": [{"topic": "/cam/image", "source": "rebuilt", "messages": 1}]}
+    custom = simulator_part(record, {"/cam/image": "rebuilt"})
+    assert custom["robovast.frames./cam/image"] == label
+    assert ("robovast.frames.devices" in custom) == (same is False)
+
+
+def test_a_merge_never_writes_over_a_bag(tmp_path):
+    (tmp_path / "merged").mkdir()
+    (tmp_path / "merged" / "x").write_text("")
+    with pytest.raises(FileExistsError):
+        merge_bags(str(FIXTURE / "rosbag2_live"), str(FIXTURE / "rosbag2_all"),
+                   str(tmp_path / "merged"))
