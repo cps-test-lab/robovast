@@ -1318,7 +1318,7 @@
         "type": "object"
       },
       "ExecContainerState": {
-        "description": "State of the single exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to its own held container instead of guessing.",
+        "description": "State of one exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to held containers instead of guessing.",
         "properties": {
           "config": {
             "default": "",
@@ -3059,15 +3059,12 @@
             ],
             "title": "Disk Unavailable"
           },
-          "exec_container": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ExecContainerState"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "exec_containers": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ExecContainerState"
+            },
+            "title": "Exec Containers",
+            "type": "object"
           },
           "jobs_pending": {
             "default": 0,
@@ -3162,7 +3159,7 @@
           "disk",
           "disk_node",
           "disk_unavailable",
-          "exec_container",
+          "exec_containers",
           "jobs_pending",
           "jobs_running",
           "memory_capacity_bytes",
@@ -9551,7 +9548,40 @@
     },
     "/exec": {
       "delete": {
+        "description": "Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.",
         "operationId": "stop_exec_container_exec_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "workspace_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "campaign_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "image_family",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Image Family",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9562,6 +9592,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Stop Exec Container",

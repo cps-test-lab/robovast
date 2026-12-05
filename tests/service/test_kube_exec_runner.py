@@ -26,6 +26,9 @@ from robovast.execution.cluster_execution.kube_exec_runner import KubeExecRunner
 from robovast.execution.cluster_execution.pod_access import DATA_URL_ENV, TOKEN_ENV
 from robovast.service import container_exec as ce
 
+#: A user slot, the one these tests hold a pod in unless they name another.
+SLOT = ce.user_slot(("workspace", "w"))
+
 
 def _spec(tmp_path, command="ls", image="img:1", workspace=False):
     config = tmp_path / "config"
@@ -81,7 +84,7 @@ def _runner(staged, namespace="ns", **kwargs):
 def _manifest(spec, deadline=300, namespace="ns", owner=None, token="tok",
               pull_secret=""):
     from robovast.execution.cluster_execution.kube_exec_runner import _pod_manifest
-    return _pod_manifest(spec, deadline, namespace, owner, token,
+    return _pod_manifest(spec, deadline, namespace, owner, token, slot=SLOT,
                          pull_secret=pull_secret)
 
 
@@ -154,7 +157,7 @@ def test_a_probe_into_a_pod_that_is_gone_reads_as_nothing_running(monkeypatch, s
         raise ExecTargetGone("could not open an exec stream: HTTP 404")
 
     monkeypatch.setattr(kube_client, "exec_stream", gone)
-    assert _runner(staged).held_workload_running() is False
+    assert _runner(staged).held_workload_running(SLOT) is False
 
 
 def test_a_probe_that_cannot_be_answered_is_not_read_as_idle(monkeypatch, staged):
@@ -165,7 +168,7 @@ def test_a_probe_that_cannot_be_answered_is_not_read_as_idle(monkeypatch, staged
 
     monkeypatch.setattr(kube_client, "exec_stream", refused)
     with pytest.raises(RuntimeError):
-        _runner(staged).held_workload_running()
+        _runner(staged).held_workload_running(SLOT)
 
 
 def test_the_probe_threshold_treats_zero_as_idle():
@@ -183,8 +186,8 @@ def test_the_whole_config_tree_is_staged_without_rewriting_names(tmp_path, stage
     ``config`` subtree. This asserts the runner hands the directory over whole rather than
     reintroducing per-key encoding.
     """
-    root = _runner(staged)._stage(_spec(tmp_path))
-    assert root == staged.stage_dir(exec_slot("ns"))
+    root = _runner(staged)._stage(_spec(tmp_path), SLOT)
+    assert root == staged.stage_dir(exec_slot("ns", SLOT))
     assert (root / "config" / "files" / "node.py").read_text() == "print(1)\n"
     assert (root / "config" / "entrypoint.sh").is_file()
 
@@ -197,7 +200,7 @@ def test_a_config_larger_than_a_configmap_now_stages_fine(tmp_path, staged):
     """
     spec = _spec(tmp_path)
     (tmp_path / "config" / "huge.bin").write_text("x" * (2 * 1024 * 1024))
-    root = _runner(staged)._stage(spec)   # must not raise
+    root = _runner(staged)._stage(spec, SLOT)   # must not raise
     assert (root / "config" / "huge.bin").stat().st_size == 2 * 1024 * 1024
 
 
@@ -210,7 +213,7 @@ def test_a_runner_without_the_data_plane_wiring_is_refused_at_construction():
 
 def test_the_workspace_is_staged_under_its_own_subtree(tmp_path, staged):
     """A named ``workspace_dir`` is staged, so the exec pod can mount it at ``/sources/<id>``."""
-    root = _runner(staged)._stage(_spec(tmp_path, workspace=True))
+    root = _runner(staged)._stage(_spec(tmp_path, workspace=True), SLOT)
     assert sorted(p.name for p in root.iterdir()) == ["config", "workspace"]
     assert (root / "workspace" / "world.yaml").is_file()
 
@@ -219,18 +222,18 @@ def test_staging_replaces_what_a_previous_hold_left(tmp_path, staged):
     """The slot is per pod name, and the previous holder's tree would otherwise be fetched
     as part of this one."""
     runner = _runner(staged)
-    stale = staged.stage_dir(exec_slot("ns")) / "config" / "stale.txt"
+    stale = staged.stage_dir(exec_slot("ns", SLOT)) / "config" / "stale.txt"
     stale.parent.mkdir(parents=True)
     stale.write_text("old")
-    runner._stage(_spec(tmp_path))
+    runner._stage(_spec(tmp_path), SLOT)
     assert not stale.exists()
 
 
 def test_stopping_discards_the_staged_tree(tmp_path, staged):
     """A tree nothing reaps is a leak, and the pod's owner reference cannot collect it."""
     runner = _runner(staged)
-    runner._discard_staged()
-    assert staged.discarded == [exec_slot("ns")]
+    runner._discard_staged(SLOT)
+    assert staged.discarded == [exec_slot("ns", SLOT)]
 
 
 def test_the_sweep_discards_every_slot_of_the_namespace(staged, monkeypatch):
@@ -246,7 +249,7 @@ def test_the_sweep_discards_every_slot_of_the_namespace(staged, monkeypatch):
 def test_the_slot_is_namespaced(tmp_path):
     """The pod name is fixed, so it is unique per namespace — and so must the slot be,
     since one service may serve several namespaces."""
-    assert exec_slot("team-a") != exec_slot("team-b")
+    assert exec_slot("team-a", SLOT) != exec_slot("team-b", SLOT)
 
 
 # -- the pod manifest ---------------------------------------------------------
@@ -264,7 +267,7 @@ def test_the_init_container_is_the_sidecar_not_the_image_under_test(tmp_path):
     assert init["image"] == resolve_sidecar_image()
     assert init["image"] != "img:1"
     script = init["command"][-1]
-    assert f'"${DATA_URL_ENV}/staged/{exec_slot("ns")}?path=config"' in script
+    assert f'"${DATA_URL_ENV}/staged/{exec_slot("ns", SLOT)}?path=config"' in script
     assert "tar -x -C /config" in script
 
 
@@ -335,7 +338,7 @@ def test_a_named_workspace_is_mounted_read_only_at_its_own_address(tmp_path):
     init_mount, = [m for m in init["volumeMounts"] if m["mountPath"] == "/sources/ws-1"]
     assert not init_mount.get("readOnly")
     script = init["command"][-1]
-    assert f'"${DATA_URL_ENV}/staged/{exec_slot("ns")}?path=workspace"' in script
+    assert f'"${DATA_URL_ENV}/staged/{exec_slot("ns", SLOT)}?path=workspace"' in script
     assert "tar -x -C /sources/ws-1" in script
 
 
@@ -388,7 +391,7 @@ def test_the_runner_passes_the_secret_it_was_built_with(tmp_path, monkeypatch, s
             raise ApiException(status=404, reason="Not Found")
 
     runner._core = _Core()
-    runner.start_held(_spec(tmp_path), 300)
+    runner.start_held(_spec(tmp_path), 300, SLOT)
     assert seen["pull_secret"] == "robovast-registry"
 
 
@@ -456,7 +459,7 @@ def test_holding_an_aux_container_stages_nothing(tmp_path, monkeypatch, staged):
     """Its runner moves its own workspace around each command, so there is no /config
     tree to put there — and staging one would write a directory nothing reads."""
     runner = _runner(staged)
-    monkeypatch.setattr(runner, "stop_held", lambda slot=ce.SLOT_USER: False)
+    monkeypatch.setattr(runner, "stop_held", lambda slot: False)
     monkeypatch.setattr(runner, "_client", lambda: _CreateRecorder())
     monkeypatch.setattr(
         "robovast.execution.cluster_execution.kube_client.wait_pod_ready",
@@ -489,3 +492,22 @@ def test_a_held_exec_addresses_the_slots_pod_and_its_container(tmp_path, monkeyp
 
     runner.exec_in_held(_spec(tmp_path), 30, detach=False, slot="qabc")
     assert seen["target"] == (_pod_name("qabc"), HELD_CONTAINER)
+
+
+def test_a_one_shot_lives_in_the_slot_it_was_given(tmp_path, monkeypatch, staged):
+    """Its pod is named for that slot alone, so it neither collides with nor stops another."""
+    runner = _runner(staged)
+    seen = []
+
+    def exec_in_held(_spec, _limit_s, detach, slot):
+        seen.append(("exec", slot))
+        return (0, "", "", False)
+
+    monkeypatch.setattr(runner, "start_held",
+                        lambda _spec, _deadline_s, slot: seen.append(("start", slot)))
+    monkeypatch.setattr(runner, "exec_in_held", exec_in_held)
+    monkeypatch.setattr(runner, "stop_held", lambda slot: seen.append(("stop", slot)))
+
+    runner.run_once(_spec(tmp_path), 30, "oabc")
+
+    assert seen == [("start", "oabc"), ("exec", "oabc"), ("stop", "oabc")]
