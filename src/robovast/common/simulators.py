@@ -297,14 +297,18 @@ class SimulatorBackend:
         return None
 
     def on_demand_streams(self, cfg, execution: dict):
-        """The ROS topics this simulator computes only while something subscribes, and at a cost.
+        """The ROS topics a run's bag leaves out, because the simulator gives them otherwise.
 
-        A rendered camera image, a depth image, their compressed forms: a simulator that renders
-        them lazily spends nothing on them until a subscriber appears -- and a recorder of every
-        topic is such a subscriber. So the run's ROS bag leaves these out unless the campaign
-        names them, and the run does not pay for streams nothing in the stack reads.
+        Two kinds, each row saying which (``given_as``, :data:`GIVEN_AS`). A simulator that
+        records what it published keeps those topics in its own recording, as published
+        (``stored``) or drawn again from the recorded state (``rebuilt``), so the bag need not
+        hold them: their tables are read from the recording, and a whole bag is written from
+        it when one is asked for. And a rendered camera image, a depth image, their compressed
+        forms that a simulator renders lazily spends nothing on until a subscriber appears --
+        and a recorder of every topic is such a subscriber (``on_demand``). The run's ROS bag
+        leaves all of them out, and a rendered one the campaign names stays in.
 
-        ``[{"topic": "/oakd/rgb/preview/image_raw", "type": "sensor_msgs/msg/Image"}, ...]``,
+        ``[{"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}, ...]``,
         each topic fully qualified. Which streams those are is a property of the world and of
         this configuration's overrides, so a backend that has to load the world to know returns
         a :class:`ContainerQuery` instead: answered once per distinct ``sim`` block at
@@ -1160,11 +1164,20 @@ def sim_input_files(execution: dict, block: dict, base_dir: str = "",
 _ROS_TOPIC = re.compile(r"^(/[A-Za-z_][A-Za-z0-9_]*)+$")
 
 
-def checked_streams(rows, who: str) -> list:
-    """*rows* -- ``[{"topic", "type"}, ...]`` -- checked, deduplicated and sorted by topic.
+#: How a simulator gives a stream the run's bag leaves out (``given_as``): ``stored`` and
+#: ``rebuilt`` are in its own recording, kept as published or drawn again from the recorded
+#: state; ``on_demand`` is computed only while subscribed, which a recording of every topic
+#: would make it compute every frame.
+GIVEN_AS = ("stored", "rebuilt", "on_demand")
 
-    Refused rather than repaired when a row names no fully qualified topic: a stream this
-    cannot name is one the run would record while its record says it was left out.
+
+def checked_streams(rows, who: str) -> list:
+    """*rows* -- ``[{"topic", "type", "given_as"}, ...]`` -- checked, deduplicated and sorted
+    by topic; a row without ``given_as`` is ``on_demand``.
+
+    Refused rather than repaired when a row names no fully qualified topic, or says it is
+    given some other way: a stream this cannot name is one the run would record while its
+    record says it was left out.
     """
     if not isinstance(rows, list):
         raise ValueError(f"{who} did not list its on-demand streams; got {str(rows)[:200]}")
@@ -1174,7 +1187,12 @@ def checked_streams(rows, who: str) -> list:
         if not isinstance(topic, str) or not _ROS_TOPIC.match(topic):
             raise ValueError(f"{who} named an on-demand stream that is not a fully qualified "
                              f"ROS 2 topic: {row!r}")
-        streams[topic] = {"topic": topic, "type": str(row.get("type") or "")}
+        given_as = row.get("given_as") or "on_demand"
+        if given_as not in GIVEN_AS:
+            raise ValueError(f"{who} says {topic} is given as {given_as!r}; one of "
+                             f"{', '.join(GIVEN_AS)} is what a run's record can say")
+        streams[topic] = {"topic": topic, "type": str(row.get("type") or ""),
+                          "given_as": given_as}
     return [streams[topic] for topic in sorted(streams)]
 
 

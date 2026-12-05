@@ -312,15 +312,25 @@ class RoqsimBackend(SimulatorBackend):
             {SIM_QUERY_OVERRIDES_MOUNT: document} if document else None)
 
     def on_demand_from_reply(self, cfg, execution: dict, reply: dict) -> list:
-        """Every ``lazy`` ROS output whose ``cost`` is ``render``: images, depth, their encodings.
+        """Every ROS output the run's bag can leave out, and how roqsim gives it.
 
-        Rendering is what a subscription costs most and what no stack reads by accident. A
-        ``raycast`` stream -- a lidar scan, a range sensor -- is cheap beside it and is, more
-        often than not, an input the stack runs on, so it stays in the bag.
+        * ``on_demand``: a ``lazy`` output whose ``cost`` is ``render`` -- images, depth,
+          their encodings -- which a recording of every topic would make roqsim render every
+          frame;
+        * ``stored``: an output roqsim's recording keeps as it gave it (``record: stored``),
+          whose tables are read from the recording;
+        * ``rebuilt``: one the recording keeps the state to draw again (``record: rebuilt``).
 
-        A report whose endpoints do not say what they cost comes from a roqsim that cannot
-        answer, and is refused rather than read as "nothing is on demand".
+        An output the recording does not keep stays in the bag, and so do the topics the
+        bridge shares with the stack's publishers (``/tf``, ``/tf_static``) and ``/clock``.
+
+        A report whose endpoints do not say what they cost, or how the recording keeps them,
+        comes from a roqsim that cannot answer, and is refused rather than read as "nothing
+        is left out".
         """
+        # The decoder's set: what it never reads from the recording is what the bag keeps.
+        from robovast_decode.recording_topics import \
+            LEFT_TO_LIVE  # pylint: disable=import-outside-toplevel
         del cfg, execution
         world = reply.get("world") if isinstance(reply, dict) else None
         if not isinstance(world, dict):
@@ -335,9 +345,22 @@ class RoqsimBackend(SimulatorBackend):
                 raise ValueError(
                     "the roqsim in this image does not report what its endpoints cost (no "
                     "'lazy'/'cost' in roqsim check's endpoints); use an image whose roqsim does")
+            if "record" not in endpoint:
+                raise ValueError(
+                    "the roqsim in this image does not report how its recording keeps each "
+                    "endpoint (no 'record' in roqsim check's endpoints); use an image whose "
+                    "roqsim does")
+            topic = _ros2_name(endpoint.get("namespace"), endpoint["topic"])
+            if topic in LEFT_TO_LIVE:
+                continue
             if endpoint["lazy"] and endpoint["cost"] == "render":
-                rows.append({"topic": _ros2_name(endpoint.get("namespace"), endpoint["topic"]),
-                             "type": _ros2_type(endpoint.get("type"))})
+                given_as = "on_demand"
+            elif endpoint["record"] in ("stored", "rebuilt"):
+                given_as = endpoint["record"]
+            else:
+                continue
+            rows.append({"topic": topic, "type": _ros2_type(endpoint.get("type")),
+                         "given_as": given_as})
         return rows
 
     def rebuild_bag(self, cfg, execution: dict, *, state: str, out: str, topics: list,

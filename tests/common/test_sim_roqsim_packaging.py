@@ -257,29 +257,34 @@ def test_a_backend_that_cannot_write_a_bag_says_none():
     assert SimulatorBackend().rebuild_bag(None, {}, state="s", out="o", topics=[]) is None
 
 
-def _endpoint(topic, *, namespace="", lazy=True, cost="render", type_=None, direction="out"):
+def _endpoint(topic, *, namespace="", lazy=True, cost="render", type_=None, direction="out",
+              record="not_recorded"):
     return {"name": topic.rsplit("/", 1)[-1], "direction": direction, "namespace": namespace,
-            "topic": topic, "type": type_, "lazy": lazy, "cost": cost, "rebuildable": True}
+            "topic": topic, "type": type_, "lazy": lazy, "cost": cost, "rebuildable": True,
+            "record": record}
 
 
 #: A TurtleBot 4 world as `roqsim check --json` reports it: the OAK-D's colour, compressed and
-#: depth images are rendered while subscribed; its camera_info costs nothing; the lidar scan and
-#: the internal cliff sensors are ray casts the stack runs on; the imu is lazy and cheap.
+#: depth images are rendered while subscribed; its camera_info costs nothing and is stored; the
+#: lidar scan and the internal cliff sensors are ray casts the recording stores; the imu is lazy,
+#: cheap and stored; a status output nothing records; a rendered stream drawn every tick.
 TB4_REPORT = {"ok": True, "problems": [], "world": {"endpoints": [
     _endpoint("oakd/rgb/preview/image_raw"),
     _endpoint("oakd/rgb/preview/image_raw/compressed",
               type_="sensor_msgs.msg.CompressedImage"),
     _endpoint("oakd/rgb/preview/depth"),
-    _endpoint("oakd/rgb/preview/camera_info", lazy=False, cost=None),
-    _endpoint("scan", lazy=False, cost="raycast"),
-    _endpoint("_internal/cliff_front_left/scan", lazy=True, cost="raycast"),
-    _endpoint("imu", lazy=True, cost=None),
-    _endpoint("cmd_vel", direction="in", cost=None),
+    _endpoint("oakd/rgb/preview/camera_info", lazy=False, cost=None, record="stored"),
+    _endpoint("scan", lazy=False, cost="raycast", record="stored"),
+    _endpoint("_internal/cliff_front_left/scan", lazy=True, cost="raycast", record="stored"),
+    _endpoint("imu", lazy=True, cost=None, record="stored"),
+    _endpoint("status", lazy=False, cost=None, record="not_recorded"),
+    _endpoint("front_camera/image", lazy=False, cost="render", record="rebuilt"),
+    _endpoint("cmd_vel", direction="in", cost=None, record="input"),
     {"name": "tf", "direction": "out", "namespace": "", "topic": None, "type": None,
-     "lazy": False, "cost": None, "rebuildable": False}]}}
+     "lazy": False, "cost": None, "rebuildable": False, "record": "stored"}]}}
 
 
-def test_roqsim_leaves_out_what_it_renders_on_demand_and_keeps_its_ray_casts():
+def test_roqsim_leaves_out_what_its_recording_gives_and_what_it_renders_on_demand():
     from robovast.common.simulators import sim_on_demand_streams
 
     execution = {"mode": "ros2",
@@ -287,11 +292,37 @@ def test_roqsim_leaves_out_what_it_renders_on_demand_and_keeps_its_ray_casts():
     streams = sim_on_demand_streams(
         execution, {"backend": "roqsim", "config": "worlds/depot.yaml"},
         run_query=lambda query: TB4_REPORT)
-    assert streams == [
-        {"topic": "/oakd/rgb/preview/depth", "type": ""},
-        {"topic": "/oakd/rgb/preview/image_raw", "type": ""},
-        {"topic": "/oakd/rgb/preview/image_raw/compressed",
-         "type": "sensor_msgs/msg/CompressedImage"}]
+    assert {s["topic"]: s["given_as"] for s in streams} == {
+        "/_internal/cliff_front_left/scan": "stored",
+        "/front_camera/image": "rebuilt",
+        "/imu": "stored",
+        "/oakd/rgb/preview/camera_info": "stored",
+        "/oakd/rgb/preview/depth": "on_demand",
+        "/oakd/rgb/preview/image_raw": "on_demand",
+        "/oakd/rgb/preview/image_raw/compressed": "on_demand",
+        "/scan": "stored"}
+    assert {s["topic"]: s["type"] for s in streams}[
+        "/oakd/rgb/preview/image_raw/compressed"] == "sensor_msgs/msg/CompressedImage"
+
+
+def test_the_topics_the_bridge_shares_with_the_stack_stay_in_the_bag():
+    from robovast_sim_roqsim.backend import RoqsimBackend
+
+    report = {"ok": True, "world": {"endpoints": [
+        _endpoint("tf", lazy=False, cost=None, record="stored"),
+        _endpoint("clock", lazy=False, cost=None, record="stored"),
+        _endpoint("odom", lazy=False, cost=None, record="stored")]}}
+    rows = RoqsimBackend().on_demand_from_reply(None, {}, report)
+    assert [r["topic"] for r in rows] == ["/odom"]
+
+
+def test_a_roqsim_that_cannot_say_how_it_records_an_endpoint_is_refused():
+    from robovast_sim_roqsim.backend import RoqsimBackend
+
+    report = {"ok": True, "world": {"endpoints": [
+        {k: v for k, v in _endpoint("odom", lazy=False, cost=None).items() if k != "record"}]}}
+    with pytest.raises(ValueError, match="how its recording keeps each endpoint"):
+        RoqsimBackend().on_demand_from_reply(None, {}, report)
 
 
 def test_a_namespaced_robots_streams_are_named_as_ros_resolves_them():
