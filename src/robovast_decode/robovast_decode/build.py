@@ -59,13 +59,15 @@ import yaml
 
 from . import ground_truth, run_slices
 from .authored import RaggedFile, read_rows, run_files, to_arrow, with_yaw
-from .decode import SIDECAR_NAME, channel_type, decode_bag, segments, undecodable_tables
+from .decode import (SIDECAR_NAME, BagReport, channel_type, decode_bag, segments,
+                     undecodable_tables)
 from .derived import DERIVED, INPUTS, JobRun, derive_job
-from .framing import Channel, McapTail, has_footer, summary_channels
+from .framing import Channel, McapTail, Message, has_footer, summary_channels
 from .ground_truth import GROUND_TRUTH
-from .handlers import Videos
+from .handlers import HandlerError, Videos
 from .layout import YAML_LOADER, job_links, run_dirs
-from .registry import INFRA_BAG, ROQSIM_BAG, SCENARIO_BAG, narrow, plan_for
+from .recording_topics import bridge_topics, decode_recording, live_window
+from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
 from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
                      written_here)
@@ -204,7 +206,7 @@ def recording_closed(role: str, bag_dir: str) -> bool:
     rosbag2 writes ``metadata.yaml`` when it closes a bag; roqsim's writer ends its one mcap
     with the footer and the closing magic, so the file's tail says whether it finished.
     """
-    if role == ROQSIM_BAG:
+    if role in (ROQSIM_BAG, ROQSIM_TOPICS):
         files = segments(bag_dir)
         return bool(files) and all(has_footer(p) for p in files)
     return os.path.isfile(os.path.join(bag_dir, BAG_METADATA))
@@ -233,6 +235,40 @@ def recorded_topics(bag_dir: str) -> Dict[str, str]:
             if isinstance(record, Channel):
                 topics.setdefault(record.topic, channel_type(record, tail.schemas))
     return topics
+
+
+def topics_of(role: str, bag_dir: str) -> Dict[str, str]:
+    """``{topic: type}`` a recording gives in *role*: its channels, or for
+    :data:`~.registry.ROQSIM_TOPICS` the ROS 2 topics roqsim's recording keeps the bridge's
+    messages of."""
+    if role == ROQSIM_TOPICS:
+        return bridge_topics(bag_dir)
+    return recorded_topics(bag_dir)
+
+
+def run_window(run: Run, roqsim_dir: str) -> Optional[Tuple[float, float]]:
+    """The sim-time span of *run*'s scenario recording, which the tables of the simulator's
+    topics read from *roqsim_dir* are cut to; ``None`` without a scenario recording."""
+    live = scenario_recording(run)
+    info = bag_information(live) if live else None
+    if info is None:
+        return None
+    return live_window(info, clock=lambda: _recording_clock(roqsim_dir))
+
+
+def _recording_clock(roqsim_dir: str) -> list:
+    """``[(wall, sim), ...]`` of roqsim's recording, from its ``clock`` channel."""
+    pairs = []
+    for path in segments(roqsim_dir):
+        tail = McapTail(path)
+        clock = None
+        for record in tail.read():
+            if isinstance(record, Channel) and record.topic == "clock":
+                clock = record.id
+            elif isinstance(record, Message) and record.channel_id == clock:
+                doc = json.loads(record.data)
+                pairs.append((float(doc["wall_ts"]), float(doc["sim_ts"])))
+    return sorted(pairs)
 
 
 def source_size(bag_dir: str) -> int:
@@ -337,13 +373,18 @@ def _build_run(campaign_dir: str, campaign_id: str, run: Run, groups: Dict[str, 
     # {table: role} of what an earlier recording of the run already gives, so a later one
     # does not fill the same table.
     claimed: Dict[str, str] = {}
+    # {table: role} of the tables an earlier recording fills from topics it holds: the
+    # simulator's topics read from roqsim's recording fill only the others.
+    held: Dict[str, str] = {}
     # {table: sources} of each bag table: the one recording it comes from, which is what
     # its entry is current against, rows or none.
     bag_sources: Dict[str, dict] = {}
     for role, bag_dir in sources:
-        recorded = recorded_topics(bag_dir)
-        plan = plan_for(role, recorded, groups.get(role), taken=claimed)
+        recorded = topics_of(role, bag_dir)
+        plan = plan_for(role, recorded, groups.get(role),
+                        taken=held if role == ROQSIM_TOPICS else claimed)
         claimed.update({t: role for t in plan.tables})
+        held.update({t: role for t in plan.topic_table.values()})
         rel_bag = os.path.relpath(bag_dir, campaign_dir)
         bag_sources.update({t: {rel_bag: sizes[rel_bag]} for t in plan.tables})
         known_tables.update(plan.tables)
@@ -364,7 +405,12 @@ def _build_run(campaign_dir: str, campaign_id: str, run: Run, groups: Dict[str, 
                 todo.append(handler)
         # The recording report covers every topic, so a recording whose tables are all
         # current is still framed -- cheaply, nothing is deserialized -- when it is stale.
-        decoded = decode_bag(bag_dir, todo) if (todo or not report_current) else None
+        if not (todo or not report_current):
+            decoded = None
+        elif role == ROQSIM_TOPICS:
+            decoded = _decode_recording_topics(run, bag_dir, todo)
+        else:
+            decoded = decode_bag(bag_dir, todo)
         complete = _complete(run, role, bag_dir)
         written = []
         types = {topic: stats.type for topic, stats in decoded.topics.items()} if decoded else {}
@@ -421,6 +467,17 @@ def _build_run(campaign_dir: str, campaign_id: str, run: Run, groups: Dict[str, 
                        catalog=catalog)
 
 
+def _decode_recording_topics(run: Run, bag_dir: str, handlers):
+    """:func:`decode_recording` over *handlers*, cut to the scenario recording's window."""
+    try:
+        window = run_window(run, bag_dir)
+    except HandlerError as exc:
+        report = BagReport(bag_dir)
+        report.failed = {h: f"HandlerError: {exc}" for h in handlers}
+        return report
+    return decode_recording(bag_dir, handlers, window)
+
+
 def _sources(run: Run) -> List[Tuple[str, str]]:
     """``[(role, bag_dir)]`` of the recordings *run*'s tables are built from, in the order
     they are planned: the scenario recording, the infrastructure recording of the job that
@@ -433,6 +490,8 @@ def _sources(run: Run) -> List[Tuple[str, str]]:
         infra = os.path.join(run.job_dir, INFRA_BAG)
         sources.append((INFRA_BAG, infra if os.path.isdir(infra) else None))
     sources.append((ROQSIM_BAG, roqsim_recording(run)))
+    # The bridge's topics the scenario recording does not hold, from the same recording.
+    sources.append((ROQSIM_TOPICS, roqsim_recording(run)))
     return [(role, bag_dir) for role, bag_dir in sources if bag_dir]
 
 
@@ -713,8 +772,12 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
         if wanted is not None and run.key not in wanted:
             continue
         bag_tables = set()
+        held: Dict[str, str] = {}
         for role, bag_dir in _sources(run):
-            for table in plan_for(role, recorded_topics(bag_dir), groups.get(role)).tables:
+            plan = plan_for(role, topics_of(role, bag_dir), groups.get(role),
+                            taken=held if role == ROQSIM_TOPICS else None)
+            held.update({t: role for t in plan.topic_table.values()})
+            for table in plan.tables:
                 bag_tables.add(table)
                 keys.setdefault(table, set()).add(run.key)
         for table in run_files(run.path, reserved=bag_tables | DERIVED_TABLES).tables:
@@ -736,6 +799,7 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
 
 __all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "RECORDING_TABLE",
            "Run", "available_tables", "bag_information", "build",
-           "derived_sources", "find_runs", "recorded_topics", "recording_closed",
+           "derived_sources", "find_runs", "recorded_topics", "recording_closed", "run_window",
+           "topics_of",
            "recordings_closed",
            "roqsim_recording", "scenario_recording", "settled", "source_size"]

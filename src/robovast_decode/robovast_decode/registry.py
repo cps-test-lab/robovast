@@ -59,6 +59,9 @@ INFRA_BAG = "logs/rosout_bag"
 #: roqsim's own recording, below a run: one mcap the simulator writes, beside or instead of
 #: the scenario recording.
 ROQSIM_BAG = "roqsim_bag"
+#: The ROS 2 topics the run's bridge published from outputs roqsim's recording stores, read
+#: from that recording as tables of the scenario recording (:mod:`.recording_topics`).
+ROQSIM_TOPICS = "roqsim_bag/ros2"
 
 #: Types whose payload is bulk: read from the recording where they are wanted, never rows. A
 #: laser scan is not among them: its ranges are a numeric array like a covariance, one list
@@ -84,7 +87,8 @@ ROQSIM_NOT_TABULATED = {
                "the run's reset split, not a table"),
     # A key ending in "/" names every channel below it.
     "outputs/": ("what the simulator gave on this endpoint, in roqsim's own types; the topic a "
-                 "ROS 2 bridge published it on is a table of the run's ROS bag"),
+                 "ROS 2 bridge published it on is a table of the run's ROS bag, read from here "
+                 "where the bag does not hold it"),
     "inputs/": ("what the simulator applied on this endpoint; what the stack sent is a table of "
                 "the run's ROS bag"),
 }
@@ -180,6 +184,8 @@ def plan_for(bag_dir_name: str, recorded: Dict[str, str],
             plan.handlers.append(Clock())
     elif bag_dir_name == ROQSIM_BAG:
         _plan_roqsim(plan, recorded, taken or {})
+    elif bag_dir_name == ROQSIM_TOPICS:
+        _plan_recording_topics(plan, recorded, taken or {})
     else:
         if ({"/tf", "/tf_static"} & set(recorded)) and not ({"/tf", "/tf_static"} & covered):
             plan.handlers.append(TfPoses(frames="all"))
@@ -245,6 +251,24 @@ def _plan_roqsim(plan: Plan, recorded: Dict[str, str], taken: Dict[str, str]) ->
                                    or "no table is defined for this channel of roqsim's recording")
 
 
+def _plan_recording_topics(plan: Plan, recorded: Dict[str, str], taken: Dict[str, str]) -> None:
+    """The bridge's topics from roqsim's recording: each its scenario-recording table
+    (``rosbag2_<topic>``), unless the scenario recording already gives that table."""
+    generic = TopicTable([], bag_name=SCENARIO_BAG)
+    topics = []
+    for topic, typename in sorted(recorded.items()):
+        table = generic.table_for(topic)
+        if table in taken:
+            plan.untabulated[topic] = _TAKEN.format(table=table, role=taken[table])
+        elif typename in BULK_TYPES:
+            plan.untabulated[topic] = (f"{typename} is bulk data: read it from the "
+                                       f"recording, not from a table")
+        else:
+            topics.append(topic)
+    if topics:
+        plan.handlers.append(TopicTable(topics, bag_name=SCENARIO_BAG))
+
+
 def narrow(plan: Plan, tables: Optional[Iterable[str]]) -> Tuple[List[Handler], List[str]]:
     """The handlers needed for *tables* (all of them for ``None``), and the tables unknown."""
     if tables is None:
@@ -267,4 +291,4 @@ def narrow(plan: Plan, tables: Optional[Iterable[str]]) -> Tuple[List[Handler], 
 
 
 __all__ = ["BULK_TYPES", "INFRA_BAG", "NOT_TABULATED", "Plan", "ROQSIM_BAG",
-           "ROQSIM_NOT_TABULATED", "SCENARIO_BAG", "narrow", "plan_for", "roqsim_untabulated"]
+           "ROQSIM_NOT_TABULATED", "ROQSIM_TOPICS", "SCENARIO_BAG", "narrow", "plan_for", "roqsim_untabulated"]
