@@ -39,6 +39,8 @@ import re
 import shlex
 import time
 
+from . import data_paths
+
 logger = logging.getLogger(__name__)
 
 #: The probe pod's name. One at a time per namespace: setup is the only caller.
@@ -131,10 +133,11 @@ def _go(tenants, plural, singular):
     return singular if tenants in ("registry", "buildkit") else plural
 
 
-def _missing_message(node, path, tenants):
+def _missing_message(node, path, tenants, node_flag):
     return (f"{path} does not exist on node {node}, where this deployment's {tenants} "
             f"{_go(tenants, 'go', 'goes')}. "
-            f"If a disk belongs there, mount it; otherwise create the directory on {node} "
+            f"If a disk belongs there, mount it; if it is on another node, name that node "
+            f"with {node_flag}; otherwise create the directory on {node} "
             f"('mkdir -p {path}'). Then run setup again. Nothing was created: a directory "
             f"made in its place would put the data on the node's root filesystem.")
 
@@ -165,8 +168,10 @@ def owned_mount_failure(core, namespace, pod, volumes):
 
 
 def check_node_anchors(core, namespace, node, node_selector, anchors,
-                       timeout_s=PROBE_TIMEOUT_SECONDS) -> list:
+                       timeout_s=PROBE_TIMEOUT_SECONDS, node_flag="--data-node") -> list:
     """Check that every anchor exists on *node* and make the tenant directories in them.
+
+    *node_flag* is the option that places these tenants on another node, for the message.
 
     Returns a line for each anchor that is not the root of a filesystem of its own, for the
     caller to show: if a disk is meant to be mounted there, it is not. Raises
@@ -197,7 +202,8 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
             failure = owned_mount_failure(core, namespace, pod, volumes)
             if failure is not None:
                 path, _message = failure
-                raise StorageNotThere(_missing_message(node, path, _tenants(anchors, path)))
+                raise StorageNotThere(_missing_message(node, path, _tenants(anchors, path),
+                                                        node_flag))
             blocked = pod_block_reason(pod)
             if blocked is not None:
                 last = ": ".join(part for part in blocked if part)
@@ -230,12 +236,20 @@ def _not_their_own_filesystem(log, volumes, node, anchors):
         named = [a.tenant for a in anchors if a.path == path and not a.create]
         if root == "/" and named:
             tenant = named[0]
+            inside = f"{path.rstrip('/')}/{tenant}"
+            moved = f"{path} into {inside}"
+            if tenant == "workspaces":
+                # The results are derived beside the workspaces, so they move with them.
+                moved += (f", and the results from "
+                          f"{data_paths.derive_sibling(path, 'workspaces', 'results')} into "
+                          f"{data_paths.derive_sibling(inside, 'workspaces', 'results')}")
             raise StorageNotThere(
                 f"{path} on node {node} is a mount point, and --{tenant}-path names it "
                 f"itself: while its disk is not mounted the empty mount point is still there, "
                 f"so the {tenant} would be written onto the filesystem beneath. Name a "
-                f"directory inside it (--{tenant}-path {path.rstrip('/')}/{tenant}), create "
-                f"it, and run setup again. Nothing was placed there.")
+                f"directory inside it (--{tenant}-path {inside}), create it, and run setup "
+                f"again. Nothing was placed there. If this deployment already keeps data "
+                f"there, move it first: what is in {moved}.")
         if root != "/" and any(a.create for a in anchors if a.path == path):
             tenants = _tenants(anchors, path)
             notes.append(

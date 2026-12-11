@@ -486,9 +486,10 @@ deployed:
 .. code-block:: text
 
    /srv/data does not exist on node node-a, where this deployment's workspaces, results and
-   registry go. If a disk belongs there, mount it; otherwise create the directory on node-a
-   ('mkdir -p /srv/data'). Then run setup again. Nothing was created: a directory made in its
-   place would put the data on the node's root filesystem.
+   registry go. If a disk belongs there, mount it; if it is on another node, name that node
+   with --data-node; otherwise create the directory on node-a ('mkdir -p /srv/data'). Then
+   run setup again. Nothing was created: a directory made in its place would put the data on
+   the node's root filesystem.
 
 A mount point exists as an empty directory even while its disk is not mounted, so the same
 check reads whether the root is a filesystem of its own. If it is not, setup says so and goes
@@ -508,7 +509,11 @@ later check while the disk is not mounted, so name a directory inside the disk i
    /mnt/images on node node-a is a mount point, and --registry-path names it itself: while its
    disk is not mounted the empty mount point is still there, so the registry would be written
    onto the filesystem beneath. Name a directory inside it (--registry-path
-   /mnt/images/registry), create it, and run setup again. Nothing was placed there.
+   /mnt/images/registry), create it, and run setup again. Nothing was placed there. If this
+   deployment already keeps data there, move it first: what is in /mnt/images into
+   /mnt/images/registry.
+
+For ``--workspaces-path`` the message also names where the results beside the workspaces move.
 
 After a reboot no setup runs, so the pods refuse on their own. Every directory you placed is
 mounted as an existing ``Directory``, never created, and it lies inside the disk: a tenant
@@ -529,9 +534,9 @@ recreated: after ``vast cluster cleanup`` + ``setup``, or after the Deployment i
 setup runs again. Built images are rebuilt on demand; the campaigns are not in that pod.
 
 With ``--workspaces-class`` and the registry on a node directory, the registry is pinned to
-the data node. A deployment of that shape set up without the pin is not migrated: run ``vast
-cluster cleanup`` with the version that set it up, then ``setup``. A setup that meets the
-unpinned registry Deployment refuses before it changes anything and says how to remove it.
+the data node. A deployment of that shape set up without the pin is not migrated: a setup
+that meets the unpinned registry Deployment refuses before it changes anything. Run ``vast
+cluster cleanup``, or delete the ``robovast`` Deployment as the message says, then ``setup``.
 
 Claims that do not bind
 ~~~~~~~~~~~~~~~~~~~~~~~

@@ -705,12 +705,14 @@ def _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
                         if workspaces else ""),
             "registry": "" if registry_class else service_kwargs.get("registry_storage_path", "")}
     build = {"buildkit": "" if buildkit_class else buildkit_kwargs.get("storage_path", "")}
-    for placement, placed in ((data_placement, data), (build_placement, build)):
+    for placement, placed, flag in ((data_placement, data, "--data-node"),
+                                    (build_placement, build, "--buildkit-node")):
         anchors = data_paths.node_anchors(placed, data_root=data_root)
         if not anchors or placement is None:
             continue
         for note in storage_checks.check_node_anchors(core, namespace, placement.node,
-                                                      placement.selector, anchors):
+                                                      placement.selector, anchors,
+                                                      node_flag=flag):
             logger.warning("%s", note)
 
 

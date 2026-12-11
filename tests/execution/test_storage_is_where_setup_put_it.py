@@ -248,6 +248,7 @@ def test_setup_refuses_a_data_root_that_is_not_on_the_data_node(setup_stubs, mon
     message = str(raised.value)
     assert "node-a" in message and "/srv/data" in message
     assert "mount" in message
+    assert "with --data-node" in message
     service_deploy.deploy_service.assert_not_called()
     setup_stubs.setup_cluster.assert_not_called()
 
@@ -264,6 +265,7 @@ def test_setup_refuses_a_stated_path_that_does_not_exist(setup_stubs, monkeypatc
 
     assert "/mnt/cache/buildkit" in str(raised.value)
     assert "node-a" in str(raised.value)
+    assert "with --buildkit-node" in str(raised.value)
     buildkitd_deploy.apply_buildkitd.assert_not_called()
 
 
@@ -680,7 +682,25 @@ def test_a_named_path_that_is_a_mount_point_is_refused(setup_stubs, monkeypatch)
                                      "workspaces_storage_class": ""})
 
     assert "--registry-path /mnt/images/registry" in str(raised.value)
+    assert "what is in /mnt/images into /mnt/images/registry" in str(raised.value)
     setup_stubs.setup_cluster.assert_not_called()
+
+
+def test_a_workspaces_mount_point_says_the_results_beside_it_move_too(setup_stubs, monkeypatch):
+    """The results are derived beside the workspaces, so naming a new directory moves both."""
+    cluster = _Cluster(mount_roots={"/mnt/ws": "/"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        setup_server(config_name="rke2", namespace="default",
+                     service_kwargs={"workspaces_storage_path": "/mnt/ws",
+                                     "workspaces_storage_class": "",
+                                     "registry_storage_path": "",
+                                     "registry_storage_class": ""})
+
+    message = str(raised.value)
+    assert "--workspaces-path /mnt/ws/workspaces" in message
+    assert "the results from /mnt/ws-results into /mnt/ws/results" in message
 
 
 def test_a_named_directory_inside_a_mount_is_accepted(setup_stubs, monkeypatch, caplog):
