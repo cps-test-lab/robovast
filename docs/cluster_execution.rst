@@ -525,8 +525,9 @@ cache. A class whose provisioner creates volumes binds each claim. A class with 
 PersistentVolume created for it.
 
 Before it creates any claim, setup counts those volumes. It matches each claim, largest first,
-to the smallest free ``ReadWriteOnce`` volume of the class that is large enough, as the binder
-would. Fewer volumes than claims stops setup:
+to a volume whose ``claimRef`` reserves it for that claim, or else to the smallest free
+``ReadWriteOnce`` volume of the class that is large enough, as the binder would. A volume
+reserved for another claim is not counted. Fewer volumes than claims stops setup:
 
 .. code-block:: text
 

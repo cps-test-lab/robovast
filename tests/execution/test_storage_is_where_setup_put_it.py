@@ -190,11 +190,11 @@ def _wire(monkeypatch, cluster):
                         lambda *a, **k: None)
 
 
-def _volume(name, size, storage_class="manual"):
+def _volume(name, size, storage_class="manual", claim_ref=None):
     return NS(metadata=NS(name=name),
               spec=NS(storage_class_name=storage_class, capacity={"storage": size},
                       access_modes=["ReadWriteOnce"], volume_mode="Filesystem",
-                      claim_ref=None),
+                      claim_ref=claim_ref),
               status=NS(phase="Available"))
 
 
@@ -324,6 +324,30 @@ def test_setup_accepts_one_static_volume_per_claim(setup_stubs, monkeypatch):
                                  "workspaces_storage_path": ""})
 
     service_deploy.deploy_service.assert_called_once()
+
+
+def test_a_volume_reserved_for_a_claim_counts_for_that_claim_only(setup_stubs, monkeypatch):
+    """A ``claimRef`` reserves a volume for one claim; it counts for it and for no other."""
+    results = NS(name=service_deploy.RESULTS_VOLUME_NAME, namespace="default")
+    cluster = _Cluster(storage_classes={"manual": "kubernetes.io/no-provisioner"},
+                       volumes=[_volume("pv-small", "50Gi"),
+                                _volume("pv-big", "600Gi", claim_ref=results)])
+    _wire(monkeypatch, cluster)
+
+    setup_server(config_name="rke2", namespace="default",
+                 service_kwargs={"workspaces_storage_class": "manual",
+                                 "workspaces_storage_path": ""})
+    service_deploy.deploy_service.assert_called_once()
+
+    elsewhere = NS(name=service_deploy.RESULTS_VOLUME_NAME, namespace="other")
+    cluster = _Cluster(storage_classes={"manual": "kubernetes.io/no-provisioner"},
+                       volumes=[_volume("pv-small", "50Gi"),
+                                _volume("pv-big", "600Gi", claim_ref=elsewhere)])
+    _wire(monkeypatch, cluster)
+    with pytest.raises(RuntimeError, match="manual"):
+        setup_server(config_name="rke2", namespace="default",
+                     service_kwargs={"workspaces_storage_class": "manual",
+                                     "workspaces_storage_path": ""})
 
 
 def test_a_claim_left_pending_fails_the_wait_naming_class_size_and_reason(monkeypatch):

@@ -224,11 +224,24 @@ def _size(claim):
     return claim["spec"]["resources"]["requests"]["storage"]
 
 
+def _reserved_for(volume, namespace, claim):
+    """Whether *volume* is reserved for *claim*, by a ``claimRef`` naming it, or for nobody.
+
+    ``None`` when the volume is free for any claim, ``True`` when its ``claimRef`` names
+    *claim* in *namespace* -- how an operator reserves a volume for one claim -- and ``False``
+    when it is kept for another.
+    """
+    ref = volume.spec.claim_ref
+    if ref is None:
+        return None
+    return (getattr(ref, "name", None) == claim["metadata"]["name"]
+            and getattr(ref, "namespace", None) == namespace)
+
+
 def _volume_fits(volume, size_bytes, parse_quantity):
     spec = volume.spec
     capacity = (spec.capacity or {}).get("storage", "")
     return (getattr(volume.status, "phase", None) == "Available"
-            and spec.claim_ref is None
             and "ReadWriteOnce" in (spec.access_modes or [])
             and (spec.volume_mode or "Filesystem") == "Filesystem"
             and bool(capacity) and parse_quantity(capacity) >= size_bytes)
@@ -257,9 +270,9 @@ def refuse_unbindable_claims(core, storage, namespace, claims) -> None:
     provisioner is not judged here: whether it can provision is learnt only by asking it.
 
     The volumes are matched the way the binder matches them -- class, ``ReadWriteOnce``,
-    filesystem mode, enough capacity, not reserved for another claim -- largest claim first
-    against the smallest volume that fits, so one large volume taken by a small claim is
-    counted as the shortage it is. Node affinity is not read: a volume on another node than
+    filesystem mode, enough capacity, not reserved for another claim -- largest claim first:
+    a volume whose ``claimRef`` reserves it for the claim, else the smallest free volume that
+    fits, so one large volume taken by a small claim is counted as the shortage it is. Node affinity is not read: a volume on another node than
     the data node is still counted.
     """
     from kubernetes.client.rest import ApiException  # pylint: disable=import-outside-toplevel
@@ -289,7 +302,10 @@ def refuse_unbindable_claims(core, storage, namespace, claims) -> None:
         unmatched = []
         for claim in sorted(wanted, key=lambda c: parse_quantity(_size(c)), reverse=True):
             size = parse_quantity(_size(claim))
-            fit = next((v for v in free if _volume_fits(v, size, parse_quantity)), None)
+            fitting = [v for v in free if _volume_fits(v, size, parse_quantity)]
+            fit = (next((v for v in fitting if _reserved_for(v, namespace, claim)), None)
+                   or next((v for v in fitting
+                            if _reserved_for(v, namespace, claim) is None), None))
             if fit is None:
                 unmatched.append(claim)
             else:
