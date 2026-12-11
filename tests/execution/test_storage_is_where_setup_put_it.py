@@ -86,6 +86,7 @@ class _Cluster:
         self.volumes = list(volumes)
         self.claims = claims or {}             # name -> claim, as the API returns it
         self.claim_events = claim_events or {}
+        self.orphans = set()                   # claims no Deployment of the deployment mounts
         self.pods = {}
         self.created_claims = []
 
@@ -159,9 +160,13 @@ class _Cluster:
                 items.extend(events)
         return NS(items=items)
 
-    # the registry Deployment, when one is live
+    # the registry Deployment, when one is live; the service's mounts every claim but orphans
     def read_namespaced_deployment(self, name, namespace, **_):
-        if self.live_store is None:
+        if name == "robovast-service" and self.claims:
+            volumes = [NS(persistent_volume_claim=NS(claim_name=claim))
+                       for claim in self.claims if claim not in self.orphans]
+            return NS(spec=NS(template=NS(spec=NS(volumes=volumes))))
+        if name != "robovast" or self.live_store is None:
             raise _api_404()
         return NS(spec=NS(template=self.live_store))
 
@@ -593,6 +598,21 @@ def test_a_claim_waiting_for_an_unschedulable_pod_reports_the_pod(monkeypatch):
     assert "robovast-service-7d9f" in message
     assert "didn't match Pod's node affinity/selector" in message
     assert "PersistentVolume per claim" not in message
+
+
+def test_a_claim_nothing_mounts_any_more_is_not_waited_for(monkeypatch):
+    """Cleanup keeps the claims; one an earlier layout left does not block the next setup."""
+    from robovast.execution.cluster_execution import storage_checks
+    cluster = _Cluster(claims={"workspaces-data": _claim("workspaces-data", "fast", "20Gi",
+                                                         "Bound"),
+                               "results-data": _claim("results-data", "local", "500Gi")})
+    cluster.orphans = {"results-data"}
+    _wire(monkeypatch, cluster)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+
+    storage_checks.wait_for_claims_bound(cluster, "default")
 
 
 def test_an_immediate_claim_reports_its_own_reason_not_its_blocked_pod(monkeypatch):

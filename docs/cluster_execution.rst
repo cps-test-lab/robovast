@@ -558,8 +558,9 @@ reserved for another claim is not counted. Fewer volumes than claims stops setup
 The count does not read a volume's node affinity, so a volume on another node is still counted.
 
 Whether a class with a provisioner can provision is only learnt by asking it. So ``setup`` and
-``vast service upgrade`` both wait up to two minutes for every claim of the deployment to be
-``Bound``, and fail on one that is not, with the reason Kubernetes gives:
+``vast service upgrade`` both wait up to two minutes for every claim the deployment's pods
+mount to be ``Bound``, and fail on one that is not, with the reason Kubernetes gives. A claim
+left from an earlier layout, which cleanup keeps and no pod mounts, is not waited for:
 
 .. code-block:: text
 

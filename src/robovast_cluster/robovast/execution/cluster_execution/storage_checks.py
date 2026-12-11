@@ -378,23 +378,45 @@ def _claim_reason(core, namespace, name):
     return f"{reason}: {message}" if reason and message else (reason or message)
 
 
-def deployment_claim_names() -> frozenset:
-    """Every claim this deployment can create, by name, from the modules that create them."""
+def mounted_claim_names(namespace) -> frozenset:
+    """The claims this deployment's pods mount, read from its live Deployments.
+
+    The service, the registry and the build daemon, as their pod templates name them. A claim
+    no template names is not waited for: cleanup keeps the claims, and one left from an
+    earlier layout binds to nothing the current one starts. A Deployment not there names none.
+    """
     # pylint: disable=import-outside-toplevel
+    from kubernetes import client
+    from kubernetes.client.rest import ApiException
+
     from .buildkitd_deploy import BUILDKITD_NAME
-    from .registry_deploy import REGISTRY_VOLUME_NAME
-    from .service_deploy import RESULTS_VOLUME_NAME, WORKSPACES_VOLUME_NAME
-    return frozenset({WORKSPACES_VOLUME_NAME, RESULTS_VOLUME_NAME, REGISTRY_VOLUME_NAME,
-                      BUILDKITD_NAME})
+    from .service_deploy import SERVICE_NAME
+    from .store_pod import STORE_DEPLOYMENT_NAME
+    apps = client.AppsV1Api()
+    names = set()
+    for deployment in (SERVICE_NAME, STORE_DEPLOYMENT_NAME, BUILDKITD_NAME):
+        try:
+            template = apps.read_namespaced_deployment(deployment, namespace).spec.template
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            continue
+        for volume in (getattr(template.spec, "volumes", None) or []):
+            claim = getattr(getattr(volume, "persistent_volume_claim", None), "claim_name", None)
+            if claim:
+                names.add(claim)
+    return frozenset(names)
 
 
 def wait_for_claims_bound(core, namespace, timeout_s=CLAIM_BIND_TIMEOUT_SECONDS) -> None:
-    """Return once every claim of this deployment in *namespace* is ``Bound``.
+    """Return once every claim this deployment's pods mount in *namespace* is ``Bound``.
 
     Raises :class:`StorageNotThere` naming each claim that is not, with its class, its size
-    and the reason Kubernetes last gave for it. A deployment with no claims costs one list.
+    and the reason Kubernetes last gave for it (:func:`mounted_claim_names` says which).
     """
-    names = deployment_claim_names()
+    names = mounted_claim_names(namespace)
+    if not names:
+        return
     deadline = time.monotonic() + timeout_s
     while True:
         claims = [c for c in core.list_namespaced_persistent_volume_claim(namespace).items
