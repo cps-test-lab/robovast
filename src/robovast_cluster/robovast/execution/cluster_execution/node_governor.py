@@ -25,7 +25,7 @@ on, exactly as a GPU-less cluster does with the device plugin. Only an explicit
 
 Both halves are checked, because they fail differently and only one of them says so. A
 cluster that forbids the privileged pod answers the create call; a cloud VM accepts it and the
-pods then exit non-zero on every node, having found no writable cpufreq. Reporting the second
+pods then run on every node without ever being Ready, having found no cpufreq. Reporting the second
 as applied would leave the operator trusting measurements taken on a scaling clock, which is
 the outcome this module exists to prevent.
 """
@@ -54,17 +54,32 @@ IMAGE = "busybox:1.36"
 #: would keep reporting figures from a machine nobody knew had changed underneath it.
 REASSERT_SECONDS = 60
 
+#: Written once a policy took the governor; the readiness probe reads it. A pod is Ready only
+#: where it set the clock, so a node it could not change never counts as applied.
+APPLIED_MARKER = "/tmp/governor-applied"
+
 
 def _script(governor: str) -> str:
     """Write *governor* to every policy, then keep re-asserting it.
 
-    Exits non-zero when no policy accepted the value, so the pod CrashLoopBackOffs instead
-    of sitting Ready over a cluster that never changed. A DaemonSet reporting Ready while
-    having done nothing is the failure this module exists to make impossible: it would leave
-    the operator believing their measurements were taken on a fixed clock.
+    A node with no cpufreq policy at all -- a virtual machine, whose host owns the clock --
+    has nothing to set: the pod says so once and idles, running but never Ready, rather than
+    restarting forever over a node it cannot change. Policies that exist and refuse the value
+    are a failure of this node, and the pod exits non-zero.
+
+    Either way it is Ready only once a policy took the value (:data:`APPLIED_MARKER`). A
+    DaemonSet reporting Ready while having done nothing is the failure this module exists to
+    make impossible: it would leave the operator believing their measurements were taken on a
+    fixed clock.
     """
     return (
         'set -e\n'
+        f'set -- {GOVERNOR_GLOB}\n'
+        'if [ ! -e "$1" ]; then\n'
+        '  echo "no cpufreq policy on this node (a VM, whose host owns the clock):'
+        ' nothing to set here"\n'
+        f'  while true; do sleep {REASSERT_SECONDS}; done\n'
+        'fi\n'
         'wrote=0\n'
         f'for f in {GOVERNOR_GLOB}; do\n'
         '  [ -w "$f" ] || continue\n'
@@ -78,6 +93,7 @@ def _script(governor: str) -> str:
         '  exit 1\n'
         'fi\n'
         f'echo "set {governor} on $(ls -d {GOVERNOR_GLOB} 2>/dev/null | wc -l) policies"\n'
+        f'touch {APPLIED_MARKER}\n'
         'while true; do\n'
         f'  sleep {REASSERT_SECONDS}\n'
         f'  for f in {GOVERNOR_GLOB}; do\n'
@@ -107,6 +123,8 @@ def manifest(namespace: str, governor: str, node_selector: Optional[dict] = None
             "image": IMAGE,
             "command": ["sh", "-c", _script(governor)],
             "securityContext": {"privileged": True},
+            "readinessProbe": {"exec": {"command": ["test", "-e", APPLIED_MARKER]},
+                               "periodSeconds": 10},
             "volumeMounts": [{"name": "sys", "mountPath": "/sys"}],
             "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
                           "limits": {"cpu": "50m", "memory": "32Mi"}},
@@ -138,10 +156,10 @@ FORBIDDEN_HINTS = ("privileged", "podsecurity", "psp", "forbidden", "security co
 #:
 #: **The failure this catches is not the one the API reports.** A cluster that *refuses* the
 #: privileged pod says so at create time and is handled above. A cloud VM accepts it and then
-#: cannot run it: the guest has no writable ``/sys/devices/system/cpu/*/cpufreq`` because the
-#: hypervisor owns the clock, so :func:`_script` exits non-zero exactly as designed and the
-#: pods ``CrashLoopBackOff`` on every node -- while the create call returned 201 and setup
-#: reported the governor applied. That is the state this module exists to make impossible, so
+#: cannot run it: the guest has no ``/sys/devices/system/cpu/*/cpufreq`` because the
+#: hypervisor owns the clock, so :func:`_script` sets nothing and the pods are Ready on no
+#: node -- while the create call returned 201, and setup would have reported the governor
+#: applied. That is the state this module exists to make impossible, so
 #: it is checked rather than assumed.
 #:
 #: Long enough for an image pull on a cold node, short enough not to stall a setup: past it,
@@ -191,10 +209,11 @@ def not_running(apps_api, namespace: str, *, timeout_s: float = READY_TIMEOUT_S,
                 f"governor. A node pool selector that matches no node does this, as does a "
                 f"cluster whose nodes all carry a taint the DaemonSet does not tolerate")
     return (f"its pods are not running on any of the {desired} selected node(s) after "
-            f"{timeout_s:g}s. The pod writes the host's cpufreq policies and exits non-zero "
-            f"when none accepts the value, so a CrashLoopBackOff here means the nodes have no "
-            f"writable cpufreq -- the ordinary case on a cloud VM, whose hypervisor owns the "
-            f"clock. Inspect it with: kubectl -n {namespace} logs -l app={DAEMONSET_NAME}")
+            f"{timeout_s:g}s. The pod is Ready only where it set the host's cpufreq policies: "
+            f"one running and not Ready is on a node with no cpufreq at all -- the ordinary "
+            f"case on a VM, whose hypervisor owns the clock -- and one in CrashLoopBackOff on "
+            f"a node whose policies refuse the value. Inspect it with: "
+            f"kubectl -n {namespace} logs -l app={DAEMONSET_NAME}")
 
 
 def runtime_failure_message(governor: str, detail: str) -> str:
@@ -299,7 +318,7 @@ def ensure_cpu_governor(apps_api, namespace: str, enabled: bool, *, explicit: bo
 
     The same split covers a cluster that **accepts** the DaemonSet and cannot run it, which
     is a different failure and the one a cloud VM produces: the create call succeeds and the
-    pods then CrashLoopBackOff because the guest has no writable cpufreq. Returning "installed"
+    pods are then Ready on no node, because the guest has no cpufreq. Returning "installed"
     there would be the exact outcome this module is written to prevent, so the DaemonSet is
     watched until a pod is Ready (:func:`not_running`) before saying so.
 
