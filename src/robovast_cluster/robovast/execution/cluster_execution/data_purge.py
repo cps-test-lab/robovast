@@ -171,12 +171,17 @@ def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
                 f"re-running cleanup with --delete-data is safe.")
         refused, message = _refused_mount(namespace, paths)
         if refused:
+            # Not "re-run cleanup": the objects that named these directories are gone by
+            # now, so a re-run finds nothing to empty. The Job has no deadline, and the
+            # kubelet keeps retrying the mount, so the Job itself is what finishes the work.
             raise RuntimeError(
-                f"the purge Job cannot mount {refused} ({message}). A directory that is not "
-                f"there is a disk that is not mounted or a path already removed; nothing was "
-                f"emptied. "
-                f"Mount it and re-run cleanup with --delete-data, or remove "
-                f"`job/{JOB_NAME}` in {namespace} if there is nothing left to empty.")
+                f"the purge Job cannot mount {refused} ({message}): its disk is not mounted "
+                f"or the path was already removed, and nothing has been emptied yet. The Job "
+                f"stays and empties {', '.join(paths)} on the data node once the disk is "
+                f"mounted (`kubectl -n {namespace} get job/{JOB_NAME}` shows when). The rest "
+                f"of this deployment is already removed, so re-running cleanup would not find "
+                f"these directories. If there is nothing left to empty, delete "
+                f"`job/{JOB_NAME}` in {namespace}.")
         time.sleep(2)
     raise RuntimeError(
         f"the purge Job did not finish within {PURGE_TIMEOUT_SECONDS}s. It may still be "

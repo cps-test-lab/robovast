@@ -516,6 +516,27 @@ def test_the_purge_reads_only_its_own_pod_and_volumes(monkeypatch, events, refus
     assert path == refused
 
 
+def test_a_purge_that_cannot_mount_says_the_job_finishes_it_not_a_re_run(monkeypatch):
+    """Cleanup has removed what named the paths, so a re-run would empty nothing."""
+    from robovast.execution.cluster_execution import data_purge
+
+    batch = mock.Mock()
+    batch.read_namespaced_job_status.return_value = NS(status=NS(succeeded=0, failed=0))
+    monkeypatch.setattr(client, "BatchV1Api", lambda *a, **k: batch)
+    monkeypatch.setattr("robovast.execution.cluster_execution.kube_client.load_kube_config",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(data_purge, "_refused_mount", lambda ns, paths: (
+        "/srv/data/results", "hostPath type check failed: /srv/data/results is not a directory"))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    with pytest.raises(RuntimeError) as raised:
+        data_purge.purge_node_paths("default", ["/srv/data/results"], {"robovast/data": "true"})
+
+    message = str(raised.value)
+    assert "/srv/data/results" in message and "once the disk is mounted" in message
+    assert "re-run cleanup with --delete-data" not in message
+
+
 # -- a registry on a node directory beside workspaces on a class ---------------------------
 
 

@@ -741,8 +741,11 @@ campaign lives), the workspaces and the registry — buildkitd's volume claim, t
 node identity labels, the job node aliases (:ref:`cluster-node-alias`), and the placement
 labels — see :ref:`cluster-node-local-storage`, and ``--forget-placement`` for the last of
 those. ``vast cluster cleanup --delete-data`` empties the directories instead, irreversibly
-and with no archive taken first. The one thing cleanup cannot undo is the CPU
-governor setting itself; see :ref:`cluster-cpu-governor`.
+and with no archive taken first. A directory you placed whose disk is not mounted is not
+created for the purge: cleanup stops and says so, and the purge Job stays and empties the
+directories once the disk is mounted. Re-running cleanup would not, because the objects that
+named them are gone. The one thing cleanup cannot undo is the CPU governor setting itself;
+see :ref:`cluster-cpu-governor`.
 
 
 Running Scenarios
