@@ -220,6 +220,7 @@ def host_path_type(path: str) -> str:
     that created the directory instead would start on the empty mount point and write onto
     the root filesystem.
     """
+    path = (path or "").rstrip("/")
     return "DirectoryOrCreate" if not path or path in DEFAULT_HOST_PATHS else "Directory"
 
 

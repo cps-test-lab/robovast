@@ -22,6 +22,8 @@ from kubernetes.client.rest import ApiException
 from robovast.execution.cluster_execution import (buildkitd_deploy, cluster_setup, data_paths,
                                                   registry_deploy, service_deploy)
 from robovast.execution.cluster_execution.cluster_setup import setup_server
+from robovast.execution.cluster_execution.node_placement import \
+    resolve_placement as _REAL_RESOLVE
 
 
 # -- fixtures ------------------------------------------------------------------------------
@@ -69,8 +71,13 @@ class _Cluster:
     """A CoreV1Api and StorageV1Api in one, holding just what the storage checks read."""
 
     def __init__(self, *, missing=(), mount_roots=None, storage_classes=None, volumes=(),
-                 claims=None, claim_events=None):
+                 claims=None, claim_events=None, stale_events=(), pending_reads=0,
+                 token_failure=False):
         self.missing = set(missing)            # host paths that do not exist on the node
+        self.stale_events = list(stale_events)  # (pod, volume, path) of an earlier pod
+        self.pending_reads = pending_reads     # reads that find the probe still Pending
+        self.token_failure = token_failure     # a FailedMount of a volume the probe does not own
+        self.uids = {}
         self.mount_roots = mount_roots or {}   # host path -> mountinfo root field
         self.storage_classes = storage_classes or {}
         self.volumes = list(volumes)
@@ -81,7 +88,10 @@ class _Cluster:
 
     # pods -- the node probe
     def create_namespaced_pod(self, namespace, body, **_):
-        self.pods[body["metadata"]["name"]] = body
+        name = body["metadata"]["name"]
+        self.pods[name] = body
+        self.uids[name] = f"uid-{len(self.uids) + 1}"
+        return NS(metadata=NS(name=name, uid=self.uids[name]))
 
     def delete_namespaced_pod(self, name, namespace, **_):
         if self.pods.pop(name, None) is None:
@@ -93,8 +103,9 @@ class _Cluster:
     def read_namespaced_pod(self, name, namespace, **_):
         body = self.pods[name]
         failed = [n for n, p in self._anchors(body).items() if p in self.missing]
-        phase = "Pending" if failed else "Succeeded"
-        return NS(metadata=NS(name=name, namespace=namespace),
+        phase = "Pending" if failed or self.pending_reads > 0 else "Succeeded"
+        self.pending_reads -= 1
+        return NS(metadata=NS(name=name, namespace=namespace, uid=self.uids[name]),
                   spec=NS(node_name="node-a"),
                   status=NS(phase=phase, start_time=datetime.now(timezone.utc),
                             container_statuses=[], init_container_statuses=[],
@@ -108,17 +119,36 @@ class _Cluster:
         return "\n".join(lines) + "\n"
 
     def list_namespaced_event(self, namespace, field_selector="", **_):
+        def selected(name, uid):
+            return (f"involvedObject.name={name}" in field_selector
+                    and ("involvedObject.uid=" not in field_selector
+                         or f"involvedObject.uid={uid}" in field_selector))
+
+        def failed_mount(name, uid, volume_name, message):
+            return NS(reason="FailedMount", last_timestamp=datetime.now(timezone.utc),
+                      event_time=None, first_timestamp=None,
+                      metadata=NS(creation_timestamp=None),
+                      involved_object=NS(kind="Pod", name=name, uid=uid),
+                      message=f'MountVolume.SetUp failed for volume "{volume_name}" : {message}')
+
         items = []
+        for name, volume_name, path in self.stale_events:
+            if selected(name, "uid-old"):
+                items.append(failed_mount(name, "uid-old", volume_name,
+                                          f"hostPath type check failed: {path} is not a "
+                                          f"directory"))
         for name, body in self.pods.items():
-            if f"involvedObject.name={name}" not in field_selector:
+            uid = self.uids[name]
+            if not selected(name, uid):
                 continue
+            if self.token_failure:
+                items.append(failed_mount(name, uid, "kube-api-access-x2v7q",
+                                          'object "default"/"kube-root-ca.crt" not registered'))
             for volume_name, path in self._anchors(body).items():
                 if path in self.missing:
-                    items.append(NS(
-                        reason="FailedMount", last_timestamp=datetime.now(timezone.utc),
-                        event_time=None, first_timestamp=None, metadata=NS(creation_timestamp=None),
-                        message=(f'MountVolume.SetUp failed for volume "{volume_name}" : '
-                                 f'hostPath type check failed: {path} is not a directory')))
+                    items.append(failed_mount(name, uid, volume_name,
+                                              f"hostPath type check failed: {path} is not a "
+                                              f"directory"))
         for claim, events in self.claim_events.items():
             if f"involvedObject.name={claim}" in field_selector:
                 items.extend(events)
@@ -362,3 +392,139 @@ def test_the_purge_job_never_creates_a_placed_directory():
                                           data_paths.DEFAULT_RESULTS_HOST_PATH])
     types = [v["hostPath"]["type"] for v in manifest["spec"]["template"]["spec"]["volumes"]]
     assert types == ["Directory", "DirectoryOrCreate"]
+
+
+# -- only the probe's own events, of the volumes it owns -----------------------------------
+
+
+@pytest.fixture(name="clock")
+def _clock(monkeypatch):
+    ticks = iter(range(0, 100_000, 5))
+    monkeypatch.setattr("time.monotonic", lambda: next(ticks))
+
+
+def test_an_event_of_an_earlier_probe_does_not_refuse_this_one(setup_stubs, monkeypatch, clock):
+    """An earlier setup's probe left a FailedMount for anchor-0; this one mounts and succeeds."""
+    cluster = _Cluster(stale_events=[("robovast-storage-check", "anchor-0", "/srv/data")],
+                       pending_reads=2)
+    _wire(monkeypatch, cluster)
+
+    _setup_with_root("/srv/data")
+
+    service_deploy.deploy_service.assert_called_once()
+
+
+def test_a_volume_the_probe_does_not_own_does_not_hide_a_missing_path(setup_stubs, monkeypatch,
+                                                                       clock):
+    """A failed mount of the token volume comes first; the missing anchor is still named."""
+    cluster = _Cluster(missing={"/srv/data"}, token_failure=True)
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_with_root("/srv/data")
+
+    assert "/srv/data does not exist on node node-a" in str(raised.value)
+
+
+def test_a_trailing_slash_does_not_make_a_default_path_placed():
+    path = data_paths.DEFAULT_WORKSPACES_HOST_PATH + "/"
+    assert data_paths.host_path_type(path) == "DirectoryOrCreate"
+
+
+def test_the_probe_quotes_the_directory_it_creates():
+    from robovast.execution.cluster_execution import storage_checks
+
+    anchors = data_paths.node_anchors({"workspaces": "/srv/my ws",
+                                       "results": "/srv/my ws-results"}, data_root="")
+    manifest = storage_checks._probe_manifest("default", anchors, {})
+    command = manifest["spec"]["containers"][0]["command"][2]
+    assert "mkdir -p '/anchor/1/my ws-results'" in command
+
+
+class _PurgeCore:
+    """The job's pod and the events the kubelet recorded, for the purge's mount check."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def list_namespaced_pod(self, namespace, label_selector="", **_):
+        return NS(items=[NS(metadata=NS(name="robovast-purge-abcde", uid="uid-now"))])
+
+    def list_namespaced_event(self, namespace, field_selector="", **_):
+        return NS(items=[e for e in self.events
+                         if "involvedObject.uid=" not in field_selector
+                         or f"involvedObject.uid={e.involved_object.uid}" in field_selector])
+
+
+def _purge_event(volume, uid="uid-now"):
+    return NS(reason="FailedMount", involved_object=NS(name="robovast-purge-abcde", uid=uid),
+              message=f'MountVolume.SetUp failed for volume "{volume}" : hostPath type check '
+                      f'failed: /srv/data/results is not a directory')
+
+
+@pytest.mark.parametrize("events, refused", [
+    ([_purge_event("target-0")], "/srv/data/results"),
+    ([_purge_event("kube-api-access-x2v7q")], ""),
+    ([_purge_event("target-0", uid="uid-old")], ""),
+    ([_purge_event("kube-api-access-x2v7q"), _purge_event("target-0")], "/srv/data/results"),
+])
+def test_the_purge_reads_only_its_own_pod_and_volumes(monkeypatch, events, refused):
+    from robovast.execution.cluster_execution import data_purge
+
+    monkeypatch.setattr(client, "CoreV1Api", lambda *a, **k: _PurgeCore(events))
+    path, _message = data_purge._refused_mount("default", ["/srv/data/results"])
+    assert path == refused
+
+
+# -- a registry on a node directory beside workspaces on a class ---------------------------
+
+
+@pytest.fixture(name="real_rule")
+def _real_rule(monkeypatch, setup_stubs):
+    """Placement as setup decides it: the real rule where nothing is node-local, a node else."""
+    from robovast.execution.cluster_execution import node_placement
+
+    def resolve(core, label, **kw):
+        if not kw.get("node_local", True):
+            return _REAL_RESOLVE(core, label, **kw)
+        return node_placement.Placement("node-a", node_placement.label_selector(label), "auto")
+
+    monkeypatch.setattr(node_placement, "resolve_placement", resolve)
+    return setup_stubs
+
+
+def _setup_registry_on_root_workspaces_on_class():
+    placements = data_paths.resolve({"workspaces_class": "fast"}, data_root="/srv/data")
+    setup_server(config_name="rke2", namespace="default", data_root="/srv/data",
+                 service_kwargs={
+                     "workspaces_storage_class": placements["workspaces"].storage_class,
+                     "workspaces_storage_path": "",
+                     "registry_storage_path": placements["registry"].path,
+                     "registry_storage_class": ""},
+                 buildkit_kwargs={"storage_class": "fast", "storage_path": ""})
+
+
+def test_a_registry_root_beside_classed_workspaces_is_checked(real_rule, monkeypatch):
+    cluster = _Cluster(missing={"/srv/data"}, storage_classes={"fast": "example.com/csi"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_registry_on_root_workspaces_on_class()
+
+    assert "/srv/data does not exist on node node-a" in str(raised.value)
+    assert "registry" in str(raised.value)
+    real_rule.setup_cluster.assert_not_called()
+
+
+def test_the_registry_is_pinned_and_the_service_is_not(real_rule, monkeypatch):
+    from robovast.execution.cluster_execution import node_placement
+
+    cluster = _Cluster(storage_classes={"fast": "example.com/csi"})
+    _wire(monkeypatch, cluster)
+
+    _setup_registry_on_root_workspaces_on_class()
+
+    labels = real_rule.setup_cluster.call_args.kwargs["control_node_labels"]
+    assert labels == node_placement.label_selector(node_placement.DATA_NODE_LABEL)
+    assert service_deploy.deploy_service.call_args.kwargs["node_selector"] == {}
+    assert cluster.uids, "the probe ran on the data node"

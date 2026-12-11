@@ -486,7 +486,9 @@ def _echo_placement(placement):
     if not data:
         click.echo("  node-local data: nothing pinned (a StorageClass backs it)")
         return
-    click.echo(f"  workspaces, results and registry on {data} "
+    tenants = placement["data_tenants"]
+    listed = (", ".join(tenants[:-1]) + " and " + tenants[-1]) if len(tenants) > 1 else tenants[0]
+    click.echo(f"  {listed} on {data} "
                f"({reason.get(placement.get('data_source'), 'decided')})")
     if build and build != data:
         click.echo(f"  build cache on {build}")

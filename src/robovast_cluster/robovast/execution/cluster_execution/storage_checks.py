@@ -36,6 +36,7 @@ particular distribution or provisioner is known to do, so it holds on any cluste
 
 import logging
 import re
+import shlex
 import time
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ def _probe_manifest(namespace, anchors, node_selector):
         volumes.append({"name": name, "hostPath": {"path": path, "type": "Directory"}})
         mounts.append({"name": name, "mountPath": target})
         for create in dict.fromkeys(a.create for a in anchors if a.path == path and a.create):
-            lines.append(f"mkdir -p {target}/{create}")
+            lines.append(f"mkdir -p {shlex.quote(f'{target}/{create}')}")
         lines.append(f"echo {name} $(awk '$5 == \"{target}\" {{print $4}}' "
                      f"/proc/self/mountinfo)")
     return {
@@ -132,19 +133,28 @@ def _missing_message(node, path, tenants):
             f"made in its place would put the data on the node's root filesystem.")
 
 
-def _mount_failure(core, namespace, volumes):
-    """``(path, message)`` of a volume the kubelet refused to mount, or ``None``."""
+def owned_mount_failure(core, namespace, pod, volumes):
+    """``(path, message)`` for a volume of *volumes* the kubelet refused to mount on *pod*.
+
+    *volumes* maps the name of each volume the caller owns to its host path. Only *pod*'s own
+    events count, by uid: an earlier pod of the same name leaves its events behind, and one
+    that failed on a path since mounted must not refuse this one. A failure of a volume the
+    caller does not own, such as the service-account token, is passed over for the next event:
+    it names no host path. ``None`` when nothing of the caller's failed.
+    """
+    meta = pod.metadata
     events = core.list_namespaced_event(
-        namespace, field_selector=f"involvedObject.kind=Pod,involvedObject.name={PROBE_NAME}"
-    ).items
+        namespace, field_selector=(f"involvedObject.kind=Pod,involvedObject.name={meta.name},"
+                                   f"involvedObject.uid={meta.uid}")).items
     for event in events:
-        if getattr(event, "reason", None) not in ("FailedMount", "FailedAttachVolume"):
+        if getattr(event, "reason", None) != "FailedMount":
+            continue
+        if getattr(getattr(event, "involved_object", None), "uid", None) != meta.uid:
             continue
         message = (getattr(event, "message", None) or "").strip()
-        match = re.search(r'volume "(anchor-\d+)"', message)
+        match = re.search(r'volume "([^"]+)"', message)
         if match and match.group(1) in volumes:
             return volumes[match.group(1)], message
-        return "", message
     return None
 
 
@@ -178,12 +188,10 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
                 log = core.read_namespaced_pod_log(PROBE_NAME, namespace)
                 raise StorageNotThere(
                     f"the storage check on node {node} failed: {log.strip() or 'no output'}")
-            failure = _mount_failure(core, namespace, volumes)
+            failure = owned_mount_failure(core, namespace, pod, volumes)
             if failure is not None:
-                path, message = failure
-                if path:
-                    raise StorageNotThere(_missing_message(node, path, _tenants(anchors, path)))
-                last = message
+                path, _message = failure
+                raise StorageNotThere(_missing_message(node, path, _tenants(anchors, path)))
             blocked = pod_block_reason(pod)
             if blocked is not None:
                 last = ": ".join(part for part in blocked if part)

@@ -116,18 +116,21 @@ def purge_manifest(namespace, paths, node_selector=None):
     }
 
 
-def _refused_mount(namespace) -> str:
-    """The kubelet's message for a volume of the purge pod it refuses to mount, or ``""``."""
+def _refused_mount(namespace, paths) -> tuple:
+    """``(path, message)`` for a directory of *paths* the purge pod cannot mount, or ``("", "")``.
+
+    *paths* in the order :func:`purge_manifest` mounts them, so ``target-N`` is ``paths[N]``.
+    Read from the events of the Job's own pods, by uid, and of these volumes only.
+    """
+    from .storage_checks import owned_mount_failure  # pylint: disable=import-outside-toplevel
+
     core = client.CoreV1Api()
+    volumes = {f"target-{i}": path for i, path in enumerate(paths)}
     for pod in core.list_namespaced_pod(namespace, label_selector=f"job-name={JOB_NAME}").items:
-        events = core.list_namespaced_event(
-            namespace,
-            field_selector=f"involvedObject.kind=Pod,involvedObject.name={pod.metadata.name}"
-        ).items
-        for event in events:
-            if getattr(event, "reason", None) == "FailedMount":
-                return (getattr(event, "message", None) or "").strip()
-    return ""
+        failure = owned_mount_failure(core, namespace, pod, volumes)
+        if failure is not None:
+            return failure
+    return "", ""
 
 
 def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
@@ -166,11 +169,12 @@ def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
                 f"the purge Job failed; the directories {', '.join(paths)} may be partly "
                 f"emptied. `kubectl logs job/{JOB_NAME} -n {namespace}` says why, and "
                 f"re-running cleanup with --delete-data is safe.")
-        refused = _refused_mount(namespace)
+        refused, message = _refused_mount(namespace, paths)
         if refused:
             raise RuntimeError(
-                f"the purge Job cannot start: {refused}. A directory that is not there is a "
-                f"disk that is not mounted or a path already removed; nothing was emptied. "
+                f"the purge Job cannot mount {refused} ({message}). A directory that is not "
+                f"there is a disk that is not mounted or a path already removed; nothing was "
+                f"emptied. "
                 f"Mount it and re-run cleanup with --delete-data, or remove "
                 f"`job/{JOB_NAME}` in {namespace} if there is nothing left to empty.")
         time.sleep(2)

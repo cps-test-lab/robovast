@@ -392,9 +392,11 @@ Two rules keep it sticky:
   **not** migrated -- the new node starts with an empty registry and rebuilds what it
   needs.
 
-Nothing is pinned where nothing is on a node: pass ``--registry-class`` /
-``--workspaces-class`` and the pods schedule freely, because a ``nodeSelector`` on a
-provisioned volume is noise at best and unschedulable at worst.
+A pod is pinned only for what it keeps on a node, because a ``nodeSelector`` on a provisioned
+volume is noise at best and unschedulable at worst. Pass ``--registry-class`` and
+``--workspaces-class`` and nothing is pinned. Pass only ``--workspaces-class`` and the service
+schedules freely, while the registry, still on a node directory, is pinned to the data node,
+and its directory there is checked like any other.
 
 ``--control-node-label`` still applies and is **ANDed** with the
 placement label rather than replaced by it: it narrows which nodes may be chosen, while the

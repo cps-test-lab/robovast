@@ -305,12 +305,12 @@ def setup_server(config_name=None, list_configs=False, force=False,
     and unlike a stored number it cannot go stale.
 
     Returns:
-        dict: ``{"data_node", "data_source", "data_previous", "build_node",
+        dict: ``{"data_node", "data_tenants", "data_source", "data_previous", "build_node",
             "build_source", "build_previous"}`` -- where this deployment's node-local state
             was placed, which rule decided it, and the node it was taken off if this run
             moved it, so the caller can state all three. Values are ``None`` where nothing
             is pinned (a provisioned volume keeps nothing on a node) or where nothing
-            moved. ``"job_node_aliases"`` is the
+            moved. ``"data_tenants"`` lists what the data node holds. ``"job_node_aliases"`` is the
             :class:`.node_placement.AliasChanges` the registry reconcile made.
 
     Raises:
@@ -462,15 +462,16 @@ def setup_server(config_name=None, list_configs=False, force=False,
     service_kwargs = dict(service_kwargs or {})
     buildkit_kwargs = dict(buildkit_kwargs or {})
     # Node-local unless a StorageClass backs the volume: a nodeSelector on a provisioned
-    # volume is noise at best, and with a zonal disk it is unschedulable.
+    # volume is noise at best, and with a zonal disk it is unschedulable. The data node holds
+    # whichever of the workspaces (with the results beside them) and the registry are on a
+    # node directory, so it is resolved when either is; each pod is pinned only for its own.
+    data_tenants = _data_node_tenants(service_kwargs)
     data_placement = resolve_placement(
-        core, DATA_NODE_LABEL,
-        # The workspaces class decides for the *service* pod, whose results volume follows
-        # it. The `robovast` pod's own placement is decided below and is what the registry
-        # hostPath follows.
-        node_local=not service_kwargs.get("workspaces_storage_class"),
+        core, DATA_NODE_LABEL, node_local=bool(data_tenants),
         requested=data_node, extra_labels=control_node_labels)
-    service_kwargs["node_selector"] = data_placement.selector if data_placement else {}
+    service_kwargs["node_selector"] = (
+        data_placement.selector
+        if data_placement and not service_kwargs.get("workspaces_storage_class") else {})
 
     # The build daemon tolerates the batch taint, so it is eligible on nodes the service is
     # not -- but with nothing said it goes to the data node rather than to "the other one",
@@ -634,6 +635,7 @@ def setup_server(config_name=None, list_configs=False, force=False,
     warm_family_images(namespace, kube_context, cluster_config=cluster_config)
     return {
         "data_node": data_placement.node if data_placement else None,
+        "data_tenants": data_tenants,
         "data_source": data_placement.source if data_placement else None,
         "data_previous": data_placement.previous if data_placement else None,
         "build_node": build_placement.node if build_placement else None,
@@ -642,6 +644,16 @@ def setup_server(config_name=None, list_configs=False, force=False,
         "job_node_aliases": alias_changes,
     }
 
+
+
+def _data_node_tenants(service_kwargs) -> list:
+    """What this deployment keeps on the data node: the tenants not backed by a class."""
+    tenants = []
+    if not service_kwargs.get("workspaces_storage_class"):
+        tenants += ["workspaces", "results"]
+    if not service_kwargs.get("registry_storage_class"):
+        tenants.append("registry")
+    return tenants
 
 
 def _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
