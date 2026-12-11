@@ -340,6 +340,9 @@ def test_setup_refuses_an_alias_outside_the_pool_before_changing_anything(monkey
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
                         lambda *a, **k: (None, None))
     monkeypatch.setattr(cluster_setup, "get_cluster_config", lambda name: mock.Mock())
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(node_governor, "ensure_cpu_governor",
                         lambda *a, **k: touched.append("governor"))
     monkeypatch.setattr(cluster_setup, "ensure_nvidia_device_plugin",

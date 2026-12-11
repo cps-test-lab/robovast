@@ -169,6 +169,9 @@ def test_setup_preserves_the_registry_prefix_of_a_published_deployment(monkeypat
     monkeypatch.setattr(tailnet_deploy, "remove", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
                         lambda *a, **k: (None, None))
     monkeypatch.setattr(service_deploy, "published_host",
@@ -223,6 +226,9 @@ def test_setup_does_not_hang_when_the_api_server_cannot_be_reached(monkeypatch):
     monkeypatch.setattr(tailnet_deploy, "remove", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
                         lambda *a, **k: (None, None))
 
@@ -280,6 +286,9 @@ def test_an_explicit_ingress_host_still_wins(monkeypatch):
     monkeypatch.setattr(tailnet_deploy, "remove", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
                         lambda *a, **k: (None, None))
 
@@ -359,6 +368,9 @@ def test_upgrade_reconciles_the_controller_rbac(monkeypatch):
     monkeypatch.setattr(tailnet_deploy, "remove", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     # Returns None on success; it raises on every non-convergence.
     monkeypatch.setattr(service_deploy, "wait_for_rollout", lambda **k: None)
     monkeypatch.setattr(service_deploy, "running_image_digest", lambda *a, **k: "sha256:abc")
@@ -368,6 +380,9 @@ def test_upgrade_reconciles_the_controller_rbac(monkeypatch):
     # live pod, so an unstubbed call reaches a real API server.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     from robovast.execution.cluster_execution import node_placement
     monkeypatch.setattr(node_placement, "apply_node_id_labels", mock.Mock(return_value={}))
 
@@ -410,6 +425,9 @@ def test_upgrade_reconciles_a_tailnet_node_that_already_exists(monkeypatch):
     monkeypatch.setattr(service_deploy, "reconcile_registry_ingress_path", lambda **k: False)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(buildkitd_deploy, "apply_buildkitd", mock.Mock())
     monkeypatch.setattr(buildkitd_deploy, "buildkitd_storage_from_cluster",
                         lambda *a, **k: {})
@@ -469,11 +487,17 @@ def test_an_upgrade_declares_the_origin_it_read_from_the_ingress(monkeypatch):
     monkeypatch.setattr(tailnet_deploy, "remove", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "wait_for_rollout", lambda **k: None)
     monkeypatch.setattr(service_deploy, "running_image_digest", lambda *a, **k: "sha256:abc")
     monkeypatch.setattr(service_deploy, "reconcile_registry_ingress_path", lambda **k: False)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     from robovast.execution.cluster_execution import node_placement
     monkeypatch.setattr(node_placement, "apply_node_id_labels", mock.Mock(return_value={}))
 
@@ -529,6 +553,9 @@ def _stub_upgrade(monkeypatch, deploy):
     monkeypatch.setattr(service_deploy, "reconcile_registry_ingress_path", lambda **k: False)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(service_deploy, "ensure_registry_htpasswd", lambda *a, **k: "rpw")
     monkeypatch.setattr(tailnet_deploy, "reconcile_existing", lambda *a, **k: "")
     monkeypatch.setattr("robovast.execution.cluster_execution.node_placement.apply_job_node_aliases",

@@ -395,6 +395,19 @@ def setup_server(config_name=None, list_configs=False, force=False,
     from kubernetes import client  # pylint: disable=import-outside-toplevel
     from .node_governor import ensure_cpu_governor  # noqa: PLC0415
 
+    # A live registry Deployment this setup would pin elsewhere is refused before anything
+    # changes: an existing Deployment is kept on re-apply, so its placement cannot move, and
+    # finding that out after a node was labelled and directories made leaves both behind.
+    # The selector is the constant label, so it is known before the node is.
+    from . import store_pod  # pylint: disable=import-outside-toplevel
+    from .node_placement import \
+        DATA_NODE_LABEL as _DATA_LABEL  # pylint: disable=import-outside-toplevel
+    from .node_placement import label_selector  # pylint: disable=import-outside-toplevel
+    wanted_store_selector = dict(control_node_labels or {})
+    if _data_node_tenants(dict(service_kwargs or {})):
+        wanted_store_selector.update(label_selector(_DATA_LABEL))
+    store_pod.refuse_a_pod_on_the_wrong_node(namespace, wanted_store_selector)
+
     # The aliases are checked here, before the first thing setup changes, because a refused
     # alias is an argument error and must not leave a governor, RBAC or half a registry
     # behind it. Only a named alias needs the node list; "no aliases" is checked by nothing.

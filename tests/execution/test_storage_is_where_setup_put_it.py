@@ -78,6 +78,8 @@ class _Cluster:
         self.pending_reads = pending_reads     # reads that find the probe still Pending
         self.token_failure = token_failure     # a FailedMount of a volume the probe does not own
         self.uids = {}
+        self.consumer_pods = []                # pods the claim wait may find mounting a claim
+        self.live_store = None                 # the registry Deployment's pod template
         self.mount_roots = mount_roots or {}   # host path -> mountinfo root field
         self.storage_classes = storage_classes or {}
         self.volumes = list(volumes)
@@ -101,6 +103,8 @@ class _Cluster:
         return {v["name"]: v["hostPath"]["path"] for v in body["spec"]["volumes"]}
 
     def read_namespaced_pod(self, name, namespace, **_):
+        if name not in self.pods:
+            raise _api_404()
         body = self.pods[name]
         failed = [n for n, p in self._anchors(body).items() if p in self.missing]
         phase = "Pending" if failed or self.pending_reads > 0 else "Succeeded"
@@ -154,6 +158,12 @@ class _Cluster:
                 items.extend(events)
         return NS(items=items)
 
+    # the registry Deployment, when one is live
+    def read_namespaced_deployment(self, name, namespace, **_):
+        if self.live_store is None:
+            raise _api_404()
+        return NS(spec=NS(template=self.live_store))
+
     # the service Deployment -- never ready while a claim is unbound
     def read_namespaced_deployment_status(self, name, namespace, **_):
         return NS(spec=NS(replicas=1), metadata=NS(generation=2),
@@ -161,7 +171,7 @@ class _Cluster:
                             replicas=1, available_replicas=0))
 
     def list_namespaced_pod(self, namespace, **_):
-        return NS(items=[])
+        return NS(items=list(self.consumer_pods))
 
     # storage -- the claim checks
     def read_storage_class(self, name, **_):
@@ -552,3 +562,94 @@ def test_the_registry_is_pinned_and_the_service_is_not(real_rule, monkeypatch):
     assert labels == node_placement.label_selector(node_placement.DATA_NODE_LABEL)
     assert service_deploy.deploy_service.call_args.kwargs["node_selector"] == {}
     assert cluster.uids, "the probe ran on the data node"
+
+
+def test_a_claim_waiting_for_an_unschedulable_pod_reports_the_pod(monkeypatch):
+    """WaitForFirstConsumer: the claim is Pending because its pod has nowhere to go."""
+    event = NS(reason="WaitForFirstConsumer",
+               message="waiting for first consumer to be created before binding",
+               last_timestamp=datetime.now(timezone.utc), event_time=None,
+               first_timestamp=None, metadata=NS(creation_timestamp=None))
+    cluster = _Cluster(claims={"workspaces-data": _claim("workspaces-data", "local", "20Gi")},
+                       claim_events={"workspaces-data": [event]})
+    cluster.consumer_pods = [NS(
+        metadata=NS(name="robovast-service-7d9f"),
+        spec=NS(volumes=[NS(persistent_volume_claim=NS(claim_name="workspaces-data"))]),
+        status=NS(conditions=[NS(type="PodScheduled", status="False", reason="Unschedulable",
+                                 message="0/3 nodes are available: 3 node(s) didn't match "
+                                         "Pod's node affinity/selector.")]))]
+    _wire(monkeypatch, cluster)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+
+    with pytest.raises(RuntimeError) as raised:
+        service_deploy.wait_for_service_ready("default")
+
+    message = str(raised.value)
+    assert "robovast-service-7d9f" in message
+    assert "didn't match Pod's node affinity/selector" in message
+    assert "PersistentVolume per claim" not in message
+
+
+# -- a named path that is a mount point; a registry setup would move -----------------------
+
+
+def test_a_named_path_that_is_a_mount_point_is_refused(setup_stubs, monkeypatch):
+    """An empty mount point passes a Directory check while its disk is not mounted."""
+    cluster = _Cluster(mount_roots={"/mnt/images": "/"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        setup_server(config_name="rke2", namespace="default",
+                     service_kwargs={"registry_storage_path": "/mnt/images",
+                                     "registry_storage_class": "",
+                                     "workspaces_storage_path": "",
+                                     "workspaces_storage_class": ""})
+
+    assert "--registry-path /mnt/images/registry" in str(raised.value)
+    setup_stubs.setup_cluster.assert_not_called()
+
+
+def test_a_named_directory_inside_a_mount_is_accepted(setup_stubs, monkeypatch):
+    cluster = _Cluster(mount_roots={"/mnt/images/registry": "/registry"})
+    _wire(monkeypatch, cluster)
+
+    setup_server(config_name="rke2", namespace="default",
+                 service_kwargs={"registry_storage_path": "/mnt/images/registry",
+                                 "registry_storage_class": "",
+                                 "workspaces_storage_path": "",
+                                 "workspaces_storage_class": ""})
+
+    setup_stubs.setup_cluster.assert_called_once()
+
+
+def test_an_unpinned_registry_setup_would_pin_is_refused_before_anything_changes(
+        real_rule, monkeypatch):
+    """A registry Deployment from before the pinning keeps its spec on re-apply."""
+    from robovast.execution.cluster_execution import node_governor
+
+    cluster = _Cluster(storage_classes={"fast": "example.com/csi"})
+    cluster.live_store = NS(spec=NS(node_selector=None))
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_registry_on_root_workspaces_on_class()
+
+    assert "kubectl delete deployment robovast" in str(raised.value)
+    node_governor.ensure_cpu_governor.assert_not_called()
+    cluster_setup.apply_node_id_labels.assert_not_called()
+    assert cluster.uids == {}, "no probe ran, so no directory was made"
+
+
+def test_a_registry_already_on_the_data_node_passes(real_rule, monkeypatch):
+    from robovast.execution.cluster_execution import node_placement
+
+    cluster = _Cluster(storage_classes={"fast": "example.com/csi"})
+    cluster.live_store = NS(spec=NS(
+        node_selector=node_placement.label_selector(node_placement.DATA_NODE_LABEL)))
+    _wire(monkeypatch, cluster)
+
+    _setup_registry_on_root_workspaces_on_class()
+
+    real_rule.setup_cluster.assert_called_once()

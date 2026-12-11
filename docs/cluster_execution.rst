@@ -500,20 +500,38 @@ on, because a root on the system disk can be what you want:
    disk is meant to be mounted there, it is not, and the workspaces, results and registry are
    going onto that larger filesystem.
 
+A ``--*-path`` that is itself a mount point is refused. Its empty mount point would pass every
+later check while the disk is not mounted, so name a directory inside the disk instead:
+
+.. code-block:: text
+
+   /mnt/images on node node-a is a mount point, and --registry-path names it itself: while its
+   disk is not mounted the empty mount point is still there, so the registry would be written
+   onto the filesystem beneath. Name a directory inside it (--registry-path
+   /mnt/images/registry), create it, and run setup again. Nothing was placed there.
+
 After a reboot no setup runs, so the pods refuse on their own. Every directory you placed is
-mounted as an existing ``Directory``, never created. A node that starts its pods before the
-disk is mounted leaves them in ``ContainerCreating``, and the kubelet names the path
-(``hostPath type check failed: /srv/data/registry is not a directory``). The pods start once
-the disk is mounted. When it is the service pod, ``vast service upgrade`` reports it as the
-reason its rollout is blocked.
+mounted as an existing ``Directory``, never created, and it lies inside the disk: a tenant
+directory under the ``--data-root``, or the directory a ``--*-path`` names inside its mount. A
+node that starts its pods before the disk is mounted leaves them in ``ContainerCreating``, and
+the kubelet names the path (``hostPath type check failed: /srv/data/registry is not a
+directory``). The pods start once the disk is mounted. When it is the service pod, ``vast
+service upgrade`` reports it as the reason its rollout is blocked. A root that is a directory
+of the system disk, which setup reports above, has no disk to wait for and is not protected.
 
 The default directories under ``/var/lib`` and ``/data`` are still created on a fresh node:
 nothing is mounted there, so there is nothing to have forgotten.
 
-A deployment set up before this check keeps its directories, so an upgrade needs no step of
-its own. ``vast service upgrade`` moves the service and the build daemon to ``Directory``. The
-registry pod is not re-rendered by an upgrade, and takes it at the next ``setup --force`` or
-``cleanup`` + ``setup``.
+A deployment set up before this check keeps its directories. ``vast service upgrade`` moves the
+service and the build daemon to ``Directory``. The registry Deployment is kept as it is by
+every re-apply, ``setup --force`` included, so it takes ``Directory`` only once it is
+recreated: after ``vast cluster cleanup`` + ``setup``, or after the Deployment is deleted and
+setup runs again. Built images are rebuilt on demand; the campaigns are not in that pod.
+
+With ``--workspaces-class`` and the registry on a node directory, the registry is pinned to
+the data node. A deployment of that shape set up without the pin is not migrated: run ``vast
+cluster cleanup`` with the version that set it up, then ``setup``. A setup that meets the
+unpinned registry Deployment refuses before it changes anything and says how to remove it.
 
 Claims that do not bind
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -549,6 +567,10 @@ Whether a class with a provisioner can provision is only learnt by asking it. So
    cannot start:
      results-data  class fast  500Gi  Pending: ProvisioningFailed: failed to provision volume
      with StorageClass "fast": insufficient capacity
+
+A claim of a ``WaitForFirstConsumer`` class binds only once its pod is scheduled. Where that pod
+cannot be placed, the claim's line names the pod and the scheduler's reason instead, and the
+advice points at the pod rather than at storage.
 
 Setup prints no success line over it.
 

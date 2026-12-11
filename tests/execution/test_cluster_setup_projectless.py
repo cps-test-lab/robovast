@@ -80,6 +80,9 @@ def _deploy_stubs(monkeypatch):
     # API server; unstubbed, these tests wait out a connection timeout apiece.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     for name in ("apply_controller_rbac", "ensure_nvidia_device_plugin"):
         monkeypatch.setattr(cluster_setup, name, mock.Mock())
     # Returns a dict of what it changed, and setup logs its size -- a bare Mock has no len().
@@ -204,6 +207,9 @@ def test_gpus_are_provisioned_before_the_service_can_run_a_campaign(monkeypatch)
     # API server; unstubbed, these tests wait out a connection timeout apiece.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
     monkeypatch.setattr(cluster_setup, "apply_node_id_labels", mock.Mock(return_value={}))
     monkeypatch.setattr(cluster_setup, "apply_job_node_aliases", mock.Mock(return_value=None))
     monkeypatch.setattr(cluster_setup, "ensure_nvidia_device_plugin",

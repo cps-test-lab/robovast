@@ -205,11 +205,29 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
 
 
 def _not_their_own_filesystem(log, volumes, node, anchors):
+    """The notes for anchors on a larger filesystem; raises for a named path that is a mount.
+
+    A path named with ``--<tenant>-path`` is mounted as it is, and an empty mount point
+    exists while its disk is not mounted, so the pods' ``Directory`` check would pass and they
+    would write onto the filesystem beneath. A directory inside the mount is missing then, and
+    is refused; that is what such a path is asked to be.
+    """
     notes = []
     for line in log.splitlines():
         name, _, root = line.strip().partition(" ")
-        if name in volumes and root and root != "/":
-            path = volumes[name]
+        if name not in volumes or not root:
+            continue
+        path = volumes[name]
+        named = [a.tenant for a in anchors if a.path == path and not a.create]
+        if root == "/" and named:
+            tenant = named[0]
+            raise StorageNotThere(
+                f"{path} on node {node} is a mount point, and --{tenant}-path names it "
+                f"itself: while its disk is not mounted the empty mount point is still there, "
+                f"so the {tenant} would be written onto the filesystem beneath. Name a "
+                f"directory inside it (--{tenant}-path {path.rstrip('/')}/{tenant}), create "
+                f"it, and run setup again. Nothing was placed there.")
+        if root != "/":
             notes.append(
                 f"{path} on node {node} is a directory of a larger filesystem, not one of its "
                 f"own: if a disk is meant to be mounted there, it is not, and the "
@@ -378,15 +396,44 @@ def wait_for_claims_bound(core, namespace, timeout_s=CLAIM_BIND_TIMEOUT_SECONDS)
         if lost or time.monotonic() >= deadline:
             break
         time.sleep(2)
-    lines = []
+    pods = core.list_namespaced_pod(namespace).items
+    lines, storage_side = [], False
     for claim in sorted(unbound, key=lambda c: c.metadata.name):
         size = (claim.spec.resources.requests or {}).get("storage", "?")
+        held = _unschedulable_consumer(pods, claim.metadata.name)
+        if held is not None:
+            pod, message = held
+            reason = f"waits for its pod {pod}, which cannot be scheduled: {message}"
+        else:
+            storage_side = True
+            reason = _claim_reason(core, namespace, claim.metadata.name)
         lines.append(f"  {claim.metadata.name}  class {claim.spec.storage_class_name or '-'}  "
-                     f"{size}  {claim.status.phase}: "
-                     f"{_claim_reason(core, namespace, claim.metadata.name)}")
+                     f"{size}  {claim.status.phase}: {reason}")
+    advice = (f"A class without a provisioner needs one PersistentVolume per claim, each at "
+              f"least the claim's size; 'kubectl -n {namespace} describe pvc' shows the rest."
+              if storage_side else
+              f"A claim of a WaitForFirstConsumer class binds once its pod is scheduled; "
+              f"'kubectl -n {namespace} describe pod' shows what keeps it off every node.")
     raise StorageNotThere(
         f"{len(unbound)} volume claim(s) of this deployment are not bound"
         f"{'' if lost else f' after {int(timeout_s)}s'}, so the pods that mount them cannot "
-        f"start:\n" + "\n".join(lines) + "\n"
-        f"A class without a provisioner needs one PersistentVolume per claim, each at least "
-        f"the claim's size; 'kubectl -n {namespace} describe pvc' shows the rest.")
+        f"start:\n" + "\n".join(lines) + "\n" + advice)
+
+
+def _unschedulable_consumer(pods, claim_name):
+    """``(pod, message)`` for a pod that mounts *claim_name* and cannot be scheduled, or ``None``.
+
+    A claim of a ``WaitForFirstConsumer`` class stays ``Pending`` until a pod using it is
+    placed, so where that pod cannot be placed the scheduler's reason is the claim's.
+    """
+    for pod in pods:
+        claims = {getattr(getattr(v, "persistent_volume_claim", None), "claim_name", None)
+                  for v in (getattr(pod.spec, "volumes", None) or [])}
+        if claim_name not in claims:
+            continue
+        for cond in (getattr(pod.status, "conditions", None) or []):
+            if (getattr(cond, "type", None) == "PodScheduled"
+                    and str(getattr(cond, "status", None)) == "False"):
+                return pod.metadata.name, (getattr(cond, "message", None) or
+                                           getattr(cond, "reason", None) or "").strip()
+    return None
