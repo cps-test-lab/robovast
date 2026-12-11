@@ -126,8 +126,14 @@ def _tenants(anchors, path):
     return _listed(a.tenant for a in anchors if a.path == path)
 
 
+def _go(tenants, plural, singular):
+    """*plural* or *singular*, as the verb agrees with *tenants* (``workspaces`` is plural)."""
+    return singular if tenants in ("registry", "buildkit") else plural
+
+
 def _missing_message(node, path, tenants):
-    return (f"{path} does not exist on node {node}, where this deployment's {tenants} go. "
+    return (f"{path} does not exist on node {node}, where this deployment's {tenants} "
+            f"{_go(tenants, 'go', 'goes')}. "
             f"If a disk belongs there, mount it; otherwise create the directory on {node} "
             f"('mkdir -p {path}'). Then run setup again. Nothing was created: a directory "
             f"made in its place would put the data on the node's root filesystem.")
@@ -205,12 +211,15 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
 
 
 def _not_their_own_filesystem(log, volumes, node, anchors):
-    """The notes for anchors on a larger filesystem; raises for a named path that is a mount.
+    """The notes for roots on a larger filesystem; raises for a named path that is a mount.
 
     A path named with ``--<tenant>-path`` is mounted as it is, and an empty mount point
     exists while its disk is not mounted, so the pods' ``Directory`` check would pass and they
     would write onto the filesystem beneath. A directory inside the mount is missing then, and
-    is refused; that is what such a path is asked to be.
+    is refused; that is what such a path is asked to be, so it gets no note either.
+
+    A root setup creates tenant directories in is noted when it is not a filesystem of its
+    own: if a disk is meant to be mounted there, the directories go onto the one beneath.
     """
     notes = []
     for line in log.splitlines():
@@ -227,11 +236,12 @@ def _not_their_own_filesystem(log, volumes, node, anchors):
                 f"so the {tenant} would be written onto the filesystem beneath. Name a "
                 f"directory inside it (--{tenant}-path {path.rstrip('/')}/{tenant}), create "
                 f"it, and run setup again. Nothing was placed there.")
-        if root != "/":
+        if root != "/" and any(a.create for a in anchors if a.path == path):
+            tenants = _tenants(anchors, path)
             notes.append(
                 f"{path} on node {node} is a directory of a larger filesystem, not one of its "
                 f"own: if a disk is meant to be mounted there, it is not, and the "
-                f"{_tenants(anchors, path)} are going onto that larger filesystem.")
+                f"{tenants} {_go(tenants, 'are', 'is')} going onto that larger filesystem.")
     return notes
 
 
@@ -290,8 +300,8 @@ def refuse_unbindable_claims(core, storage, namespace, claims) -> None:
     The volumes are matched the way the binder matches them -- class, ``ReadWriteOnce``,
     filesystem mode, enough capacity, not reserved for another claim -- largest claim first:
     a volume whose ``claimRef`` reserves it for the claim, else the smallest free volume that
-    fits, so one large volume taken by a small claim is counted as the shortage it is. Node affinity is not read: a volume on another node than
-    the data node is still counted.
+    fits, so one large volume taken by a small claim is counted as the shortage it is. Node
+    affinity is not read: a volume on another node than the data node is still counted.
     """
     from kubernetes.client.rest import ApiException  # pylint: disable=import-outside-toplevel
 
@@ -397,10 +407,14 @@ def wait_for_claims_bound(core, namespace, timeout_s=CLAIM_BIND_TIMEOUT_SECONDS)
             break
         time.sleep(2)
     pods = core.list_namespaced_pod(namespace).items
-    lines, storage_side = [], False
+    lines, storage_side, modes = [], False, {}
     for claim in sorted(unbound, key=lambda c: c.metadata.name):
         size = (claim.spec.resources.requests or {}).get("storage", "?")
-        held = _unschedulable_consumer(pods, claim.metadata.name)
+        storage_class = claim.spec.storage_class_name or ""
+        if storage_class not in modes:
+            modes[storage_class] = _waits_for_consumer(storage_class)
+        held = (_unschedulable_consumer(pods, claim.metadata.name)
+                if modes[storage_class] else None)
         if held is not None:
             pod, message = held
             reason = f"waits for its pod {pod}, which cannot be scheduled: {message}"
@@ -418,6 +432,25 @@ def wait_for_claims_bound(core, namespace, timeout_s=CLAIM_BIND_TIMEOUT_SECONDS)
         f"{len(unbound)} volume claim(s) of this deployment are not bound"
         f"{'' if lost else f' after {int(timeout_s)}s'}, so the pods that mount them cannot "
         f"start:\n" + "\n".join(lines) + "\n" + advice)
+
+
+def _waits_for_consumer(storage_class) -> bool:
+    """Whether a claim of *storage_class* binds only once a pod using it is scheduled.
+
+    Any other claim keeps its pod from being scheduled rather than the other way round: the
+    scheduler then reports the unbound claim, and the claim's own events say why.
+    """
+    if not storage_class:
+        return False
+    from kubernetes import client  # pylint: disable=import-outside-toplevel
+    from kubernetes.client.rest import ApiException  # pylint: disable=import-outside-toplevel
+    try:
+        found = client.StorageV1Api().read_storage_class(storage_class)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        return False
+    return getattr(found, "volume_binding_mode", None) == "WaitForFirstConsumer"
 
 
 def _unschedulable_consumer(pods, claim_name):

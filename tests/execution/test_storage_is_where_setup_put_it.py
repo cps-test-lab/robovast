@@ -72,7 +72,7 @@ class _Cluster:
 
     def __init__(self, *, missing=(), mount_roots=None, storage_classes=None, volumes=(),
                  claims=None, claim_events=None, stale_events=(), pending_reads=0,
-                 token_failure=False):
+                 token_failure=False, binding_modes=None):
         self.missing = set(missing)            # host paths that do not exist on the node
         self.stale_events = list(stale_events)  # (pod, volume, path) of an earlier pod
         self.pending_reads = pending_reads     # reads that find the probe still Pending
@@ -82,6 +82,7 @@ class _Cluster:
         self.live_store = None                 # the registry Deployment's pod template
         self.mount_roots = mount_roots or {}   # host path -> mountinfo root field
         self.storage_classes = storage_classes or {}
+        self.binding_modes = binding_modes or {}  # class -> volumeBindingMode, else Immediate
         self.volumes = list(volumes)
         self.claims = claims or {}             # name -> claim, as the API returns it
         self.claim_events = claim_events or {}
@@ -178,7 +179,7 @@ class _Cluster:
         if name not in self.storage_classes:
             raise _api_404()
         return NS(metadata=NS(name=name), provisioner=self.storage_classes[name],
-                  volume_binding_mode="Immediate")
+                  volume_binding_mode=self.binding_modes.get(name, "Immediate"))
 
     def list_persistent_volume(self, **_):
         return NS(items=self.volumes)
@@ -571,7 +572,9 @@ def test_a_claim_waiting_for_an_unschedulable_pod_reports_the_pod(monkeypatch):
                last_timestamp=datetime.now(timezone.utc), event_time=None,
                first_timestamp=None, metadata=NS(creation_timestamp=None))
     cluster = _Cluster(claims={"workspaces-data": _claim("workspaces-data", "local", "20Gi")},
-                       claim_events={"workspaces-data": [event]})
+                       claim_events={"workspaces-data": [event]},
+                       storage_classes={"local": "kubernetes.io/no-provisioner"},
+                       binding_modes={"local": "WaitForFirstConsumer"})
     cluster.consumer_pods = [NS(
         metadata=NS(name="robovast-service-7d9f"),
         spec=NS(volumes=[NS(persistent_volume_claim=NS(claim_name="workspaces-data"))]),
@@ -590,6 +593,34 @@ def test_a_claim_waiting_for_an_unschedulable_pod_reports_the_pod(monkeypatch):
     assert "robovast-service-7d9f" in message
     assert "didn't match Pod's node affinity/selector" in message
     assert "PersistentVolume per claim" not in message
+
+
+def test_an_immediate_claim_reports_its_own_reason_not_its_blocked_pod(monkeypatch):
+    """An unbound Immediate claim keeps its pod unscheduled; the claim's event says why."""
+    event = NS(reason="ProvisioningFailed", message="no capacity left in pool example",
+               last_timestamp=datetime.now(timezone.utc), event_time=None,
+               first_timestamp=None, metadata=NS(creation_timestamp=None))
+    cluster = _Cluster(claims={"results-data": _claim("results-data", "fast", "500Gi")},
+                       claim_events={"results-data": [event]},
+                       storage_classes={"fast": "example.com/csi"})
+    cluster.consumer_pods = [NS(
+        metadata=NS(name="robovast-service-7d9f"),
+        spec=NS(volumes=[NS(persistent_volume_claim=NS(claim_name="results-data"))]),
+        status=NS(conditions=[NS(type="PodScheduled", status="False", reason="Unschedulable",
+                                 message="0/3 nodes are available: pod has unbound immediate "
+                                         "PersistentVolumeClaims.")]))]
+    _wire(monkeypatch, cluster)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+
+    with pytest.raises(RuntimeError) as raised:
+        service_deploy.wait_for_service_ready("default")
+
+    message = str(raised.value)
+    assert "ProvisioningFailed: no capacity left in pool example" in message
+    assert "robovast-service-7d9f" not in message
+    assert "WaitForFirstConsumer class binds once" not in message
 
 
 # -- a named path that is a mount point; a registry setup would move -----------------------
@@ -611,17 +642,30 @@ def test_a_named_path_that_is_a_mount_point_is_refused(setup_stubs, monkeypatch)
     setup_stubs.setup_cluster.assert_not_called()
 
 
-def test_a_named_directory_inside_a_mount_is_accepted(setup_stubs, monkeypatch):
+def test_a_named_directory_inside_a_mount_is_accepted(setup_stubs, monkeypatch, caplog):
+    """The layout the mount-point refusal asks for, accepted without a warning against it."""
     cluster = _Cluster(mount_roots={"/mnt/images/registry": "/registry"})
     _wire(monkeypatch, cluster)
 
-    setup_server(config_name="rke2", namespace="default",
-                 service_kwargs={"registry_storage_path": "/mnt/images/registry",
-                                 "registry_storage_class": "",
-                                 "workspaces_storage_path": "",
-                                 "workspaces_storage_class": ""})
+    with caplog.at_level("WARNING"):
+        setup_server(config_name="rke2", namespace="default",
+                     service_kwargs={"registry_storage_path": "/mnt/images/registry",
+                                     "registry_storage_class": "",
+                                     "workspaces_storage_path": "",
+                                     "workspaces_storage_class": ""})
 
     setup_stubs.setup_cluster.assert_called_once()
+    assert "larger filesystem" not in caplog.text
+
+
+def test_a_root_on_a_larger_filesystem_is_noted_in_agreement_with_what_it_holds():
+    from robovast.execution.cluster_execution import storage_checks
+    anchors = [data_paths.Anchor("registry", "/srv/data", "registry")]
+    notes = storage_checks._not_their_own_filesystem(  # pylint: disable=protected-access
+        "anchor-0 /srv/data\n", {"anchor-0": "/srv/data"}, "node-a", anchors)
+    assert notes == ["/srv/data on node node-a is a directory of a larger filesystem, not one "
+                     "of its own: if a disk is meant to be mounted there, it is not, and the "
+                     "registry is going onto that larger filesystem."]
 
 
 def test_an_unpinned_registry_setup_would_pin_is_refused_before_anything_changes(
