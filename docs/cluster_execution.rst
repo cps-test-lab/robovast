@@ -309,10 +309,13 @@ cleanup prints it rather than reporting a clean teardown.
    Where it *is* attempted — an unlisted provider, or ``--performance-governor`` naming it —
    the two ways it fails are different. A cluster that *refuses* the privileged pod, as GKE
    Autopilot does, says so at create time. GKE Standard and EKS generally **accept** it, and
-   the DaemonSet then fails at runtime: a GCE or EC2 guest has no writable
-   ``/sys/devices/system/cpu/*/cpufreq``, so the pod exits non-zero and
-   ``CrashLoopBackOff``\ s on every node. Setup waits for a Ready pod and reports both cases
-   rather than either as applied. Node auto-repair would undo the setting anyway. Set the
+   the DaemonSet then fails at runtime: a GCE or EC2 guest has no
+   ``/sys/devices/system/cpu/*/cpufreq``, so the pod says so in its log and stays running
+   without becoming Ready, with no restarts. A pod is Ready only where it set the governor; one
+   whose node has policies that refuse it exits non-zero and ``CrashLoopBackOff``\ s. Setup
+   waits for a Ready pod and reports both cases rather than either as applied. On a cluster
+   that mixes bare-metal nodes and VMs, the VMs' pods stay not Ready while the bare-metal ones
+   hold the clock. Node auto-repair would undo the setting anyway. Set the
    governor through the node image where the node image is yours — and read the
    ``cpu_governor_scaling`` advice, which is what tells you whether it took effect.
 
