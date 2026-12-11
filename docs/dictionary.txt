@@ -271,6 +271,7 @@ parameterizable
 parameterization
 params
 Parzen
+PersistentVolume
 pid
 Pids
 piecewise
@@ -296,6 +297,7 @@ preprocess
 prewarm
 prewarmed
 prober
+provisioner
 proxying
 pullable
 pushdown
