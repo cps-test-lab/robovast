@@ -263,7 +263,7 @@ def setup_server(config_name=None, list_configs=False, force=False,
                  service_kwargs=None, gpu_replicas=None, no_gpu=False,
                  buildkit_kwargs=None, data_node="", buildkit_node="",
                  jobs_node_labels=None, control_node_labels=None, cpu_governor=None,
-                 tailnet=False, job_node_aliases=None,
+                 tailnet=False, job_node_aliases=None, data_root="",
                  **cluster_kwargs):
     """Set up transfer mechanism for cluster execution.
 
@@ -292,6 +292,10 @@ def setup_server(config_name=None, list_configs=False, force=False,
             ``None`` and ``{}`` both mean "no aliases" and remove any a previous run
             registered. Every alias is checked against *jobs_node_labels* before the cluster
             is changed at all, and one problem refuses the whole set.
+        data_root (str): The ``--data-root`` the paths in *service_kwargs* and
+            *buildkit_kwargs* were resolved from, or empty. It tells a tenant directory setup
+            creates under the root apart from a path the operator named, which must exist
+            (:func:`.data_paths.node_anchors`).
         **cluster_kwargs: Cluster-specific options to pass to setup_cluster()
 
     Named parameters rather than ``cluster_kwargs`` entries on purpose: ``cluster_kwargs``
@@ -489,6 +493,12 @@ def setup_server(config_name=None, list_configs=False, force=False,
         requested=buildkit_node, tolerations=CAMPAIGN_NODE_TOLERATIONS)
     buildkit_kwargs["node_selector"] = build_placement.selector if build_placement else {}
 
+    # The storage is checked once the nodes are known and before anything mounts it: a claim
+    # nothing will bind and a directory that is not there both leave a deployment reporting
+    # success with its data somewhere else.
+    _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
+                   data_placement, build_placement, data_root)
+
     # The `robovast` pod (the registry) is a pod like any other, so it takes the data
     # node's selector -- ANDed with whatever pool the operator's `control.node_labels`
     # allows, not replaced by it: a pool selector alone lets the pod float within the pool,
@@ -632,6 +642,51 @@ def setup_server(config_name=None, list_configs=False, force=False,
         "job_node_aliases": alias_changes,
     }
 
+
+
+def _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
+                   data_placement, build_placement, data_root=""):
+    """Refuse the claims a class cannot bind and the node directories that are not there.
+
+    Claims first, because that check only reads; the node check then creates the tenant
+    directories under a root. A tenant on a class keeps nothing on a node and is not checked
+    there, and a tenant whose pod is not pinned has no node to check on.
+    """
+    from kubernetes import client  # pylint: disable=import-outside-toplevel
+
+    from . import data_paths, storage_checks  # pylint: disable=import-outside-toplevel
+    from .buildkitd_deploy import buildkitd_pvc_manifest  # noqa: PLC0415
+    from .registry_deploy import registry_pvc_manifest  # noqa: PLC0415
+    from .service_deploy import (  # pylint: disable=import-outside-toplevel
+        results_pvc_manifest, workspaces_pvc_manifest)
+
+    workspaces_class = service_kwargs.get("workspaces_storage_class", "")
+    registry_class = service_kwargs.get("registry_storage_class", "")
+    buildkit_class = buildkit_kwargs.get("storage_class", "")
+    claims = [c for c in (
+        workspaces_pvc_manifest(namespace, workspaces_class),
+        results_pvc_manifest(namespace, workspaces_class,
+                             service_kwargs.get("results_storage_size", "")),
+        registry_pvc_manifest(namespace, registry_class),
+        buildkitd_pvc_manifest(namespace, buildkit_class,
+                               buildkit_kwargs.get("storage_size", "")),
+    ) if c]
+    if claims:
+        storage_checks.refuse_unbindable_claims(core, client.StorageV1Api(), namespace, claims)
+
+    workspaces = "" if workspaces_class else service_kwargs.get("workspaces_storage_path", "")
+    data = {"workspaces": workspaces,
+            "results": (data_paths.derive_sibling(workspaces, "workspaces", "results")
+                        if workspaces else ""),
+            "registry": "" if registry_class else service_kwargs.get("registry_storage_path", "")}
+    build = {"buildkit": "" if buildkit_class else buildkit_kwargs.get("storage_path", "")}
+    for placement, placed in ((data_placement, data), (build_placement, build)):
+        anchors = data_paths.node_anchors(placed, data_root=data_root)
+        if not anchors or placement is None:
+            continue
+        for note in storage_checks.check_node_anchors(core, namespace, placement.node,
+                                                      placement.selector, anchors):
+            logger.warning("%s", note)
 
 
 def _data_node_selector(core):

@@ -471,6 +471,84 @@ A class and a path for one tenant is the case worth catching: the class wins, so
 accepted, reported, and ignored. ``--buildkit-size`` without ``--buildkit-class`` is the same
 failure a step smaller — it sizes a claim nothing will create.
 
+When the disk is not there
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A root or path you name is where you put a disk, so setup checks it on the node before
+anything is placed there. A short pod on the data node, and on the build node, looks for the
+root or path. Under a ``--data-root`` it creates the tenant directories inside the root,
+which must already exist. A ``--*-path`` names the directory itself, so that directory must
+exist. A missing one stops setup before the service, the registry or the build daemon is
+deployed:
+
+.. code-block:: text
+
+   /srv/data does not exist on node node-a, where this deployment's workspaces, results and
+   registry go. If a disk belongs there, mount it; otherwise create the directory on node-a
+   ('mkdir -p /srv/data'). Then run setup again. Nothing was created: a directory made in its
+   place would put the data on the node's root filesystem.
+
+A mount point exists as an empty directory even while its disk is not mounted, so the same
+check reads whether the root is a filesystem of its own. If it is not, setup says so and goes
+on, because a root on the system disk can be what you want:
+
+.. code-block:: text
+
+   /srv/data on node node-a is a directory of a larger filesystem, not one of its own: if a
+   disk is meant to be mounted there, it is not, and the workspaces, results and registry are
+   going onto that larger filesystem.
+
+After a reboot no setup runs, so the pods refuse on their own. Every directory you placed is
+mounted as an existing ``Directory``, never created. A node that starts its pods before the
+disk is mounted leaves them in ``ContainerCreating``, and the kubelet names the path
+(``hostPath type check failed: /srv/data/registry is not a directory``). The pods start once
+the disk is mounted. When it is the service pod, ``vast service upgrade`` reports it as the
+reason its rollout is blocked.
+
+The default directories under ``/var/lib`` and ``/data`` are still created on a fresh node:
+nothing is mounted there, so there is nothing to have forgotten.
+
+A deployment set up before this check keeps its directories, so an upgrade needs no step of
+its own. ``vast service upgrade`` moves the service and the build daemon to ``Directory``. The
+registry pod is not re-rendered by an upgrade, and takes it at the next ``setup --force`` or
+``cleanup`` + ``setup``.
+
+Claims that do not bind
+~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``--workspaces-class``, ``--registry-class`` or ``--buildkit-class`` the deployment creates
+its own claims, each with its own size: the workspaces, the results, the registry and the build
+cache. A class whose provisioner creates volumes binds each claim. A class with no provisioner
+(``kubernetes.io/no-provisioner``, or a name no StorageClass carries) binds a claim only to a
+PersistentVolume created for it.
+
+Before it creates any claim, setup counts those volumes. It matches each claim, largest first,
+to the smallest free ``ReadWriteOnce`` volume of the class that is large enough, as the binder
+would. Fewer volumes than claims stops setup:
+
+.. code-block:: text
+
+   class manual has no provisioner, so each claim needs a PersistentVolume created for it, and
+   it does not have enough. This deployment creates workspaces-data (20Gi) and results-data
+   (500Gi); the available volumes of that class are: pv-1 (600Gi). Create one ReadWriteOnce
+   volume per claim, each at least the claim's size, or name a class with a provisioner. No
+   claim was created.
+
+The count does not read a volume's node affinity, so a volume on another node is still counted.
+
+Whether a class with a provisioner can provision is only learnt by asking it. So ``setup`` and
+``vast service upgrade`` both wait up to two minutes for every claim of the deployment to be
+``Bound``, and fail on one that is not, with the reason Kubernetes gives:
+
+.. code-block:: text
+
+   1 volume claim(s) of this deployment are not bound after 120s, so the pods that mount them
+   cannot start:
+     results-data  class fast  500Gi  Pending: ProvisioningFailed: failed to provision volume
+     with StorageClass "fast": insufficient capacity
+
+Setup prints no success line over it.
+
 .. note::
 
    ``--data-root`` places this deployment's **own** state, not the scratch a run produces on

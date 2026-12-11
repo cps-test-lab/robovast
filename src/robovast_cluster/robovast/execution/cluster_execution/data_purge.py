@@ -34,6 +34,8 @@ import time
 
 from kubernetes import client
 
+from .data_paths import host_path_type
+
 logger = logging.getLogger(__name__)
 
 JOB_NAME = "robovast-purge"
@@ -66,7 +68,10 @@ def purge_manifest(namespace, paths, node_selector=None):
     """A Job that empties each of *paths* on the node *node_selector* selects.
 
     The **contents** go, not the directories: a mount point that vanished would leave the
-    next setup creating a plain directory over a disk nobody noticed had gone.
+    next setup creating a plain directory over a disk nobody noticed had gone. For the same
+    reason a path the operator placed is mounted as it is everywhere else
+    (:func:`.data_paths.host_path_type`): one whose disk is not mounted is refused by the
+    kubelet rather than created on the root filesystem and emptied there.
     """
     for path in paths:
         refuse_an_unsafe_path(path)
@@ -75,7 +80,7 @@ def purge_manifest(namespace, paths, node_selector=None):
         name = f"target-{i}"
         mounts.append({"name": name, "mountPath": f"/purge/{i}"})
         volumes.append({"name": name,
-                        "hostPath": {"path": path, "type": "DirectoryOrCreate"}})
+                        "hostPath": {"path": path, "type": host_path_type(path)}})
         targets.append(f"/purge/{i}")
     script = " ; ".join(
         [f'echo "emptying {p}" && rm -rf {t}/..?* {t}/.[!.]* {t}/* 2>/dev/null || true'
@@ -109,6 +114,20 @@ def purge_manifest(namespace, paths, node_selector=None):
             },
         },
     }
+
+
+def _refused_mount(namespace) -> str:
+    """The kubelet's message for a volume of the purge pod it refuses to mount, or ``""``."""
+    core = client.CoreV1Api()
+    for pod in core.list_namespaced_pod(namespace, label_selector=f"job-name={JOB_NAME}").items:
+        events = core.list_namespaced_event(
+            namespace,
+            field_selector=f"involvedObject.kind=Pod,involvedObject.name={pod.metadata.name}"
+        ).items
+        for event in events:
+            if getattr(event, "reason", None) == "FailedMount":
+                return (getattr(event, "message", None) or "").strip()
+    return ""
 
 
 def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
@@ -147,6 +166,13 @@ def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
                 f"the purge Job failed; the directories {', '.join(paths)} may be partly "
                 f"emptied. `kubectl logs job/{JOB_NAME} -n {namespace}` says why, and "
                 f"re-running cleanup with --delete-data is safe.")
+        refused = _refused_mount(namespace)
+        if refused:
+            raise RuntimeError(
+                f"the purge Job cannot start: {refused}. A directory that is not there is a "
+                f"disk that is not mounted or a path already removed; nothing was emptied. "
+                f"Mount it and re-run cleanup with --delete-data, or remove "
+                f"`job/{JOB_NAME}` in {namespace} if there is nothing left to empty.")
         time.sleep(2)
     raise RuntimeError(
         f"the purge Job did not finish within {PURGE_TIMEOUT_SECONDS}s. It may still be "

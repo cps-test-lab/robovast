@@ -1,0 +1,364 @@
+# Copyright (C) 2026 Frederik Pasch
+# SPDX-License-Identifier: Apache-2.0
+"""Setup and upgrade refuse storage that is not where the operator put it.
+
+Two shapes would otherwise report success while the deployment's data is somewhere else:
+
+* a node-local path under a disk that is not mounted. A ``DirectoryOrCreate`` hostPath there
+  is created by the kubelet on the node's root filesystem, and the service starts on an empty
+  registry and empty results;
+* a claim nothing binds. A class with no provisioner and one pre-created volume binds one of
+  the deployment's claims and leaves the others ``Pending`` for ever.
+"""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+from unittest import mock
+
+import pytest
+from kubernetes import client
+from kubernetes.client.rest import ApiException
+
+from robovast.execution.cluster_execution import (buildkitd_deploy, cluster_setup, data_paths,
+                                                  registry_deploy, service_deploy)
+from robovast.execution.cluster_execution.cluster_setup import setup_server
+
+
+# -- fixtures ------------------------------------------------------------------------------
+
+
+@pytest.fixture(name="setup_stubs")
+def _setup_stubs(monkeypatch):
+    """Everything ``setup_server`` touches that is not storage, stubbed."""
+    from robovast.execution.cluster_execution import (image_warm, node_governor,
+                                                      node_placement, tailnet_deploy)
+
+    monkeypatch.setattr(image_warm, "warm_family_images", lambda *a, **k: [])
+    monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
+                        lambda *a, **k: (None, None))
+    monkeypatch.setattr(service_deploy, "deploy_service", mock.Mock())
+    monkeypatch.setattr(service_deploy, "wait_for_service_ready", mock.Mock())
+    monkeypatch.setattr(service_deploy, "published_host", lambda *a, **k: "")
+    monkeypatch.setattr(service_deploy, "ensure_registry_htpasswd", lambda *a, **k: "")
+    monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(service_deploy, "deployment_image_ref", lambda *a, **k: ("", False))
+    monkeypatch.setattr(service_deploy, "running_image_digest", lambda *a, **k: "")
+    for name in ("apply_controller_rbac", "ensure_nvidia_device_plugin"):
+        monkeypatch.setattr(cluster_setup, name, mock.Mock())
+    monkeypatch.setattr(cluster_setup, "apply_node_id_labels", mock.Mock(return_value={}))
+    monkeypatch.setattr(cluster_setup, "apply_job_node_aliases", mock.Mock(return_value=None))
+    monkeypatch.setattr(buildkitd_deploy, "apply_buildkitd", mock.Mock())
+    monkeypatch.setattr(node_governor, "ensure_cpu_governor", mock.Mock(return_value=False))
+    monkeypatch.setattr(tailnet_deploy, "ensure_tailnet", lambda *a, **k: "")
+    monkeypatch.setattr(node_placement, "resolve_placement",
+                        lambda core, label, **kw: node_placement.Placement(
+                            "node-a", node_placement.label_selector(label), "auto"))
+    monkeypatch.setattr(node_placement, "labeled_nodes", lambda core, label: [])
+    config = mock.Mock()
+    monkeypatch.setattr(cluster_setup, "get_cluster_config", lambda name: config)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    return config
+
+
+def _api_404():
+    return ApiException(status=404, reason="Not Found")
+
+
+class _Cluster:
+    """A CoreV1Api and StorageV1Api in one, holding just what the storage checks read."""
+
+    def __init__(self, *, missing=(), mount_roots=None, storage_classes=None, volumes=(),
+                 claims=None, claim_events=None):
+        self.missing = set(missing)            # host paths that do not exist on the node
+        self.mount_roots = mount_roots or {}   # host path -> mountinfo root field
+        self.storage_classes = storage_classes or {}
+        self.volumes = list(volumes)
+        self.claims = claims or {}             # name -> claim, as the API returns it
+        self.claim_events = claim_events or {}
+        self.pods = {}
+        self.created_claims = []
+
+    # pods -- the node probe
+    def create_namespaced_pod(self, namespace, body, **_):
+        self.pods[body["metadata"]["name"]] = body
+
+    def delete_namespaced_pod(self, name, namespace, **_):
+        if self.pods.pop(name, None) is None:
+            raise _api_404()
+
+    def _anchors(self, body):
+        return {v["name"]: v["hostPath"]["path"] for v in body["spec"]["volumes"]}
+
+    def read_namespaced_pod(self, name, namespace, **_):
+        body = self.pods[name]
+        failed = [n for n, p in self._anchors(body).items() if p in self.missing]
+        phase = "Pending" if failed else "Succeeded"
+        return NS(metadata=NS(name=name, namespace=namespace),
+                  spec=NS(node_name="node-a"),
+                  status=NS(phase=phase, start_time=datetime.now(timezone.utc),
+                            container_statuses=[], init_container_statuses=[],
+                            conditions=[]))
+
+    def read_namespaced_pod_log(self, name, namespace, **_):
+        body = self.pods[name]
+        lines = []
+        for volume_name, path in self._anchors(body).items():
+            lines.append(f"{volume_name} {self.mount_roots.get(path, '/')}")
+        return "\n".join(lines) + "\n"
+
+    def list_namespaced_event(self, namespace, field_selector="", **_):
+        items = []
+        for name, body in self.pods.items():
+            if f"involvedObject.name={name}" not in field_selector:
+                continue
+            for volume_name, path in self._anchors(body).items():
+                if path in self.missing:
+                    items.append(NS(
+                        reason="FailedMount", last_timestamp=datetime.now(timezone.utc),
+                        event_time=None, first_timestamp=None, metadata=NS(creation_timestamp=None),
+                        message=(f'MountVolume.SetUp failed for volume "{volume_name}" : '
+                                 f'hostPath type check failed: {path} is not a directory')))
+        for claim, events in self.claim_events.items():
+            if f"involvedObject.name={claim}" in field_selector:
+                items.extend(events)
+        return NS(items=items)
+
+    # the service Deployment -- never ready while a claim is unbound
+    def read_namespaced_deployment_status(self, name, namespace, **_):
+        return NS(spec=NS(replicas=1), metadata=NS(generation=2),
+                  status=NS(ready_replicas=0, observed_generation=2, updated_replicas=0,
+                            replicas=1, available_replicas=0))
+
+    def list_namespaced_pod(self, namespace, **_):
+        return NS(items=[])
+
+    # storage -- the claim checks
+    def read_storage_class(self, name, **_):
+        if name not in self.storage_classes:
+            raise _api_404()
+        return NS(metadata=NS(name=name), provisioner=self.storage_classes[name],
+                  volume_binding_mode="Immediate")
+
+    def list_persistent_volume(self, **_):
+        return NS(items=self.volumes)
+
+    def read_namespaced_persistent_volume_claim(self, name, namespace, **_):
+        if name not in self.claims:
+            raise _api_404()
+        return self.claims[name]
+
+    def list_namespaced_persistent_volume_claim(self, namespace, **_):
+        return NS(items=list(self.claims.values()))
+
+
+def _wire(monkeypatch, cluster):
+    monkeypatch.setattr(client, "CoreV1Api", lambda *a, **k: cluster)
+    monkeypatch.setattr(client, "StorageV1Api", lambda *a, **k: cluster)
+    monkeypatch.setattr(client, "AppsV1Api", lambda *a, **k: cluster)
+    monkeypatch.setattr("robovast.execution.cluster_execution.kube_client.load_kube_config",
+                        lambda *a, **k: None)
+
+
+def _volume(name, size, storage_class="manual"):
+    return NS(metadata=NS(name=name),
+              spec=NS(storage_class_name=storage_class, capacity={"storage": size},
+                      access_modes=["ReadWriteOnce"], volume_mode="Filesystem",
+                      claim_ref=None),
+              status=NS(phase="Available"))
+
+
+def _claim(name, storage_class, size, phase="Pending"):
+    return NS(metadata=NS(name=name),
+              spec=NS(storage_class_name=storage_class,
+                      resources=NS(requests={"storage": size})),
+              status=NS(phase=phase))
+
+
+def _setup_with_root(root="/srv/data"):
+    placements = data_paths.resolve({}, data_root=root)
+    service_kwargs = {
+        "workspaces_storage_path": placements["workspaces"].path,
+        "workspaces_storage_class": "",
+        "registry_storage_path": placements["registry"].path,
+        "registry_storage_class": "",
+    }
+    buildkit_kwargs = {"storage_path": placements["buildkit"].path, "storage_class": ""}
+    setup_server(config_name="rke2", namespace="default", service_kwargs=service_kwargs,
+                 buildkit_kwargs=buildkit_kwargs, data_root=root)
+
+
+# -- case 1: a node-local path whose disk is not there -------------------------------------
+
+
+def test_setup_refuses_a_data_root_that_is_not_on_the_data_node(setup_stubs, monkeypatch):
+    """The kubelet would create /srv/data/* on the root disk; setup names the node instead."""
+    cluster = _Cluster(missing={"/srv/data"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_with_root("/srv/data")
+
+    message = str(raised.value)
+    assert "node-a" in message and "/srv/data" in message
+    assert "mount" in message
+    service_deploy.deploy_service.assert_not_called()
+    setup_stubs.setup_cluster.assert_not_called()
+
+
+def test_setup_refuses_a_stated_path_that_does_not_exist(setup_stubs, monkeypatch):
+    """A --*-path names the directory itself, so the directory itself has to be there."""
+    cluster = _Cluster(missing={"/mnt/cache/buildkit"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        setup_server(config_name="rke2", namespace="default",
+                     buildkit_kwargs={"storage_path": "/mnt/cache/buildkit",
+                                      "storage_class": ""})
+
+    assert "/mnt/cache/buildkit" in str(raised.value)
+    assert "node-a" in str(raised.value)
+    buildkitd_deploy.apply_buildkitd.assert_not_called()
+
+
+def test_setup_creates_the_tenant_directories_under_an_existing_root(setup_stubs, monkeypatch):
+    cluster = _Cluster(mount_roots={"/srv/data": "/"})
+    _wire(monkeypatch, cluster)
+
+    _setup_with_root("/srv/data")
+
+    service_deploy.deploy_service.assert_called_once()
+    buildkitd_deploy.apply_buildkitd.assert_called_once()
+
+
+@pytest.mark.parametrize("volume", [
+    lambda p: service_deploy.workspaces_volume(p),
+    lambda p: service_deploy.results_volume(p),
+    lambda p: registry_deploy.registry_volume(p),
+    lambda p: buildkitd_deploy.buildkitd_volume(p),
+])
+def test_a_pod_never_creates_a_path_the_operator_placed(volume):
+    """After a reboot before the mount, the pod fails visibly instead of writing beside it."""
+    assert volume("/srv/data/x")["hostPath"]["type"] == "Directory"
+
+
+@pytest.mark.parametrize("volume", [
+    lambda: service_deploy.workspaces_volume(),
+    lambda: service_deploy.results_volume(),
+    lambda: registry_deploy.registry_volume(),
+    lambda: buildkitd_deploy.buildkitd_volume(),
+])
+def test_the_default_directories_are_still_created_on_a_fresh_node(volume):
+    assert volume()["hostPath"]["type"] == "DirectoryOrCreate"
+
+
+def test_setup_with_no_paths_runs_no_probe(setup_stubs, monkeypatch):
+    cluster = _Cluster()
+    _wire(monkeypatch, cluster)
+
+    setup_server(config_name="rke2", namespace="default")
+
+    assert cluster.pods == {}
+    service_deploy.deploy_service.assert_called_once()
+
+
+# -- case 2: claims nothing binds ----------------------------------------------------------
+
+
+def test_setup_refuses_more_claims_than_static_volumes(setup_stubs, monkeypatch):
+    """One pre-created volume behind a class with no provisioner binds one claim of two."""
+    cluster = _Cluster(storage_classes={"manual": "kubernetes.io/no-provisioner"},
+                       volumes=[_volume("pv-big", "600Gi")])
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        setup_server(config_name="rke2", namespace="default",
+                     service_kwargs={"workspaces_storage_class": "manual",
+                                     "workspaces_storage_path": ""})
+
+    message = str(raised.value)
+    assert "manual" in message
+    assert service_deploy.WORKSPACES_VOLUME_NAME in message
+    assert service_deploy.RESULTS_VOLUME_NAME in message
+    service_deploy.deploy_service.assert_not_called()
+    setup_stubs.setup_cluster.assert_not_called()
+
+
+def test_setup_accepts_one_static_volume_per_claim(setup_stubs, monkeypatch):
+    cluster = _Cluster(storage_classes={"manual": "kubernetes.io/no-provisioner"},
+                       volumes=[_volume("pv-small", "50Gi"), _volume("pv-big", "600Gi")])
+    _wire(monkeypatch, cluster)
+
+    setup_server(config_name="rke2", namespace="default",
+                 service_kwargs={"workspaces_storage_class": "manual",
+                                 "workspaces_storage_path": ""})
+
+    service_deploy.deploy_service.assert_called_once()
+
+
+def test_a_claim_left_pending_fails_the_wait_naming_class_size_and_reason(monkeypatch):
+    """Setup's readiness wait reports the claim, not a pod that 'was not ready'."""
+    event = NS(reason="ProvisioningFailed", message="no capacity left in pool example",
+               last_timestamp=datetime.now(timezone.utc), event_time=None,
+               first_timestamp=None, metadata=NS(creation_timestamp=None))
+    cluster = _Cluster(
+        claims={"workspaces-data": _claim("workspaces-data", "fast", "20Gi", "Bound"),
+                "results-data": _claim("results-data", "fast", "500Gi")},
+        claim_events={"results-data": [event]})
+    _wire(monkeypatch, cluster)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+
+    with pytest.raises(RuntimeError) as raised:
+        service_deploy.wait_for_service_ready("default")
+
+    message = str(raised.value)
+    assert "results-data" in message and "fast" in message and "500Gi" in message
+    assert "no capacity left in pool example" in message
+    assert "workspaces-data" not in message
+
+
+def test_an_upgrade_reports_a_claim_left_pending(monkeypatch):
+    cluster = _Cluster(claims={"robovast-buildkitd": _claim("robovast-buildkitd", "fast",
+                                                            "200Gi")})
+    _wire(monkeypatch, cluster)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+
+    with pytest.raises(RuntimeError) as raised:
+        service_deploy.wait_for_rollout("default")
+
+    assert "robovast-buildkitd" in str(raised.value) and "200Gi" in str(raised.value)
+
+
+# -- the rule every tenant shares ----------------------------------------------------------
+
+
+def test_under_a_root_the_root_must_exist_and_the_tenant_directories_are_made():
+    placed = data_paths.resolve({}, data_root="/srv/data")
+    paths = {name: p.path for name, p in placed.items()}
+    anchors = data_paths.node_anchors(paths, data_root="/srv/data")
+    assert {(a.path, a.create) for a in anchors} == {
+        ("/srv/data", "workspaces"), ("/srv/data", "results"), ("/srv/data", "registry"),
+        ("/srv/data", "buildkit")}
+
+
+def test_a_named_path_must_exist_itself_and_nothing_is_made_in_it():
+    anchors = data_paths.node_anchors({"registry": "/mnt/images"})
+    assert anchors == [data_paths.Anchor("registry", "/mnt/images", "")]
+
+
+def test_the_defaults_need_no_check():
+    defaults = {t.name: t.default_path for t in data_paths.TENANTS}
+    assert data_paths.node_anchors(defaults) == []
+
+
+def test_the_purge_job_never_creates_a_placed_directory():
+    from robovast.execution.cluster_execution.data_purge import purge_manifest
+
+    manifest = purge_manifest("default", ["/srv/data/results",
+                                          data_paths.DEFAULT_RESULTS_HOST_PATH])
+    types = [v["hostPath"]["type"] for v in manifest["spec"]["template"]["spec"]["volumes"]]
+    assert types == ["Directory", "DirectoryOrCreate"]

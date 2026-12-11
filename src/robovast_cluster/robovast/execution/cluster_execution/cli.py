@@ -835,6 +835,7 @@ def setup(list_configs, namespace, options, force, gpu_replicas, no_gpu, kube_co
                                  cpu_governor=performance_governor,
                                  tailnet=tailnet,
                                  job_node_aliases=job_node_aliases,
+                                 data_root=data_root,
                                  **cluster_kwargs)
         click.echo("✓ Cluster setup completed successfully!")
         # Stated rather than only logged. No flag is the normal way to run this, so the

@@ -102,6 +102,8 @@ def _deploy_stubs(monkeypatch):
 
     # Placement now resolves against the live node list before anything is applied.
     _stub_placement(monkeypatch)
+    # So is the storage, on the node and in the claims; these tests are about placement.
+    monkeypatch.setattr(cluster_setup, "_check_storage", lambda *a, **k: None)
     config = mock.Mock()
     # Setup reports which image and digest the pod came up on, once it is serving. Two
     # more reads against the API server, and reporting-only -- they swallow their own
