@@ -83,6 +83,16 @@ def _deploy_stubs(monkeypatch):
     # Setup checks the live registry Deployment before it changes anything.
     monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
                         "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
+    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
+    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
+                        "refuse_while_purging", lambda *a, **k: None)
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
+    # The placement is recorded as a label once the storage on it has been checked.
+    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
+                        "ensure_labeled", lambda *a, **k: [])
+    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
+                        "service_storage_from_cluster", lambda *a, **k: {})
     for name in ("apply_controller_rbac", "ensure_nvidia_device_plugin"):
         monkeypatch.setattr(cluster_setup, name, mock.Mock())
     # Returns a dict of what it changed, and setup logs its size -- a bare Mock has no len().
@@ -210,6 +220,16 @@ def test_gpus_are_provisioned_before_the_service_can_run_a_campaign(monkeypatch)
     # Setup checks the live registry Deployment before it changes anything.
     monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
                         "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
+    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
+    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
+                        "refuse_while_purging", lambda *a, **k: None)
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
+    # The placement is recorded as a label once the storage on it has been checked.
+    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
+                        "ensure_labeled", lambda *a, **k: [])
+    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
+                        "service_storage_from_cluster", lambda *a, **k: {})
     monkeypatch.setattr(cluster_setup, "apply_node_id_labels", mock.Mock(return_value={}))
     monkeypatch.setattr(cluster_setup, "apply_job_node_aliases", mock.Mock(return_value=None))
     monkeypatch.setattr(cluster_setup, "ensure_nvidia_device_plugin",

@@ -133,6 +133,33 @@ def _refused_mount(namespace, paths) -> tuple:
     return "", ""
 
 
+def refuse_while_purging(namespace) -> None:
+    """Raise while a cleanup's purge Job in *namespace* has not finished.
+
+    A purge that cannot mount its directories yet stays, and empties them once their disk is
+    mounted. A deployment set up meanwhile would put its data in those directories and have
+    it emptied under it, so setup waits for the purge to finish or for someone to delete it.
+    A Job that succeeded or failed has done all it will.
+    """
+    batch = client.BatchV1Api()
+    try:
+        job = batch.read_namespaced_job_status(JOB_NAME, namespace)
+    except client.exceptions.ApiException as e:
+        if e.status != 404:
+            raise
+        return
+    if (job.status.succeeded or 0) >= 1 or (job.status.failed or 0) >= 1:
+        return
+    volumes = getattr(job.spec.template.spec, "volumes", None) or []
+    paths = [v.host_path.path for v in volumes if getattr(v, "host_path", None)]
+    raise RuntimeError(
+        f"the purge Job of a `vast cluster cleanup --delete-data` has not finished in "
+        f"{namespace}: it empties {', '.join(paths) or 'the data directories'} on the data "
+        f"node once it can mount them, and would empty them under the deployment this setup "
+        f"creates. Wait for it (`kubectl -n {namespace} get job/{JOB_NAME}`), or delete it if "
+        f"nothing is left to empty, then run setup again. Nothing was changed.")
+
+
 def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
     """Empty *paths* on the data node, and say what happened. Returns the paths acted on.
 

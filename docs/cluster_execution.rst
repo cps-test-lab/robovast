@@ -476,12 +476,12 @@ failure a step smaller — it sizes a claim nothing will create.
 When the disk is not there
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A root or path you name is where you put a disk, so setup checks it on the node before
-anything is placed there. A short pod on the data node, and on the build node, looks for the
-root or path. Under a ``--data-root`` it creates the tenant directories inside the root,
-which must already exist. A ``--*-path`` names the directory itself, so that directory must
-exist. A missing one stops setup before the service, the registry or the build daemon is
-deployed:
+A root or path you name is where you put a disk, so setup checks it on the node before it
+changes anything: before it writes the placement label, sets up the nodes or applies a
+manifest. A short pod on the chosen data node, and on the build node, looks for the root or
+path. Under a ``--data-root`` it creates the tenant directories inside the root, which must
+already exist. A ``--*-path`` names the directory itself, so that directory must exist. A
+missing one stops setup with nothing changed:
 
 .. code-block:: text
 
@@ -492,14 +492,17 @@ deployed:
    the node's root filesystem.
 
 A mount point exists as an empty directory even while its disk is not mounted, so the same
-check reads whether the root is a filesystem of its own. If it is not, setup says so and goes
-on, because a root on the system disk can be what you want:
+check reads whether the root is a filesystem of its own, and refuses it if not. Nothing is
+created in it then. To keep the data on the system disk, leave ``--data-root`` out or name
+each directory with its ``--*-path``:
 
 .. code-block:: text
 
-   /srv/data on node node-a is a directory of a larger filesystem, not one of its own: if a
-   disk is meant to be mounted there, it is not, and the workspaces, results and registry are
-   going onto that larger filesystem.
+   --data-root /srv/data on node node-a is a directory of a larger filesystem, not a
+   filesystem of its own: if a disk belongs there it is not mounted, and the workspaces,
+   results and registry would go onto the filesystem beneath. Mount it; if the disk is on
+   another node, name that node with --data-node. To keep the data on that filesystem, leave
+   --data-root out or name each directory with its --*-path. Nothing was created.
 
 A ``--*-path`` that is itself a mount point is refused. Its empty mount point would pass every
 later check while the disk is not mounted, so name a directory inside the disk instead:
@@ -521,8 +524,26 @@ directory under the ``--data-root``, or the directory a ``--*-path`` names insid
 node that starts its pods before the disk is mounted leaves them in ``ContainerCreating``, and
 the kubelet names the path (``hostPath type check failed: /srv/data/registry is not a
 directory``). The pods start once the disk is mounted. When it is the service pod, ``vast
-service upgrade`` reports it as the reason its rollout is blocked. A root that is a directory
-of the system disk, which setup reports above, has no disk to wait for and is not protected.
+service upgrade`` reports it as the reason its rollout is blocked. A ``--*-path`` that is a
+directory of the system disk has no disk to wait for and is not protected.
+
+A re-run of ``setup`` that states no path for the workspaces, and every ``vast service
+upgrade``, check the directories they recover from the live deployment the same way, on the
+node their placement label names, before they change anything: the workspaces and the
+results beside them, and for an upgrade the build cache too. A directory that is gone, or that
+is itself a mount point, is refused as above.
+
+``setup`` also waits for a purge to finish. A ``vast cluster cleanup --delete-data`` whose disk
+was not mounted leaves its purge Job behind, and that Job empties the directories once it can
+mount them, so setup refuses while it is pending:
+
+.. code-block:: text
+
+   the purge Job of a `vast cluster cleanup --delete-data` has not finished in default: it
+   empties /srv/data/results on the data node once it can mount them, and would empty them
+   under the deployment this setup creates. Wait for it (`kubectl -n default get
+   job/robovast-purge`), or delete it if nothing is left to empty, then run setup again.
+   Nothing was changed.
 
 The default directories under ``/var/lib`` and ``/data`` are still created on a fresh node:
 nothing is mounted there, so there is nothing to have forgotten.

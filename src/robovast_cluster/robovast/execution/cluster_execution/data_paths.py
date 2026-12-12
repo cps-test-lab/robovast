@@ -228,12 +228,14 @@ class Anchor(NamedTuple):
     """A directory that must already exist on a node, and what setup creates inside it.
 
     *path* is the anchor itself; *create* is the name of the tenant directory made under it,
-    or empty when the tenant directory is the anchor.
+    or empty when the tenant directory is the anchor. *root* marks an anchor that is the
+    ``--data-root``, which must be a filesystem of its own.
     """
 
     tenant: str
     path: str
     create: str = ""
+    root: bool = False
 
 
 def node_anchors(placements: dict, *, data_root: str = "") -> list:
@@ -245,7 +247,8 @@ def node_anchors(placements: dict, *, data_root: str = "") -> list:
 
     * empty or default: nothing is checked, the kubelet creates it (:func:`host_path_type`);
     * ``<data_root>/<tenant>``, or a derived tenant: the **parent** must exist and setup
-      creates the tenant directory in it. The root is what the operator mounted;
+      creates the tenant directory in it. The root is what the operator mounted, so it must
+      be a filesystem of its own;
     * any other path: the operator named the directory itself, so the directory itself must
       exist. Nothing is created.
     """
@@ -257,7 +260,8 @@ def node_anchors(placements: dict, *, data_root: str = "") -> list:
             continue
         placed = PurePosixPath(path)
         if tenant.is_derived or (root and str(placed.parent) == root):
-            anchors.append(Anchor(tenant.name, str(placed.parent), placed.name))
+            anchors.append(Anchor(tenant.name, str(placed.parent), placed.name,
+                                  root=bool(root) and str(placed.parent) == root))
         else:
             anchors.append(Anchor(tenant.name, path))
     return anchors

@@ -23,6 +23,8 @@ from robovast.execution.cluster_execution import (buildkitd_deploy, cluster_setu
                                                   registry_deploy, service_deploy)
 from robovast.execution.cluster_execution.cluster_setup import setup_server
 from robovast.execution.cluster_execution.node_placement import \
+    labeled_nodes as _REAL_LABELED
+from robovast.execution.cluster_execution.node_placement import \
     resolve_placement as _REAL_RESOLVE
 
 
@@ -80,6 +82,11 @@ class _Cluster:
         self.uids = {}
         self.consumer_pods = []                # pods the claim wait may find mounting a claim
         self.live_store = None                 # the registry Deployment's pod template
+        self.service_path = ""                 # the workspaces hostPath the live service mounts
+        self.purge_job = None                  # a cleanup's purge Job, while there is one
+        self.nodes = {"node-a": {}, "node-b": {}}  # node -> labels; node-a has the larger disk
+        self.patched = []                      # (node, labels) the placement wrote
+        self.order = []                        # probes and label writes, as they happened
         self.mount_roots = mount_roots or {}   # host path -> mountinfo root field
         self.storage_classes = storage_classes or {}
         self.binding_modes = binding_modes or {}  # class -> volumeBindingMode, else Immediate
@@ -93,6 +100,7 @@ class _Cluster:
     # pods -- the node probe
     def create_namespaced_pod(self, namespace, body, **_):
         name = body["metadata"]["name"]
+        self.order.append(("probe", body["spec"].get("nodeName", "")))
         self.pods[name] = body
         self.uids[name] = f"uid-{len(self.uids) + 1}"
         return NS(metadata=NS(name=name, uid=self.uids[name]))
@@ -162,6 +170,10 @@ class _Cluster:
 
     # the registry Deployment, when one is live; the service's mounts every claim but orphans
     def read_namespaced_deployment(self, name, namespace, **_):
+        if name == "robovast-service" and self.service_path:
+            volume = NS(name="workspaces-data", host_path=NS(path=self.service_path),
+                        persistent_volume_claim=None)
+            return NS(spec=NS(template=NS(spec=NS(volumes=[volume], node_selector=None))))
         if name == "robovast-service" and self.claims:
             volumes = [NS(persistent_volume_claim=NS(claim_name=claim))
                        for claim in self.claims if claim not in self.orphans]
@@ -178,6 +190,34 @@ class _Cluster:
 
     def list_namespaced_pod(self, namespace, **_):
         return NS(items=list(self.consumer_pods))
+
+    # nodes -- the real placement rule reads and labels them
+    def list_node(self, label_selector=None, **_):
+        wanted = dict(p.split("=", 1) for p in (label_selector or "").split(",") if p)
+        return NS(items=[
+            NS(metadata=NS(name=name, labels=dict(labels)),
+               spec=NS(unschedulable=False, taints=None),
+               status=NS(conditions=[NS(type="Ready", status="True")],
+                         allocatable={"ephemeral-storage":
+                                      "500Gi" if name == "node-a" else "100Gi"}))
+            for name, labels in sorted(self.nodes.items())
+            if all(labels.get(k) == v for k, v in wanted.items())])
+
+    def patch_node(self, name, body, **_):
+        labels = body["metadata"]["labels"]
+        self.patched.append((name, labels))
+        self.order.append(("label", name))
+        for key, value in labels.items():
+            if value is None:
+                self.nodes[name].pop(key, None)
+            else:
+                self.nodes[name][key] = value
+
+    # the purge Job of a cleanup
+    def read_namespaced_job_status(self, name, namespace, **_):
+        if self.purge_job is None:
+            raise _api_404()
+        return self.purge_job
 
     # storage -- the claim checks
     def read_storage_class(self, name, **_):
@@ -202,6 +242,7 @@ def _wire(monkeypatch, cluster):
     monkeypatch.setattr(client, "CoreV1Api", lambda *a, **k: cluster)
     monkeypatch.setattr(client, "StorageV1Api", lambda *a, **k: cluster)
     monkeypatch.setattr(client, "AppsV1Api", lambda *a, **k: cluster)
+    monkeypatch.setattr(client, "BatchV1Api", lambda *a, **k: cluster)
     monkeypatch.setattr("robovast.execution.cluster_execution.kube_client.load_kube_config",
                         lambda *a, **k: None)
 
@@ -478,7 +519,7 @@ def test_the_probe_quotes_the_directory_it_creates():
 
     anchors = data_paths.node_anchors({"workspaces": "/srv/my ws",
                                        "results": "/srv/my ws-results"}, data_root="")
-    manifest = storage_checks._probe_manifest("default", anchors, {})
+    manifest = storage_checks._probe_manifest("default", anchors, "node-a")
     command = manifest["spec"]["containers"][0]["command"][2]
     assert "mkdir -p '/anchor/1/my ws-results'" in command
 
@@ -758,3 +799,125 @@ def test_a_registry_already_on_the_data_node_passes(real_rule, monkeypatch):
     _setup_registry_on_root_workspaces_on_class()
 
     real_rule.setup_cluster.assert_called_once()
+
+
+# -- the storage is checked before setup labels a node or applies anything ------------------
+
+
+@pytest.fixture(name="real_placement")
+def _real_placement(monkeypatch, setup_stubs):
+    """Setup with the real placement rule: it reads the nodes and writes their labels."""
+    from robovast.execution.cluster_execution import node_placement
+
+    monkeypatch.setattr(node_placement, "resolve_placement", _REAL_RESOLVE)
+    monkeypatch.setattr(node_placement, "labeled_nodes", _REAL_LABELED)
+    return setup_stubs
+
+
+def _data_label():
+    from robovast.execution.cluster_execution import node_placement
+    return node_placement.DATA_NODE_LABEL
+
+
+def test_a_refused_root_leaves_no_label_and_nothing_applied(real_placement, monkeypatch):
+    from robovast.execution.cluster_execution import node_governor
+
+    cluster = _Cluster(missing={"/srv/data"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_with_root("/srv/data")
+
+    assert "/srv/data does not exist on node node-a" in str(raised.value)
+    assert cluster.patched == [], "no placement label was written"
+    node_governor.ensure_cpu_governor.assert_not_called()
+    real_placement.setup_cluster.assert_not_called()
+
+
+def test_the_label_is_written_after_the_probe_passed(real_placement, monkeypatch):
+    cluster = _Cluster(mount_roots={"/srv/data": "/"})
+    _wire(monkeypatch, cluster)
+
+    _setup_with_root("/srv/data")
+
+    assert cluster.nodes["node-a"].get(_data_label()) == "true"
+    first_label = next(i for i, step in enumerate(cluster.order) if step[0] == "label")
+    assert all(step[0] == "probe" for step in cluster.order[:first_label])
+    assert cluster.order[0] == ("probe", "node-a")
+
+
+def test_a_data_root_that_is_not_its_own_filesystem_is_refused(real_placement, monkeypatch):
+    cluster = _Cluster(mount_roots={"/srv/data": "/srv/data"})
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_with_root("/srv/data")
+
+    assert "--data-root /srv/data on node node-a is a directory of a larger filesystem" in \
+        str(raised.value)
+    assert cluster.patched == []
+
+
+def test_the_probe_makes_tenant_directories_only_in_a_root_of_its_own():
+    from robovast.execution.cluster_execution import storage_checks
+
+    anchors = data_paths.node_anchors({"workspaces": "/srv/data/workspaces"},
+                                      data_root="/srv/data")
+    command = storage_checks._probe_manifest("default", anchors, "node-a")[
+        "spec"]["containers"][0]["command"][2]
+    assert 'if [ "$r" = / ]; then mkdir -p /anchor/0/workspaces; fi' in command
+
+
+def test_a_rerun_checks_the_workspaces_it_recovers(real_placement, monkeypatch):
+    """No path stated: the live service's directory is what the re-rendered pod mounts."""
+    cluster = _Cluster(missing={"/srv/data/workspaces"})
+    cluster.service_path = "/srv/data/workspaces"
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        setup_server(config_name="rke2", namespace="default")
+
+    assert "/srv/data/workspaces does not exist on node node-a" in str(raised.value)
+    assert cluster.patched == []
+
+
+def test_an_upgrade_checks_the_workspaces_it_recovers(monkeypatch):
+    from robovast.execution.cluster_execution import storage_checks
+
+    cluster = _Cluster(missing={"/srv/data/workspaces"})
+    cluster.service_path = "/srv/data/workspaces"
+    cluster.nodes["node-b"][_data_label()] = "true"
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        storage_checks.check_found_storage("default")
+
+    assert "/srv/data/workspaces does not exist on node node-b" in str(raised.value)
+
+
+def _purge_job(succeeded=None, failed=None):
+    volume = NS(host_path=NS(path="/srv/data/results"))
+    return NS(status=NS(succeeded=succeeded, failed=failed),
+              spec=NS(template=NS(spec=NS(volumes=[volume]))))
+
+
+def test_setup_waits_for_a_pending_purge(real_placement, monkeypatch):
+    cluster = _Cluster(mount_roots={"/srv/data": "/"})
+    cluster.purge_job = _purge_job()
+    _wire(monkeypatch, cluster)
+
+    with pytest.raises(RuntimeError) as raised:
+        _setup_with_root("/srv/data")
+
+    assert "purge Job" in str(raised.value) and "/srv/data/results" in str(raised.value)
+    assert cluster.order == [], "no probe and no label"
+
+
+def test_a_finished_purge_does_not_hold_setup(real_placement, monkeypatch):
+    cluster = _Cluster(mount_roots={"/srv/data": "/"})
+    cluster.purge_job = _purge_job(succeeded=1)
+    _wire(monkeypatch, cluster)
+
+    _setup_with_root("/srv/data")
+
+    real_placement.setup_cluster.assert_called_once()

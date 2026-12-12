@@ -343,6 +343,16 @@ def test_setup_refuses_an_alias_outside_the_pool_before_changing_anything(monkey
     # Setup checks the live registry Deployment before it changes anything.
     monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
                         "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
+    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
+    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
+                        "refuse_while_purging", lambda *a, **k: None)
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
+    # The placement is recorded as a label once the storage on it has been checked.
+    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
+                        "ensure_labeled", lambda *a, **k: [])
+    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
+                        "service_storage_from_cluster", lambda *a, **k: {})
     monkeypatch.setattr(node_governor, "ensure_cpu_governor",
                         lambda *a, **k: touched.append("governor"))
     monkeypatch.setattr(cluster_setup, "ensure_nvidia_device_plugin",

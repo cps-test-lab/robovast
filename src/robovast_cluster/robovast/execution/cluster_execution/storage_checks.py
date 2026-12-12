@@ -73,8 +73,11 @@ class StorageNotThere(RuntimeError):
 # -- node-local directories ----------------------------------------------------------------
 
 
-def _probe_manifest(namespace, anchors, node_selector):
-    """The pod that checks *anchors* on the node *node_selector* selects.
+def _probe_manifest(namespace, anchors, node):
+    """The pod that checks *anchors* on *node*.
+
+    Bound to the node by name rather than by the placement label: setup checks a node before
+    it records its decision as that label, so a refused setup leaves no label behind.
 
     One volume per distinct anchor, each a ``Directory`` hostPath, so a missing anchor is a
     pod the kubelet refuses to start -- the check is the kubelet's own, and nothing is created
@@ -88,10 +91,15 @@ def _probe_manifest(namespace, anchors, node_selector):
         name, target = f"anchor-{i}", f"/anchor/{i}"
         volumes.append({"name": name, "hostPath": {"path": path, "type": "Directory"}})
         mounts.append({"name": name, "mountPath": target})
-        for create in dict.fromkeys(a.create for a in anchors if a.path == path and a.create):
-            lines.append(f"mkdir -p {shlex.quote(f'{target}/{create}')}")
-        lines.append(f"echo {name} $(awk '$5 == \"{target}\" {{print $4}}' "
-                     f"/proc/self/mountinfo)")
+        lines.append(f"r=$(awk '$5 == \"{target}\" {{print $4}}' /proc/self/mountinfo)")
+        lines.append(f'echo {name} "$r"')
+        here = [a for a in anchors if a.path == path and a.create]
+        for create in dict.fromkeys(a.create for a in here):
+            mkdir = f"mkdir -p {shlex.quote(f'{target}/{create}')}"
+            # Inside a --data-root only once it is a filesystem of its own: one that is not
+            # is refused, and must not be left holding directories made on the one beneath.
+            lines.append(f'if [ "$r" = / ]; then {mkdir}; fi'
+                         if any(a.root for a in here) else mkdir)
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -101,9 +109,9 @@ def _probe_manifest(namespace, anchors, node_selector):
             "restartPolicy": "Never",
             # Whatever taints the node carries, the check has to run where the data goes.
             "tolerations": [{"operator": "Exists"}],
-            **({"nodeSelector": dict(node_selector)} if node_selector else {}),
+            "nodeName": node,
             "containers": [{"name": "check", "image": PROBE_IMAGE,
-                            "command": ["sh", "-ec", " && ".join(lines)],
+                            "command": ["sh", "-ec", "\n".join(lines)],
                             "volumeMounts": mounts}],
             "volumes": volumes,
         },
@@ -142,6 +150,58 @@ def _missing_message(node, path, tenants, node_flag):
             f"made in its place would put the data on the node's root filesystem.")
 
 
+def found_anchors(settings) -> list:
+    """The anchors for the node directories a live deployment mounts, as they are found.
+
+    *settings* is what the recovery readers return (``workspaces_storage_path``,
+    ``storage_path`` of the build daemon); the results are beside the workspaces. A directory
+    found is checked as a named one: it must exist and must not be a mount point itself. A
+    default directory is not checked; the kubelet creates it.
+    """
+    workspaces = settings.get("workspaces_storage_path", "")
+    found = {"workspaces": workspaces,
+             "results": (data_paths.derive_sibling(workspaces, "workspaces", "results")
+                         if workspaces else ""),
+             "buildkit": settings.get("storage_path", "")}
+    return [data_paths.Anchor(tenant, path.rstrip("/")) for tenant, path in found.items()
+            if path and data_paths.host_path_type(path) == "Directory"]
+
+
+def check_found_storage(namespace, kube_context=None) -> None:
+    """Probe the node directories the live service and build daemon mount, where they are.
+
+    What ``vast service upgrade`` re-renders it takes from the live Deployments, so this checks
+    those directories, on the nodes their placement labels name, before the upgrade changes
+    anything. A node directory with no labelled node is not pinned and has no node to check.
+    """
+    # pylint: disable=import-outside-toplevel
+    from kubernetes import client
+
+    from .buildkitd_deploy import buildkitd_storage_from_cluster
+    from .kube_client import load_kube_config
+    from .node_placement import BUILD_NODE_LABEL, DATA_NODE_LABEL, labeled_nodes
+    from .service_deploy import service_storage_from_cluster
+
+    load_kube_config(context=kube_context)
+    core = client.CoreV1Api()
+    for label, settings, flag in (
+            (DATA_NODE_LABEL, service_storage_from_cluster(namespace, kube_context),
+             "--data-node"),
+            (BUILD_NODE_LABEL, buildkitd_storage_from_cluster(namespace, kube_context),
+             "--buildkit-node")):
+        anchors = found_anchors({k: v for k, v in settings.items()
+                                 if k in ("workspaces_storage_path", "storage_path")})
+        if not anchors:
+            continue
+        nodes = labeled_nodes(core, label)
+        if len(nodes) != 1:
+            logger.warning("%s is not on one labelled node, so it is not checked: run "
+                           "`vast cluster setup` to place it.", _listed(a.path for a in anchors))
+            continue
+        for note in check_node_anchors(core, namespace, nodes[0], anchors, node_flag=flag):
+            logger.warning("%s", note)
+
+
 def owned_mount_failure(core, namespace, pod, volumes):
     """``(path, message)`` for a volume of *volumes* the kubelet refused to mount on *pod*.
 
@@ -167,7 +227,7 @@ def owned_mount_failure(core, namespace, pod, volumes):
     return None
 
 
-def check_node_anchors(core, namespace, node, node_selector, anchors,
+def check_node_anchors(core, namespace, node, anchors,
                        timeout_s=PROBE_TIMEOUT_SECONDS, node_flag="--data-node") -> list:
     """Check that every anchor exists on *node* and make the tenant directories in them.
 
@@ -182,7 +242,7 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
 
     if not anchors:
         return []
-    manifest = _probe_manifest(namespace, anchors, node_selector)
+    manifest = _probe_manifest(namespace, anchors, node)
     volumes = {v["name"]: v["hostPath"]["path"] for v in manifest["spec"]["volumes"]}
     _delete_probe(core, namespace)
     core.create_namespaced_pod(namespace, manifest)
@@ -194,7 +254,7 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
             phase = getattr(pod.status, "phase", None)
             if phase == "Succeeded":
                 log = core.read_namespaced_pod_log(PROBE_NAME, namespace)
-                return _not_their_own_filesystem(log, volumes, node, anchors)
+                return _not_their_own_filesystem(log, volumes, node, anchors, node_flag)
             if phase == "Failed":
                 log = core.read_namespaced_pod_log(PROBE_NAME, namespace)
                 raise StorageNotThere(
@@ -216,16 +276,20 @@ def check_node_anchors(core, namespace, node, node_selector, anchors,
         _delete_probe(core, namespace)
 
 
-def _not_their_own_filesystem(log, volumes, node, anchors):
-    """The notes for roots on a larger filesystem; raises for a named path that is a mount.
+def _not_their_own_filesystem(log, volumes, node, anchors, node_flag="--data-node"):
+    """Refuses a root or a named path the pods could not tell apart from an unmounted disk.
 
     A path named with ``--<tenant>-path`` is mounted as it is, and an empty mount point
     exists while its disk is not mounted, so the pods' ``Directory`` check would pass and they
     would write onto the filesystem beneath. A directory inside the mount is missing then, and
     is refused; that is what such a path is asked to be, so it gets no note either.
 
-    A root setup creates tenant directories in is noted when it is not a filesystem of its
-    own: if a disk is meant to be mounted there, the directories go onto the one beneath.
+    A ``--data-root`` that is not a filesystem of its own is refused for the same reason: the
+    tenant directories made in it would be made on the filesystem beneath, and found there
+    after every reboot whether the disk is mounted or not. The probe has made nothing in it.
+
+    A results directory set beside a named workspaces path is noted when its parent is not a
+    filesystem of its own: if a disk is meant to be mounted there, it goes onto the one beneath.
     """
     notes = []
     for line in log.splitlines():
@@ -250,6 +314,15 @@ def _not_their_own_filesystem(log, volumes, node, anchors):
                 f"directory inside it (--{tenant}-path {inside}), create it, and run setup "
                 f"again. Nothing was placed there. If this deployment already keeps data "
                 f"there, move it first: what is in {moved}.")
+        if root != "/" and any(a.root for a in anchors if a.path == path):
+            tenants = _tenants(anchors, path)
+            raise StorageNotThere(
+                f"--data-root {path} on node {node} is a directory of a larger filesystem, "
+                f"not a filesystem of its own: if a disk belongs there it is not mounted, and "
+                f"the {tenants} would go onto the filesystem beneath. Mount it; if the disk "
+                f"is on another node, name that node with {node_flag}. To keep the data on "
+                f"that filesystem, leave --data-root out or name each directory with its "
+                f"--*-path. Nothing was created.")
         if root != "/" and any(a.create for a in anchors if a.path == path):
             tenants = _tenants(anchors, path)
             notes.append(
