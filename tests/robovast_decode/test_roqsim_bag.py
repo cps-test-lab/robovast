@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Frederik Pasch
 # SPDX-License-Identifier: Apache-2.0
-"""roqsim's own recording -- one mcap of JSON channels and metadata -- decoded like a bag.
+"""roqsim's own recording -- one mcap of JSON or CBOR channels and metadata -- decoded like a bag.
 
 A stepped run has nothing else: no scenario bag, no job, no ``/clock``. Its poses, joints
 and clock map, its provenance and its entity roster all come from this one file, whole or
@@ -8,6 +8,8 @@ while it is still being written.
 """
 
 import json
+import math
+import re
 import shutil
 import struct
 
@@ -19,15 +21,19 @@ from robovast_decode.build import available_tables, build, find_runs, recording_
 from robovast_decode.decode import decode_bag
 from robovast_decode.framing import MAGIC, OP_DATA_END, has_footer
 from robovast_decode.handlers import (SIM_POSE_FIELDNAMES, Handler, HandlerError, SimEntities,
-                                      SimPoses, SimRecording)
+                                      SimJoints, SimPoses, SimRecording)
 from robovast_decode.live import Session, Watcher
 from robovast_decode.registry import ROQSIM_BAG, plan_for
 from robovast_decode.tables import CONTEXT_COLUMNS
 
-from .conftest import (ROQSIM_BODIES, ROQSIM_JOINTS, ROQSIM_SAMPLES, ROQSIM_WALL_START,
+from .conftest import (ROQSIM_BODIES, ROQSIM_JOINTS, ROQSIM_POSE_FIELDS, ROQSIM_SAMPLES,
+                       ROQSIM_WALL_START,
                        make_campaign, make_roqsim_campaign, write_roqsim_mcap)
 
 TABLES = ["sim_poses", "joint_states", "clock_map", "sim_recording", "sim_entities"]
+
+#: The message encodings roqsim writes its ``poses`` and ``joints`` channels in.
+ENCODINGS = pytest.mark.parametrize("encoding", ["json", "cbor"])
 
 
 def _manifest(campaign):
@@ -45,8 +51,9 @@ def _without_context(table: pa.Table):
 
 # -- whole ---------------------------------------------------------------------------------
 
-def test_a_stepped_run_gives_its_five_tables_typed(tmp_path):
-    campaign = make_roqsim_campaign(tmp_path / "stepped")
+@ENCODINGS
+def test_a_stepped_run_gives_its_five_tables_typed(tmp_path, encoding):
+    campaign = make_roqsim_campaign(tmp_path / "stepped", encoding=encoding)
     report = build(str(campaign))
     for table in TABLES:
         assert report.built[table] == ["cfg/0"], table
@@ -185,12 +192,13 @@ def test_a_killed_writer_leaves_its_closed_chunks(tmp_path):
 
 # -- live ------------------------------------------------------------------------------------
 
-def test_a_session_streams_the_poses_as_the_recording_grows(tmp_path):
-    reference = make_roqsim_campaign(tmp_path / "reference")
+@ENCODINGS
+def test_a_session_streams_the_poses_as_the_recording_grows(tmp_path, encoding):
+    reference = make_roqsim_campaign(tmp_path / "reference", encoding=encoding)
     build(str(reference), tables=["sim_poses", "clock_map", "sim_recording"])
     expected = _table(reference, "sim_poses")
 
-    campaign = make_roqsim_campaign(tmp_path / "live", verdict=False)
+    campaign = make_roqsim_campaign(tmp_path / "live", verdict=False, encoding=encoding)
     bag = campaign / "cfg" / "0" / "roqsim_bag"
     whole = (bag / "roqsim.mcap").read_bytes()
     cuts = [len(whole) * i // 8 for i in range(1, 9)]
@@ -232,8 +240,9 @@ def test_a_session_refuses_to_finish_a_recording_without_its_footer(tmp_path):
         session.finish()
 
 
-def test_the_watcher_follows_a_stepped_run_and_finalises_it(tmp_path):
-    campaign = make_roqsim_campaign(tmp_path / "live", verdict=False)
+@ENCODINGS
+def test_the_watcher_follows_a_stepped_run_and_finalises_it(tmp_path, encoding):
+    campaign = make_roqsim_campaign(tmp_path / "live", verdict=False, encoding=encoding)
     bag = campaign / "cfg" / "0" / "roqsim_bag" / "roqsim.mcap"
     whole = bag.read_bytes()
     bag.write_bytes(whole[:len(whole) // 3])
@@ -286,6 +295,57 @@ def test_a_body_vector_of_the_wrong_length_fails_the_table():
     with pytest.raises(HandlerError, match="12 values"):
         handler.message("poses", {"t": 0.0, "w": 1.0, "bodies": {"robot": [0.0] * 12}},
                         "roqsim.poses", 0)
+
+
+def _rows(table: pa.Table) -> list:
+    return sorted((tuple(r.values()) for r in table.drop_columns(list(CONTEXT_COLUMNS))
+                   .to_pylist()), key=repr)
+
+
+def test_the_same_samples_give_the_same_rows_from_either_encoding(tmp_path):
+    """A ``cbor`` track holds integers in micro-units; read back, each is exactly the double
+    the ``json`` track holds. The one difference is a ``-0.0``, which comes back as ``0.0``."""
+    tables = {}
+    for encoding in ("json", "cbor"):
+        campaign = make_roqsim_campaign(tmp_path / encoding, encoding=encoding)
+        assert not build(str(campaign), tables=["sim_poses", "joint_states"]).failed
+        tables[encoding] = {t: _rows(_table(campaign, t)) for t in ("sim_poses", "joint_states")}
+    for table in ("sim_poses", "joint_states"):
+        json_rows, cbor_rows = tables["json"][table], tables["cbor"][table]
+        assert len(json_rows) == len(cbor_rows) > 0
+        assert json_rows == cbor_rows, table
+        signs = [(a, b) for j, c in zip(json_rows, cbor_rows) for a, b in zip(j, c)
+                 if isinstance(a, float) and math.copysign(1, a) != math.copysign(1, b)]
+        assert set(signs) <= {(-0.0, 0.0)}, table
+        if table == "sim_poses":
+            assert signs, "the fixture holds a -0.0, so the sign case is exercised"
+
+
+@pytest.mark.parametrize("metadata,named", [
+    ({"fields": "[]", "decimals": "6"}, "no 'bodies' in its metadata"),
+    ({"bodies": '["robot", "box"]', "fields": json.dumps(ROQSIM_POSE_FIELDS), "decimals": "6"},
+     r"shape \(13, 3\), not \(13, 2\)"),
+    ({"bodies": json.dumps(list(ROQSIM_BODIES)), "fields": '["x"]', "decimals": "6"},
+     "states fields"),
+])
+def test_a_cbor_poses_channel_it_cannot_read_fails_its_table_by_name(tmp_path, metadata, named):
+    campaign = make_roqsim_campaign(tmp_path / "bad", encoding="cbor")
+    write_roqsim_mcap(campaign / "cfg" / "0" / "roqsim_bag" / "roqsim.mcap", encoding="cbor",
+                      pose_metadata=metadata)
+    report = build(str(campaign), tables=["sim_poses", "joint_states"])
+    assert report.built["joint_states"] == ["cfg/0"]
+    assert "sim_poses" not in report.built or not report.built["sim_poses"]
+    assert re.search(named, json.dumps(_manifest(campaign)["tables"]["sim_poses"])), (
+        _manifest(campaign)["tables"]["sim_poses"])
+
+
+def test_a_cbor_track_message_needs_its_channel_record():
+    handler = SimJoints()
+    handler.channel("joints", "cbor", {"joints": '["a"]', "decimals": "6"})
+    with pytest.raises(HandlerError, match="'q' at t=0.0 is not an integer typed array"):
+        handler.message("joints", {"t": 0.0, "w": 1.0, "q": [1]}, "roqsim.joints", 0)
+    with pytest.raises(HandlerError, match="message encoding 'cdr', not json or cbor"):
+        SimPoses().channel("poses", "cdr", {})
 
 
 def test_a_channel_without_a_table_is_reported_not_dropped(tmp_path):

@@ -438,9 +438,9 @@ deserialized; custom message types decode from the definitions embedded in the b
 ``message_definitions.json``, so no ROS installation is involved.
 
 **Simulator recording.** roqsim records a run as one mcap, ``<run>/roqsim_bag/roqsim.mcap``,
-whose channels are JSON documents sampled at the capture rate and whose provenance travels as
-mcap metadata. It is decoded like a bag, and is the only recording a **stepped** (ROS-less)
-run has:
+whose channels are JSON or CBOR documents sampled at the capture rate and whose provenance
+travels as mcap metadata. It is decoded like a bag, and is the only recording a **stepped**
+(ROS-less) run has:
 
 * ``poses`` → ``sim_poses``, one row per named body per sample, in the :ref:`pose contract
   <pose-contract>`'s simulator shape: ``timestamp`` (exact sim seconds), ``wall_time``,

@@ -2872,7 +2872,11 @@ into rows; what is recorded and not tabulated is said per topic, with the reason
 WebM file with ``ffmpeg``, which must be installed where the table is built). A handler names
 the topics it reads; :func:`robovast_decode.decode.decode_bag` reads every mcap segment of a
 recording once, in order, and deserializes only a message some handler reads — once, however
-many read it. A segment still being written, or one a killed recorder left without its summary,
+many read it. Before a topic's messages, its readers are handed the topic's channel record
+(``Handler.channel``: the message encoding and the channel's metadata), so a handler whose
+messages carry values without their names (roqsim's ``cbor`` tracks) takes the names and the
+layout from there; a live session following a growing recording calls it the same way. A
+segment still being written, or one a killed recorder left without its summary,
 is read up to its last complete record (:mod:`robovast_decode.framing`). Every table is joinable
 on ``timestamp``, the bag's receive time, and carries ``campaign_id``, ``config_name`` and
 ``run_id`` in its own rows.

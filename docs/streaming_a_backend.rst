@@ -29,7 +29,7 @@ relative to that directory -- and a scenario or a postprocessing step writes the
      - pose and joint rows in the tables the ``scene3d`` panel reads, plus a scene
      - the run view's 3D replay
    * - 3
-     - an mcap recording, ``ros2msg`` channels or roqsim's JSON channels
+     - an mcap recording, ``ros2msg`` channels or roqsim's JSON and CBOR channels
      - bulk data (camera frames) beside the tables, and a run followed as it records
    * - 4
      - a command that answers for the run's present state
@@ -132,7 +132,8 @@ definition into the schema record, so a stack's own message types decode where t
 never installed. A type the recording does not define is looked for in the
 ``message_definitions.json`` sidecar beside the bag, then among the distro's own types; a type
 none of the three cover is listed in ``_recording`` as recorded and not tabulated, with that
-reason. A ``json``-encoded channel needs no definition: its message is the parsed document.
+reason. A ``json``- or ``cbor``-encoded channel needs no definition: its message is the parsed
+document.
 
 **What becomes a table in** ``rosbag2/``: ``/tf`` + ``/tf_static`` -> ``poses``,
 ``/behavior_tree_log`` -> ``nav2_behavior_tree``, every occupancy grid -> ``costmaps``, every
@@ -146,13 +147,22 @@ the live stream's ``frames=`` -- and ``videos`` exists only where the campaign a
 :ref:`the decoder's configuration <results-decoder-config>` for what a campaign refines.
 
 **What becomes a table in** ``roqsim_bag/``: the channels ``poses``, ``joints`` and ``clock``
--- JSON documents under ``jsonschema`` schemas -- and the metadata records ``roqsim.recording``
-and ``roqsim.entities``:
+-- documents under ``jsonschema`` schemas -- and the metadata records ``roqsim.recording`` and
+``roqsim.entities``. ``poses`` and ``joints`` are read by their channel's message encoding:
 
-* ``poses`` -> ``sim_poses``: each document is ``{"t": sim s, "w": epoch s, "bodies": {name:
-  [x, y, z, qx, qy, qz, qw, vx, vy, vz, wx, wy, wz]}}``, one row per body; a body with other
-  than thirteen values fails the table;
-* ``joints`` -> ``joint_states``: ``{"t", "w", "q": {joint: position}}``, one row per joint;
+* ``poses`` -> ``sim_poses``, one row per body:
+
+  * ``json``: each document is ``{"t": sim s, "w": epoch s, "bodies": {name: [x, y, z, qx, qy,
+    qz, qw, vx, vy, vz, wx, wy, wz]}}``; a body with other than thirteen values fails the table;
+  * ``cbor`` (RFC 8949): ``{"t", "w", "pose"}``, where ``pose`` is a 13 x n int64 array (RFC
+    8746 tag 40 around tag 79), one row per field and one column per body. The channel's
+    metadata names them: ``bodies`` and ``fields`` (JSON arrays, the fields in the order
+    above) and ``decimals``. An integer ``k`` is the value ``k / 10**decimals``. A channel
+    without one of the three, or a ``pose`` of another shape, fails the table and names it;
+
+* ``joints`` -> ``joint_states``, one row per joint: ``json``, ``{"t", "w", "q": {joint:
+  position}}``; ``cbor``, ``{"t", "w", "q"}`` with ``q`` an int64 array (tag 79) in the order of
+  the channel's ``joints`` metadata, scaled by its ``decimals``;
 * ``clock`` -> ``clock_map``: ``{"wall_ts": epoch s, "sim_ts": sim s}``, decimated to the
   samples that describe a rate change or a pause;
 * ``roqsim.recording`` (a metadata record whose ``json`` value is the provenance document:

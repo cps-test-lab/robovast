@@ -270,6 +270,11 @@ class Session:
                 if record.topic not in self.recorded:
                     self.recorded[record.topic] = channel_type(record, tail.schemas)
                     self.topics_changed = True
+                for handler in list(self._readers.get(record.topic, ())):
+                    try:
+                        handler.channel(record.topic, record.message_encoding, record.metadata)
+                    except Exception as exc:  # noqa: BLE001
+                        self._fail(handler, exc)
                 continue
             if isinstance(record, Metadata):
                 for handler in list(self._active):

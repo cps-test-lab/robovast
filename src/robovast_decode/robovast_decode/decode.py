@@ -207,6 +207,11 @@ def decode_bag(bag_dir: str, handlers: Iterable[Handler]) -> BagReport:
                 typename = channel_type(record, tail.schemas)
                 recorded.setdefault(record.topic, typename)
                 report.topics.setdefault(record.topic, TopicStats(type=typename))
+                for handler in list(wanted.get(record.topic, ())):
+                    try:
+                        handler.channel(record.topic, record.message_encoding, record.metadata)
+                    except Exception as exc:  # noqa: BLE001
+                        fail(handler, exc)
                 continue
             if isinstance(record, Metadata):
                 for handler in list(active):
