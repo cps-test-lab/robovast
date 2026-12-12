@@ -34,6 +34,7 @@ bookkept
 boto
 boxplot
 bt
+btrfs
 buildable
 buildkit
 buildkitd
@@ -400,6 +401,7 @@ submodules
 subprocess
 substring
 subtree
+subvolume
 SUT
 sut
 symlink
