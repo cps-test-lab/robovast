@@ -655,11 +655,17 @@ jobs:
 
       # The deployment's data root is a directory on the node; mounting a runner directory
       # there is what lets the steps below read the results volume, and the retrigger write
-      # beside it, without going through the service.
+      # beside it, without going through the service. Setup requires a data root to be a
+      # filesystem of its own, so the runner directory is one: a sparse ext4 image, mounted
+      # before the node binds it.
       - name: Create the cluster
         run: |
           rm -rf /tmp/vast_test_output
           mkdir -p /tmp/vast_test_output/data
+          sudo truncate -s 40G /mnt/robovast-data.img
+          sudo mkfs.ext4 -q -F /mnt/robovast-data.img
+          sudo mount -o loop /mnt/robovast-data.img /tmp/vast_test_output/data
+          sudo chmod 0777 /tmp/vast_test_output/data
           cat > /tmp/kind.yaml <<'EOF'
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
