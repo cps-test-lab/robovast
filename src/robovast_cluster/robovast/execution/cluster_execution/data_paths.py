@@ -203,3 +203,65 @@ def refuse_conflicts(explicit=None, *, data_root: str = "", sizes=None) -> None:
                 f"--{name}-size asks for a {size} volume, but without --{name}-class the "
                 f"{name} is a directory on the node and nothing provisions a volume to size. "
                 f"Its bound is the node's disk.")
+
+
+#: The paths this deployment owns outright: on a fresh node nothing is mounted there, so
+#: there is nothing an operator could have forgotten and the kubelet may create them.
+DEFAULT_HOST_PATHS = frozenset(t.default_path for t in TENANTS)
+
+
+def host_path_type(path: str) -> str:
+    """The ``hostPath`` type a node-local volume at *path* is mounted with.
+
+    ``DirectoryOrCreate`` only for a default path. Anywhere else the operator chose the place,
+    usually a disk mounted for it, and setup has made the directory there
+    (:func:`node_anchors`). The pod mounts it as ``Directory``, so a node that boots before its
+    disk is mounted leaves the pod failing to start, with the kubelet naming the path. A pod
+    that created the directory instead would start on the empty mount point and write onto
+    the root filesystem.
+    """
+    path = (path or "").rstrip("/")
+    return "DirectoryOrCreate" if not path or path in DEFAULT_HOST_PATHS else "Directory"
+
+
+class Anchor(NamedTuple):
+    """A directory that must already exist on a node, and what setup creates inside it.
+
+    *path* is the anchor itself; *create* is the name of the tenant directory made under it,
+    or empty when the tenant directory is the anchor. *root* marks an anchor that is the
+    ``--data-root``, which must be a filesystem of its own.
+    """
+
+    tenant: str
+    path: str
+    create: str = ""
+    root: bool = False
+
+
+def node_anchors(placements: dict, *, data_root: str = "") -> list:
+    """The directories each node-local tenant in *placements* needs, and what setup makes.
+
+    *placements* maps a tenant to its stated path (empty when nobody stated one) -- including
+    the derived tenants, as :func:`resolve` returns them. The rule is the same for every
+    tenant:
+
+    * empty or default: nothing is checked, the kubelet creates it (:func:`host_path_type`);
+    * ``<data_root>/<tenant>``, or a derived tenant: the **parent** must exist and setup
+      creates the tenant directory in it. The root is what the operator mounted, so it must
+      be a filesystem of its own;
+    * any other path: the operator named the directory itself, so the directory itself must
+      exist. Nothing is created.
+    """
+    root = data_root.rstrip("/")
+    anchors = []
+    for tenant in TENANTS:
+        path = (placements.get(tenant.name) or "").rstrip("/")
+        if not path or path in DEFAULT_HOST_PATHS:
+            continue
+        placed = PurePosixPath(path)
+        if tenant.is_derived or (root and str(placed.parent) == root):
+            anchors.append(Anchor(tenant.name, str(placed.parent), placed.name,
+                                  root=bool(root) and str(placed.parent) == root))
+        else:
+            anchors.append(Anchor(tenant.name, path))
+    return anchors

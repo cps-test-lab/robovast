@@ -395,9 +395,11 @@ Two rules keep it sticky:
   **not** migrated -- the new node starts with an empty registry and rebuilds what it
   needs.
 
-Nothing is pinned where nothing is on a node: pass ``--registry-class`` /
-``--workspaces-class`` and the pods schedule freely, because a ``nodeSelector`` on a
-provisioned volume is noise at best and unschedulable at worst.
+A pod is pinned only for what it keeps on a node, because a ``nodeSelector`` on a provisioned
+volume is noise at best and unschedulable at worst. Pass ``--registry-class`` and
+``--workspaces-class`` and nothing is pinned. Pass only ``--workspaces-class`` and the service
+schedules freely, while the registry, still on a node directory, is pinned to the data node,
+and its directory there is checked like any other.
 
 ``--control-node-label`` still applies and is **ANDed** with the
 placement label rather than replaced by it: it narrows which nodes may be chosen, while the
@@ -473,6 +475,147 @@ applied:
 A class and a path for one tenant is the case worth catching: the class wins, so the path is
 accepted, reported, and ignored. ``--buildkit-size`` without ``--buildkit-class`` is the same
 failure a step smaller — it sizes a claim nothing will create.
+
+When the disk is not there
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A root or path you name is where you put a disk, so setup checks it on the node before it
+changes anything: before it writes the placement label, sets up the nodes or applies a
+manifest. A short pod on the chosen data node, and on the build node, looks for the root or
+path. Under a ``--data-root`` it creates the tenant directories inside the root, which must
+already exist. A ``--*-path`` names the directory itself, so that directory must exist. A
+missing one stops setup with nothing changed:
+
+.. code-block:: text
+
+   /srv/data does not exist on node node-a, where this deployment's workspaces, results and
+   registry go. If a disk belongs there, mount it; if it is on another node, name that node
+   with --data-node; otherwise create the directory on node-a ('mkdir -p /srv/data'). Then
+   run setup again. Nothing was created: a directory made in its place would put the data on
+   the node's root filesystem.
+
+A mount point exists as an empty directory even while its disk is not mounted, so the same
+check reads whether the root is a filesystem of its own, and refuses it if not. Nothing is
+created in it then. To keep the data on the system disk, leave ``--data-root`` out or name
+each directory with its ``--*-path``:
+
+.. code-block:: text
+
+   --data-root /srv/data on node node-a is a directory of a larger filesystem, not a
+   filesystem of its own: if a disk belongs there it is not mounted, and the workspaces,
+   results and registry would go onto the filesystem beneath. Mount it; if the disk is on
+   another node, name that node with --data-node. To keep the data on that filesystem, leave
+   --data-root out or name each directory with its --*-path. Nothing was created.
+
+A ``--*-path`` that is itself a mount point is refused. Its empty mount point would pass every
+later check while the disk is not mounted, so name a directory inside the disk instead:
+
+.. code-block:: text
+
+   /mnt/images on node node-a is a mount point, and --registry-path names it itself: while its
+   disk is not mounted the empty mount point is still there, so the registry would be written
+   onto the filesystem beneath. Name a directory inside it (--registry-path
+   /mnt/images/registry), create it, and run setup again. Nothing was placed there. If this
+   deployment already keeps data there, move it first: what is in /mnt/images into
+   /mnt/images/registry.
+
+For ``--workspaces-path`` the message also names where the results beside the workspaces move.
+
+After a reboot no setup runs, so the pods refuse on their own. Every directory you placed is
+mounted as an existing ``Directory``, never created, and it lies inside the disk: a tenant
+directory under the ``--data-root``, or the directory a ``--*-path`` names inside its mount. A
+node that starts its pods before the disk is mounted leaves them in ``ContainerCreating``, and
+the kubelet names the path (``hostPath type check failed: /srv/data/registry is not a
+directory``). The pods start once the disk is mounted. When it is the service pod, ``vast
+service upgrade`` reports it as the reason its rollout is blocked. A ``--*-path`` that is a
+directory of the system disk has no disk to wait for and is not protected.
+
+A re-run of ``setup`` that states no path for the workspaces, and every ``vast service
+upgrade``, check the directories they recover from the live deployment the same way, on the
+node their placement label names: the workspaces and the results beside them, and for an
+upgrade the build cache too. Setup checks them before it changes anything. An upgrade checks
+them before it replaces the pods; the RBAC, node labels and ingress route it reconciles first
+are picked up by the running pod and mount nothing, and ``--no-restart`` stops before the
+check. A recovered workspaces or build cache directory that is gone, or that is itself a mount
+point, is refused as above; the results beside the workspaces are checked through their
+parent, as setup checks them. A deployment whose ``--workspaces-path`` or ``--buildkit-path``
+names a mount point itself therefore fails ``vast service upgrade`` until its data is moved
+into a directory inside the disk.
+
+The check reads the root field of the node's mount table: ``/`` is a filesystem of its own,
+anything else a directory of a larger one. A btrfs subvolume, or a bind mount of a directory,
+is mounted with a root other than ``/``, so the check takes it for a directory: as a
+``--data-root`` it is refused although it is a mount of its own (name each directory with its
+``--*-path`` instead), and named itself by a ``--*-path`` it is not refused as a mount point.
+For such a mount, name a directory inside it, as for any other disk.
+
+``setup`` also waits for a purge to finish. A ``vast cluster cleanup --delete-data`` whose disk
+was not mounted leaves its purge Job behind, and that Job empties the directories once it can
+mount them, so setup refuses while it is pending:
+
+.. code-block:: text
+
+   the purge Job of a `vast cluster cleanup --delete-data` has not finished in default: it
+   empties /srv/data/results on the data node once it can mount them, and would empty them
+   under the deployment this setup creates. Wait for it (`kubectl -n default get
+   job/robovast-purge`), or delete it if nothing is left to empty, then run setup again.
+   Nothing was changed.
+
+The default directories under ``/var/lib`` and ``/data`` are still created on a fresh node:
+nothing is mounted there, so there is nothing to have forgotten.
+
+A deployment set up before this check keeps its directories. ``vast service upgrade`` moves the
+service and the build daemon to ``Directory``. The registry Deployment is kept as it is by
+every re-apply, ``setup --force`` included, so it takes ``Directory`` only once it is
+recreated: after ``vast cluster cleanup`` + ``setup``, or after the Deployment is deleted and
+setup runs again. Built images are rebuilt on demand; the campaigns are not in that pod.
+
+With ``--workspaces-class`` and the registry on a node directory, the registry is pinned to
+the data node. A deployment of that shape set up without the pin is not migrated: a setup
+that meets the unpinned registry Deployment refuses before it changes anything. Run ``vast
+cluster cleanup``, or delete the ``robovast`` Deployment as the message says, then ``setup``.
+
+Claims that do not bind
+~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``--workspaces-class``, ``--registry-class`` or ``--buildkit-class`` the deployment creates
+its own claims, each with its own size: the workspaces, the results, the registry and the build
+cache. A class whose provisioner creates volumes binds each claim. A class with no provisioner
+(``kubernetes.io/no-provisioner``, or a name no StorageClass carries) binds a claim only to a
+PersistentVolume created for it.
+
+Before it creates any claim, setup counts those volumes. It matches each claim, largest first,
+to a volume whose ``claimRef`` reserves it for that claim, or else to the smallest free
+``ReadWriteOnce`` volume of the class that is large enough, as the binder would. A volume
+reserved for another claim is not counted. Fewer volumes than claims stops setup:
+
+.. code-block:: text
+
+   class manual has no provisioner, so each claim needs a PersistentVolume created for it, and
+   it does not have enough. This deployment creates workspaces-data (20Gi) and results-data
+   (500Gi); the available volumes of that class are: pv-1 (600Gi). Create one ReadWriteOnce
+   volume per claim, each at least the claim's size, or name a class with a provisioner. No
+   claim was created.
+
+The count does not read a volume's node affinity, so a volume on another node is still counted.
+
+Whether a class with a provisioner can provision is only learnt by asking it. So ``setup`` and
+``vast service upgrade`` both wait up to two minutes for every claim the deployment's pods
+mount to be ``Bound``, and fail on one that is not, with the reason Kubernetes gives. A claim
+left from an earlier layout, which cleanup keeps and no pod mounts, is not waited for:
+
+.. code-block:: text
+
+   1 volume claim(s) of this deployment are not bound after 120s, so the pods that mount them
+   cannot start:
+     results-data  class fast  500Gi  Pending: ProvisioningFailed: failed to provision volume
+     with StorageClass "fast": insufficient capacity
+
+A claim of a ``WaitForFirstConsumer`` class binds only once its pod is scheduled. Where that pod
+cannot be placed, the claim's line names the pod and the scheduler's reason instead, and the
+advice points at the pod rather than at storage.
+
+Setup prints no success line over it.
 
 .. note::
 
@@ -640,8 +783,11 @@ campaign lives), the workspaces and the registry — buildkitd's volume claim, t
 node identity labels, the job node aliases (:ref:`cluster-node-alias`), and the placement
 labels — see :ref:`cluster-node-local-storage`, and ``--forget-placement`` for the last of
 those. ``vast cluster cleanup --delete-data`` empties the directories instead, irreversibly
-and with no archive taken first. The one thing cleanup cannot undo is the CPU
-governor setting itself; see :ref:`cluster-cpu-governor`.
+and with no archive taken first. A directory you placed whose disk is not mounted is not
+created for the purge: cleanup stops and says so, and the purge Job stays and empties the
+directories once the disk is mounted. Re-running cleanup would not, because the objects that
+named them are gone. The one thing cleanup cannot undo is the CPU governor setting itself;
+see :ref:`cluster-cpu-governor`.
 
 
 Running Scenarios

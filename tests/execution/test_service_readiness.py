@@ -35,6 +35,9 @@ def _pod(created, waiting_reason=None, phase="Pending"):
 @pytest.fixture(autouse=True)
 def _no_kube(monkeypatch):
     monkeypatch.setattr(service_deploy, "_load_kube_config", lambda ctx=None: None)
+    # The deployment's claims are waited for first; these tests are about the pod.
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "wait_for_claims_bound", lambda *a, **k: None)
 
 
 def test_a_ready_replica_returns_immediately(monkeypatch):

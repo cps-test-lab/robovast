@@ -166,7 +166,7 @@ def workspaces_volume(storage_path="", storage_class=""):
                 "persistentVolumeClaim": {"claimName": WORKSPACES_VOLUME_NAME}}
     return {"name": WORKSPACES_VOLUME_NAME,
             "hostPath": {"path": storage_path or DEFAULT_WORKSPACES_HOST_PATH,
-                         "type": "DirectoryOrCreate"}}
+                         "type": data_paths.host_path_type(storage_path)}}
 
 
 def workspaces_pvc_manifest(namespace, storage_class, size="20Gi"):
@@ -224,7 +224,7 @@ def results_volume(storage_path="", storage_class=""):
                 "persistentVolumeClaim": {"claimName": RESULTS_VOLUME_NAME}}
     return {"name": RESULTS_VOLUME_NAME,
             "hostPath": {"path": storage_path or DEFAULT_RESULTS_HOST_PATH,
-                         "type": "DirectoryOrCreate"}}
+                         "type": data_paths.host_path_type(storage_path)}}
 
 
 #: The default size of the results claim, and the floor an operator raises with
@@ -648,6 +648,8 @@ def wait_for_service_ready(namespace="default", kube_context=None, timeout_s=180
 
     Raises:
         RuntimeError: not Ready within *timeout_s*, carrying the pod's pending reason.
+        storage_checks.StorageNotThere: a claim of the deployment did not bind (see
+            :func:`.storage_checks.wait_for_claims_bound`).
     """
     import time  # pylint: disable=import-outside-toplevel
 
@@ -659,6 +661,11 @@ def wait_for_service_ready(namespace="default", kube_context=None, timeout_s=180
     apps = client.AppsV1Api()
     core = client.CoreV1Api()
     from kubernetes.client.rest import ApiException  # pylint: disable=import-outside-toplevel
+
+    # The claims first: a pod waiting on one that never binds is only "not ready", while the
+    # claim says which class, which size and why.
+    from .storage_checks import wait_for_claims_bound  # noqa: PLC0415
+    wait_for_claims_bound(core, namespace)
 
     deadline = time.monotonic() + timeout_s
     reason = ""
@@ -775,6 +782,7 @@ def wait_for_rollout(namespace="default", kube_context=None, timeout_s=180.0,
             ``click.echo`` because only the CLI in this package speaks click.
 
     Raises:
+        storage_checks.StorageNotThere: a claim of the deployment did not bind.
         RolloutNotConverged: the incoming pod stayed unhealthy for *unhealthy_grace_s*,
             or nothing converged within *timeout_s*.
     """
@@ -786,6 +794,11 @@ def wait_for_rollout(namespace="default", kube_context=None, timeout_s=180.0,
     apps = client.AppsV1Api()
     core = client.CoreV1Api()
     say = report or (lambda _message: None)
+
+    # Every claim of the deployment, the build daemon's included: its pod is not watched
+    # below, and a claim that never binds would leave it Pending behind a converged service.
+    from .storage_checks import wait_for_claims_bound  # noqa: PLC0415
+    wait_for_claims_bound(core, namespace)
 
     started = time.monotonic()
     deadline = started + timeout_s

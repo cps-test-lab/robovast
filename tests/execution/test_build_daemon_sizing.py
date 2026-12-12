@@ -49,6 +49,9 @@ def converge(monkeypatch):
                         mock.Mock(side_effect=lambda ns, **kw: applied.update(kw)))
     monkeypatch.setattr(buildkitd_deploy, "buildkitd_storage_from_cluster",
                         lambda *a, **k: dict(_LIVE))
+    # The upgrade checks the directories it recovers on their node; none here.
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
     monkeypatch.setattr(cluster_setup, "apply_controller_rbac", mock.Mock())
     monkeypatch.setattr(image_warm, "warm_family_images", lambda *a, **k: [])
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",

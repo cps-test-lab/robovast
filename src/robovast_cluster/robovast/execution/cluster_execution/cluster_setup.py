@@ -263,7 +263,7 @@ def setup_server(config_name=None, list_configs=False, force=False,
                  service_kwargs=None, gpu_replicas=None, no_gpu=False,
                  buildkit_kwargs=None, data_node="", buildkit_node="",
                  jobs_node_labels=None, control_node_labels=None, cpu_governor=None,
-                 tailnet=False, job_node_aliases=None,
+                 tailnet=False, job_node_aliases=None, data_root="",
                  **cluster_kwargs):
     """Set up transfer mechanism for cluster execution.
 
@@ -292,6 +292,10 @@ def setup_server(config_name=None, list_configs=False, force=False,
             ``None`` and ``{}`` both mean "no aliases" and remove any a previous run
             registered. Every alias is checked against *jobs_node_labels* before the cluster
             is changed at all, and one problem refuses the whole set.
+        data_root (str): The ``--data-root`` the paths in *service_kwargs* and
+            *buildkit_kwargs* were resolved from, or empty. It tells a tenant directory setup
+            creates under the root apart from a path the operator named, which must exist
+            (:func:`.data_paths.node_anchors`).
         **cluster_kwargs: Cluster-specific options to pass to setup_cluster()
 
     Named parameters rather than ``cluster_kwargs`` entries on purpose: ``cluster_kwargs``
@@ -301,12 +305,12 @@ def setup_server(config_name=None, list_configs=False, force=False,
     and unlike a stored number it cannot go stale.
 
     Returns:
-        dict: ``{"data_node", "data_source", "data_previous", "build_node",
+        dict: ``{"data_node", "data_tenants", "data_source", "data_previous", "build_node",
             "build_source", "build_previous"}`` -- where this deployment's node-local state
             was placed, which rule decided it, and the node it was taken off if this run
             moved it, so the caller can state all three. Values are ``None`` where nothing
             is pinned (a provisioned volume keeps nothing on a node) or where nothing
-            moved. ``"job_node_aliases"`` is the
+            moved. ``"data_tenants"`` lists what the data node holds. ``"job_node_aliases"`` is the
             :class:`.node_placement.AliasChanges` the registry reconcile made.
 
     Raises:
@@ -391,6 +395,19 @@ def setup_server(config_name=None, list_configs=False, force=False,
     from kubernetes import client  # pylint: disable=import-outside-toplevel
     from .node_governor import ensure_cpu_governor  # noqa: PLC0415
 
+    # A live registry Deployment this setup would pin elsewhere is refused before anything
+    # changes: an existing Deployment is kept on re-apply, so its placement cannot move, and
+    # finding that out after a node was labelled and directories made leaves both behind.
+    # The selector is the constant label, so it is known before the node is.
+    from . import store_pod  # pylint: disable=import-outside-toplevel
+    from .node_placement import \
+        DATA_NODE_LABEL as _DATA_LABEL  # pylint: disable=import-outside-toplevel
+    from .node_placement import label_selector  # pylint: disable=import-outside-toplevel
+    wanted_store_selector = dict(control_node_labels or {})
+    if _data_node_tenants(dict(service_kwargs or {})):
+        wanted_store_selector.update(label_selector(_DATA_LABEL))
+    store_pod.refuse_a_pod_on_the_wrong_node(namespace, wanted_store_selector)
+
     # The aliases are checked here, before the first thing setup changes, because a refused
     # alias is an argument error and must not leave a governor, RBAC or half a registry
     # behind it. Only a named alias needs the node list; "no aliases" is checked by nothing.
@@ -400,6 +417,64 @@ def setup_server(config_name=None, list_configs=False, force=False,
             refuse_job_node_aliases  # pylint: disable=import-outside-toplevel
         refuse_job_node_aliases(client.CoreV1Api(), job_node_aliases,
                                 jobs_node_labels or {})
+
+    # Where this deployment's node-local state lives, decided ONCE, here, for every workload
+    # that keeps something on a node -- and recorded as a node label so a later `cleanup` +
+    # `setup` returns to the same machine instead of letting the scheduler choose again. That
+    # re-choice is the bug: the service came up elsewhere with an empty registry, the old
+    # blobs stranded and unreachable, while setup reported success.
+    #
+    # Decided before setup changes anything, and without labelling yet: the storage on the
+    # chosen nodes is checked first, and the label is recorded once the check has passed.
+    from .node_placement import (  # pylint: disable=import-outside-toplevel
+        BUILD_NODE_LABEL, DATA_NODE_LABEL, labeled_nodes, resolve_placement)
+    from .node_placement import CAMPAIGN_NODE_TOLERATIONS  # pylint: disable=import-outside-toplevel
+
+    core = client.CoreV1Api()
+    service_kwargs = dict(service_kwargs or {})
+    buildkit_kwargs = dict(buildkit_kwargs or {})
+    # Node-local unless a StorageClass backs the volume: a nodeSelector on a provisioned
+    # volume is noise at best, and with a zonal disk it is unschedulable. The data node holds
+    # whichever of the workspaces (with the results beside them) and the registry are on a
+    # node directory, so it is resolved when either is; each pod is pinned only for its own.
+    data_tenants = _data_node_tenants(service_kwargs)
+    data_placement = resolve_placement(
+        core, DATA_NODE_LABEL, node_local=bool(data_tenants),
+        requested=data_node, extra_labels=control_node_labels, dry_run=True)
+    service_kwargs["node_selector"] = (
+        data_placement.selector
+        if data_placement and not service_kwargs.get("workspaces_storage_class") else {})
+
+    # The build daemon tolerates the batch taint, so it is eligible on nodes the service is
+    # not -- but with nothing said it goes to the data node rather than to "the other one",
+    # because auto-separating puts a 150 GB cache on whichever node was left over.
+    #
+    # It follows the data node when the operator named one -- `--data-node` moves the whole
+    # of this deployment's on-disk state, cache included, because a cache left behind on the
+    # old node is exactly the stranded-bytes surprise the flag exists to make visible. With
+    # no flag at all it is a default for a cluster that has no build label yet, and nothing
+    # more: feeding it in as `requested` on every run would turn "the operator passed no
+    # flag" into "the operator asked for this node" and quietly drag back a cache someone
+    # put on its own disk on purpose.
+    if not buildkit_node and data_placement is not None \
+            and (data_node or not labeled_nodes(core, BUILD_NODE_LABEL)):
+        buildkit_node = data_placement.node
+        logger.info("build cache follows the data node; pass --buildkit-node to "
+                    "keep it on a different disk")
+    build_placement = resolve_placement(
+        core, BUILD_NODE_LABEL, node_local=not buildkit_kwargs.get("storage_class"),
+        requested=buildkit_node, tolerations=CAMPAIGN_NODE_TOLERATIONS, dry_run=True)
+    buildkit_kwargs["node_selector"] = build_placement.selector if build_placement else {}
+
+    # The storage is checked once the nodes are known and before setup changes anything: a
+    # claim nothing will bind and a directory that is not there both leave a deployment
+    # reporting success with its data somewhere else. So is a purge still emptying the
+    # directories this deployment would use.
+    from .data_purge import refuse_while_purging  # pylint: disable=import-outside-toplevel
+    refuse_while_purging(namespace)
+    _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
+                   data_placement, build_placement, data_root, kube_context=kube_context)
+
 
     # None means "nobody said": on by default, and a cluster that refuses it is warned
     # about rather than failed, so setup stays possible on managed Kubernetes. Naming the
@@ -445,49 +520,13 @@ def setup_server(config_name=None, list_configs=False, force=False,
     alias_changes = apply_job_node_aliases(job_node_aliases, jobs_node_labels or {},
                                            kube_context=kube_context)
 
-    # Where this deployment's node-local state lives, decided ONCE, here, for every workload
-    # that keeps something on a node -- and recorded as a node label so a later `cleanup` +
-    # `setup` returns to the same machine instead of letting the scheduler choose again. That
-    # re-choice is the bug: the service came up elsewhere with an empty registry, the old
-    # blobs stranded and unreachable, while setup reported success.
-    from .node_placement import (  # pylint: disable=import-outside-toplevel
-        BUILD_NODE_LABEL, DATA_NODE_LABEL, labeled_nodes, resolve_placement)
-    from .node_placement import CAMPAIGN_NODE_TOLERATIONS  # pylint: disable=import-outside-toplevel
-
-    core = client.CoreV1Api()
-    service_kwargs = dict(service_kwargs or {})
-    buildkit_kwargs = dict(buildkit_kwargs or {})
-    # Node-local unless a StorageClass backs the volume: a nodeSelector on a provisioned
-    # volume is noise at best, and with a zonal disk it is unschedulable.
-    data_placement = resolve_placement(
-        core, DATA_NODE_LABEL,
-        # The workspaces class decides for the *service* pod, whose results volume follows
-        # it. The `robovast` pod's own placement is decided below and is what the registry
-        # hostPath follows.
-        node_local=not service_kwargs.get("workspaces_storage_class"),
-        requested=data_node, extra_labels=control_node_labels)
-    service_kwargs["node_selector"] = data_placement.selector if data_placement else {}
-
-    # The build daemon tolerates the batch taint, so it is eligible on nodes the service is
-    # not -- but with nothing said it goes to the data node rather than to "the other one",
-    # because auto-separating puts a 150 GB cache on whichever node was left over.
-    #
-    # It follows the data node when the operator named one -- `--data-node` moves the whole
-    # of this deployment's on-disk state, cache included, because a cache left behind on the
-    # old node is exactly the stranded-bytes surprise the flag exists to make visible. With
-    # no flag at all it is a default for a cluster that has no build label yet, and nothing
-    # more: feeding it in as `requested` on every run would turn "the operator passed no
-    # flag" into "the operator asked for this node" and quietly drag back a cache someone
-    # put on its own disk on purpose.
-    if not buildkit_node and data_placement is not None \
-            and (data_node or not labeled_nodes(core, BUILD_NODE_LABEL)):
-        buildkit_node = data_placement.node
-        logger.info("build cache follows the data node; pass --buildkit-node to "
-                    "keep it on a different disk")
-    build_placement = resolve_placement(
-        core, BUILD_NODE_LABEL, node_local=not buildkit_kwargs.get("storage_class"),
-        requested=buildkit_node, tolerations=CAMPAIGN_NODE_TOLERATIONS)
-    buildkit_kwargs["node_selector"] = build_placement.selector if build_placement else {}
+    # The placement decided above is recorded only now, once the storage on it has been
+    # checked: a refused setup leaves no label it did not mean to keep.
+    from .node_placement import ensure_labeled  # pylint: disable=import-outside-toplevel
+    for placement, label in ((data_placement, DATA_NODE_LABEL),
+                             (build_placement, BUILD_NODE_LABEL)):
+        if placement is not None and placement.source != "label":
+            ensure_labeled(core, placement.node, label)
 
     # The `robovast` pod (the registry) is a pod like any other, so it takes the data
     # node's selector -- ANDed with whatever pool the operator's `control.node_labels`
@@ -624,6 +663,7 @@ def setup_server(config_name=None, list_configs=False, force=False,
     warm_family_images(namespace, kube_context, cluster_config=cluster_config)
     return {
         "data_node": data_placement.node if data_placement else None,
+        "data_tenants": data_tenants,
         "data_source": data_placement.source if data_placement else None,
         "data_previous": data_placement.previous if data_placement else None,
         "build_node": build_placement.node if build_placement else None,
@@ -632,6 +672,74 @@ def setup_server(config_name=None, list_configs=False, force=False,
         "job_node_aliases": alias_changes,
     }
 
+
+
+def _data_node_tenants(service_kwargs) -> list:
+    """What this deployment keeps on the data node: the tenants not backed by a class."""
+    tenants = []
+    if not service_kwargs.get("workspaces_storage_class"):
+        tenants += ["workspaces", "results"]
+    if not service_kwargs.get("registry_storage_class"):
+        tenants.append("registry")
+    return tenants
+
+
+def _check_storage(core, namespace, service_kwargs, buildkit_kwargs,
+                   data_placement, build_placement, data_root="", kube_context=None):
+    """Refuse the claims a class cannot bind and the node directories that are not there.
+
+    Claims first, because that check only reads; the node check then creates the tenant
+    directories under a root. A tenant on a class keeps nothing on a node and is not checked
+    there, and a tenant whose pod is not pinned has no node to check on.
+
+    The workspaces a re-run states nothing for are recovered from the live service by
+    :func:`.service_deploy.deploy_service`, so their directory, and the results' beside it,
+    is checked here as it is found: it must exist and must not be a mount point itself.
+    """
+    from kubernetes import client  # pylint: disable=import-outside-toplevel
+
+    from . import data_paths, storage_checks  # pylint: disable=import-outside-toplevel
+    from .buildkitd_deploy import buildkitd_pvc_manifest  # noqa: PLC0415
+    from .registry_deploy import registry_pvc_manifest  # noqa: PLC0415
+    from .service_deploy import (  # pylint: disable=import-outside-toplevel
+        results_pvc_manifest, workspaces_pvc_manifest)
+
+    workspaces_class = service_kwargs.get("workspaces_storage_class", "")
+    registry_class = service_kwargs.get("registry_storage_class", "")
+    buildkit_class = buildkit_kwargs.get("storage_class", "")
+    claims = [c for c in (
+        workspaces_pvc_manifest(namespace, workspaces_class),
+        results_pvc_manifest(namespace, workspaces_class,
+                             service_kwargs.get("results_storage_size", "")),
+        registry_pvc_manifest(namespace, registry_class),
+        buildkitd_pvc_manifest(namespace, buildkit_class,
+                               buildkit_kwargs.get("storage_size", "")),
+    ) if c]
+    if claims:
+        storage_checks.refuse_unbindable_claims(core, client.StorageV1Api(), namespace, claims)
+
+    workspaces = "" if workspaces_class else service_kwargs.get("workspaces_storage_path", "")
+    data = {"workspaces": workspaces,
+            "results": (data_paths.derive_sibling(workspaces, "workspaces", "results")
+                        if workspaces else ""),
+            "registry": "" if registry_class else service_kwargs.get("registry_storage_path", "")}
+    build = {"buildkit": "" if buildkit_class else buildkit_kwargs.get("storage_path", "")}
+    recovered = []
+    if not workspaces_class and not workspaces:
+        from .service_deploy import \
+            service_storage_from_cluster  # pylint: disable=import-outside-toplevel
+        recovered = storage_checks.found_anchors(
+            service_storage_from_cluster(namespace, kube_context))
+    for placement, anchors, flag in (
+            (data_placement, data_paths.node_anchors(data, data_root=data_root) + recovered,
+             "--data-node"),
+            (build_placement, data_paths.node_anchors(build, data_root=data_root),
+             "--buildkit-node")):
+        if not anchors or placement is None:
+            continue
+        for note in storage_checks.check_node_anchors(core, namespace, placement.node,
+                                                      anchors, node_flag=flag):
+            logger.warning("%s", note)
 
 
 def _data_node_selector(core):
