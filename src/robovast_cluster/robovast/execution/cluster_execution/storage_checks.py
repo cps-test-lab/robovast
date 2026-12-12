@@ -154,17 +154,18 @@ def found_anchors(settings) -> list:
     """The anchors for the node directories a live deployment mounts, as they are found.
 
     *settings* is what the recovery readers return (``workspaces_storage_path``,
-    ``storage_path`` of the build daemon); the results are beside the workspaces. A directory
-    found is checked as a named one: it must exist and must not be a mount point itself. A
-    default directory is not checked; the kubelet creates it.
+    ``storage_path`` of the build daemon); the results are beside the workspaces. The rule is
+    setup's (:func:`data_paths.node_anchors`), so an upgrade accepts what setup accepted: a
+    directory found is checked as a named one -- it must exist and must not be a mount point
+    itself -- but the results, which follow the workspaces and are never named, are checked
+    through their parent. A default directory is not checked; the kubelet creates it.
     """
     workspaces = settings.get("workspaces_storage_path", "")
-    found = {"workspaces": workspaces,
-             "results": (data_paths.derive_sibling(workspaces, "workspaces", "results")
-                         if workspaces else ""),
-             "buildkit": settings.get("storage_path", "")}
-    return [data_paths.Anchor(tenant, path.rstrip("/")) for tenant, path in found.items()
-            if path and data_paths.host_path_type(path) == "Directory"]
+    return data_paths.node_anchors({
+        "workspaces": workspaces,
+        "results": (data_paths.derive_sibling(workspaces, "workspaces", "results")
+                    if workspaces else ""),
+        "buildkit": settings.get("storage_path", "")})
 
 
 def check_found_storage(namespace, kube_context=None) -> None:

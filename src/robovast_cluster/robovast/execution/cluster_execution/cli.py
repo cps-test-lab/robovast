@@ -1187,6 +1187,11 @@ def upgrade(namespace, kube_context, timeout, no_restart, yes, results_storage_s
             # so a script that did not pass --yes fails loudly instead of rolling over a
             # campaign nobody was watching.
             click.confirm("  roll anyway?", abort=True)
+        # The directories the re-rendered pods will mount, as the live ones mount them,
+        # checked on their nodes before anything below changes the deployment.
+        from .storage_checks import \
+            check_found_storage  # pylint: disable=import-outside-toplevel
+        check_found_storage(namespace, kube_context)
         # Recovered (or minted, on a deployment that has none yet) exactly as `cluster setup`
         # does, and for the same reason: the push Secret is rendered from host AND password
         # and replaced on conflict, so upgrading with the host alone rewrites it without the
@@ -1196,11 +1201,6 @@ def upgrade(namespace, kube_context, timeout, no_restart, yes, results_storage_s
         # `ensure_registry_htpasswd` is also what keeps the two halves in step: it reads the
         # password back from this same Secret, so it cannot recover one after an upgrade has
         # dropped it.
-        # The directories the re-rendered pods will mount, as the live ones mount them,
-        # checked on their nodes before anything below changes the deployment.
-        from .storage_checks import \
-            check_found_storage  # pylint: disable=import-outside-toplevel
-        check_found_storage(namespace, kube_context)
         registry_password = ensure_registry_htpasswd(namespace, kube_context, ingress_host)
         # The pool the environment states, `{}` included: like the aliases, a `.env` entry is
         # the standing statement, so an upgrade applies it whole.

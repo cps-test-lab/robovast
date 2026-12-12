@@ -921,3 +921,19 @@ def test_a_finished_purge_does_not_hold_setup(real_placement, monkeypatch):
     _setup_with_root("/srv/data")
 
     real_placement.setup_cluster.assert_called_once()
+
+
+def test_an_upgrade_accepts_a_results_directory_that_is_a_mount_point(monkeypatch):
+    """The results follow the workspaces and are never named, so setup checks them through
+    their parent; an upgrade holds them to the same rule rather than refusing what setup
+    accepted."""
+    from robovast.execution.cluster_execution import storage_checks
+
+    cluster = _Cluster(mount_roots={"/srv/data/workspaces": "/workspaces",
+                                    "/srv/data": "/data",
+                                    "/srv/data/results": "/"})
+    cluster.service_path = "/srv/data/workspaces"
+    cluster.nodes["node-b"][_data_label()] = "true"
+    _wire(monkeypatch, cluster)
+
+    storage_checks.check_found_storage("default")

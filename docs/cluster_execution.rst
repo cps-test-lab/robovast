@@ -532,9 +532,22 @@ directory of the system disk has no disk to wait for and is not protected.
 
 A re-run of ``setup`` that states no path for the workspaces, and every ``vast service
 upgrade``, check the directories they recover from the live deployment the same way, on the
-node their placement label names, before they change anything: the workspaces and the
-results beside them, and for an upgrade the build cache too. A directory that is gone, or that
-is itself a mount point, is refused as above.
+node their placement label names: the workspaces and the results beside them, and for an
+upgrade the build cache too. Setup checks them before it changes anything. An upgrade checks
+them before it replaces the pods; the RBAC, node labels and ingress route it reconciles first
+are picked up by the running pod and mount nothing, and ``--no-restart`` stops before the
+check. A recovered workspaces or build cache directory that is gone, or that is itself a mount
+point, is refused as above; the results beside the workspaces are checked through their
+parent, as setup checks them. A deployment whose ``--workspaces-path`` or ``--buildkit-path``
+names a mount point itself therefore fails ``vast service upgrade`` until its data is moved
+into a directory inside the disk.
+
+The check reads the root field of the node's mount table: ``/`` is a filesystem of its own,
+anything else a directory of a larger one. A btrfs subvolume, or a bind mount of a directory,
+is mounted with a root other than ``/``, so the check takes it for a directory: as a
+``--data-root`` it is refused although it is a mount of its own (name each directory with its
+``--*-path`` instead), and named itself by a ``--*-path`` it is not refused as a mount point.
+For such a mount, name a directory inside it, as for any other disk.
 
 ``setup`` also waits for a purge to finish. A ``vast cluster cleanup --delete-data`` whose disk
 was not mounted leaves its purge Job behind, and that Job empties the directories once it can

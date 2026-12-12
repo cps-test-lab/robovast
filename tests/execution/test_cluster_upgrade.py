@@ -354,28 +354,20 @@ def test_an_explicit_ingress_host_still_wins(monkeypatch):
     assert deploy.call_args.kwargs.get("registry_host") == "given.example.org"
 
 
-def test_upgrade_reconciles_the_controller_rbac(monkeypatch):
-    """`upgrade` is the command operators use to move versions, and the RBAC a deployed
-    backend needs is coupled to what that version does. It is also the half of an upgrade
-    the RUNNING pod picks up with no roll, which is what makes `--no-restart` possible --
-    so skipping it would leave a service missing a permission it never regains without a
-    full redeploy. Reached through the command that looks safe, which makes it worth a test.
-
-    Nothing cluster-scoped is reconciled here.
-    """
+def _stub_an_upgrade(monkeypatch):
+    """Every call an upgrade makes to the API server, stubbed; returns the RBAC and
+    deploy mocks."""
     from unittest import mock
 
-    from click.testing import CliRunner
-
-    from robovast.execution.cluster_execution import cli as cluster_cli
     from robovast.execution.cluster_execution import cluster_setup
 
     apply_rbac = mock.Mock()
+    deploy = mock.Mock()
     monkeypatch.setattr(cluster_setup, "apply_controller_rbac", apply_rbac)
     monkeypatch.setattr(service_deploy, "read_service_config_from_cluster",
                         lambda *a, **k: ("rke2", {"namespace": "default"}))
     monkeypatch.setattr(service_deploy, "published_url", lambda *a, **k: "")
-    monkeypatch.setattr(service_deploy, "deploy_service", mock.Mock())
+    monkeypatch.setattr(service_deploy, "deploy_service", deploy)
     monkeypatch.setattr(buildkitd_deploy, "apply_buildkitd", mock.Mock())
     # The governor DaemonSet is reconciled on EVERY setup -- installed when asked
     # for and removed when not, so omitting the flag clears a previous one. An
@@ -420,27 +412,52 @@ def test_upgrade_reconciles_the_controller_rbac(monkeypatch):
     # live pod, so an unstubbed call reaches a real API server.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
-    # Setup checks the live registry Deployment before it changes anything.
-    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
-                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
-    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
-    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
-                        "refuse_while_purging", lambda *a, **k: None)
-    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
-                        "check_found_storage", lambda *a, **k: None)
-    # The placement is recorded as a label once the storage on it has been checked.
-    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
-                        "ensure_labeled", lambda *a, **k: [])
-    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
-                        "service_storage_from_cluster", lambda *a, **k: {})
     from robovast.execution.cluster_execution import node_placement
     monkeypatch.setattr(node_placement, "apply_node_id_labels", mock.Mock(return_value={}))
+    return apply_rbac, deploy
+
+
+def test_upgrade_reconciles_the_controller_rbac(monkeypatch):
+    """`upgrade` is the command operators use to move versions, and the RBAC a deployed
+    backend needs is coupled to what that version does. It is also the half of an upgrade
+    the RUNNING pod picks up with no roll, which is what makes `--no-restart` possible --
+    so skipping it would leave a service missing a permission it never regains without a
+    full redeploy. Reached through the command that looks safe, which makes it worth a test.
+
+    Nothing cluster-scoped is reconciled here.
+    """
+    from click.testing import CliRunner
+
+    from robovast.execution.cluster_execution import cli as cluster_cli
+
+    apply_rbac, _ = _stub_an_upgrade(monkeypatch)
 
     result = CliRunner().invoke(cluster_cli.upgrade, ["-n", "default"])
 
     assert result.exit_code == 0, result.output
     assert apply_rbac.called, "upgrade left the controller RBAC unreconciled"
     assert apply_rbac.call_args.kwargs["namespace"] == "default"
+
+
+def test_an_upgrade_stops_at_storage_that_is_not_there(monkeypatch):
+    """The pods it re-renders mount the directories the live ones mount; one that is gone
+    from its node fails the upgrade before the deployment is replaced."""
+    from click.testing import CliRunner
+
+    from robovast.execution.cluster_execution import cli as cluster_cli
+
+    _, deploy = _stub_an_upgrade(monkeypatch)
+
+    def missing(*a, **k):
+        raise RuntimeError("the workspaces directory is not on its node")
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", missing)
+
+    result = CliRunner().invoke(cluster_cli.upgrade, ["-n", "default"])
+
+    assert result.exit_code != 0
+    assert "workspaces directory is not on its node" in str(result.exception) + result.output
+    assert not deploy.called, "upgrade replaced the deployment over missing storage"
 
 
 def test_upgrade_reconciles_a_tailnet_node_that_already_exists(monkeypatch):
@@ -565,19 +582,6 @@ def test_an_upgrade_declares_the_origin_it_read_from_the_ingress(monkeypatch):
     monkeypatch.setattr(service_deploy, "reconcile_registry_ingress_path", lambda **k: False)
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
-    # Setup checks the live registry Deployment before it changes anything.
-    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
-                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
-    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
-    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
-                        "refuse_while_purging", lambda *a, **k: None)
-    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
-                        "check_found_storage", lambda *a, **k: None)
-    # The placement is recorded as a label once the storage on it has been checked.
-    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
-                        "ensure_labeled", lambda *a, **k: [])
-    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
-                        "service_storage_from_cluster", lambda *a, **k: {})
     from robovast.execution.cluster_execution import node_placement
     monkeypatch.setattr(node_placement, "apply_node_id_labels", mock.Mock(return_value={}))
 
