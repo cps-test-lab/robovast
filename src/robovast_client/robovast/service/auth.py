@@ -44,6 +44,9 @@ caller's *reach* can differ without touching a route. Two reaches exist:
   holding the secret verifies it, a restart forgets nothing, and a scope stops mattering
   the moment nothing answers for it.
 
+A **one-time upload grant** is not a reach but a credential of its own: its token, in the
+``PUT`` that redeems it (:func:`redeems_a_grant`), is what authorizes that one write.
+
 Swapping the shared secret for a real identity provider later replaces one function
 instead of touching every route. ``oauth2-proxy`` in front of the Ingress would set
 ``X-Forwarded-Email``; that is a new branch here and nothing else.
@@ -101,6 +104,34 @@ def _public_paths() -> frozenset[str]:
 
 #: Resolved once: the route table is a module-level constant, not runtime state.
 PUBLIC_PATHS = _public_paths()
+
+
+def _grant_prefixes() -> tuple[str, ...]:
+    """The routes that redeem a one-time upload grant, each up to its ``{token}``."""
+    from robovast.service.interface import Routes
+    return tuple(route.removesuffix("{token}")
+                 for route in (Routes.UPLOAD, Routes.CAMPAIGN_ARCHIVE_UPLOAD))
+
+
+GRANT_PREFIXES = _grant_prefixes()
+
+
+def redeems_a_grant(method: str, path: str) -> bool:
+    """Whether the request is the ``PUT`` that redeems a one-time upload grant.
+
+    The grant is issued to an authenticated caller and is itself the credential: a random
+    token too long to guess, valid for one ``PUT`` of one file within its lifetime, which
+    the route refuses when it is unknown, spent or expired. Its URL is handed to whatever
+    moves the bytes (``curl``, a browser upload), which need not hold the shared secret.
+    Only that one method on that one path segment passes; issuing a grant stays gated.
+    """
+    if method != "PUT":
+        return False
+    for prefix in GRANT_PREFIXES:
+        if path.startswith(prefix):
+            token = path[len(prefix):]
+            return bool(token) and "/" not in token
+    return False
 
 
 @dataclass(frozen=True)
@@ -302,7 +333,7 @@ class AuthMiddleware:
             return
 
         path = scope.get("path", "")
-        if path in PUBLIC_PATHS:
+        if path in PUBLIC_PATHS or redeems_a_grant(scope.get("method", ""), path):
             await self.app(scope, receive, send)
             return
 
