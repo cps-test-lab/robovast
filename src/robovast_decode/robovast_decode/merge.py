@@ -45,6 +45,7 @@ import yaml
 from .decode import segments
 from .definitions import SIDECAR_NAME, TypeCatalog
 from .framing import McapTail, Message, Schema
+from .recording_topics import WALL_EPOCH_FLOOR_S
 
 BAG_METADATA = "metadata.yaml"
 _TF = "tf2_msgs/msg/TFMessage"
@@ -81,6 +82,10 @@ def _pairs(catalog: TypeCatalog, data: bytes) -> set:
     return {(t.header.frame_id, t.child_frame_id) for t in msg.transforms}
 
 
+class WallClockBag(ValueError):
+    """A live bag that logs wall time, merged without the run's clock."""
+
+
 def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
                custom_data: Optional[Dict[str, str]] = None, clock=None) -> dict:
     """Write the merged bag into the new directory *out_dir*; ``{topic: messages}`` written.
@@ -88,12 +93,18 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
     *clock* is the live bag's (:class:`~robovast_decode.recording_topics.BagClock`): the
     rebuilt bag logs the simulator's stamps, and a live bag recorded on wall time logs the
     recorder's wall clock, so the rebuilt messages are put on the live bag's clock before the
-    two are merged. Without one the two are taken to log one clock.
+    two are merged. Without one, a live bag on sim time is merged as it is and one on wall time
+    is refused (:class:`WallClockBag`): its messages and the rebuilt ones share no clock.
     """
     from mcap.writer import CompressionType, Writer  # pylint: disable=import-outside-toplevel
 
     if os.path.exists(out_dir) and os.listdir(out_dir):
         raise FileExistsError(f"{out_dir} exists and is not empty")
+    if clock is None:
+        first = next(_messages(live_dir, 1), None)
+        if first is not None and first[0] / 1e9 >= WALL_EPOCH_FLOOR_S:
+            raise WallClockBag(f"the live bag {live_dir} logs wall time and the simulator's part "
+                               "sim time, and no clock was given to put one on the other")
     os.makedirs(out_dir, exist_ok=True)
     to_bag = None if clock is None or clock.sim else clock.to_bag
     catalog = TypeCatalog()
@@ -234,4 +245,4 @@ def simulator_part(record: dict, given_as: Dict[str, str]) -> Dict[str, str]:
     return out
 
 
-__all__ = ["merge_bags", "simulator_part"]
+__all__ = ["WallClockBag", "merge_bags", "simulator_part"]

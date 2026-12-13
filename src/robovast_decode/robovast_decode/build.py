@@ -254,15 +254,22 @@ def run_clock(run: Run, roqsim_dir: str) -> Optional[BagClock]:
     live = scenario_recording(run)
     if live is None:
         return None
-    info = bag_information(live)
+    return bag_clock(live, roqsim_dir)
+
+
+def bag_clock(live_dir: str, roqsim_dir: str) -> BagClock:
+    """The clock of the live bag at *live_dir* against the simulator's, whose recording is
+    *roqsim_dir* (:class:`BagClock`); a :class:`HandlerError` while the bag is still open, its
+    span not known yet."""
+    info = bag_information(live_dir)
     if info is None:
-        raise HandlerError(f"the run's bag {os.path.basename(live)} is not closed (no "
-                           f"{BAG_METADATA}), so the span the simulator's topics are cut to is "
-                           "not known yet")
-    return BagClock(info, pairs=lambda: _recording_clock(roqsim_dir))
+        raise HandlerError(f"the run's bag {os.path.basename(os.path.normpath(live_dir))} is not "
+                           f"closed (no {BAG_METADATA}), so the span the simulator's topics are "
+                           "cut to is not known yet")
+    return BagClock(info, pairs=lambda: recording_clock(roqsim_dir))
 
 
-def _recording_clock(roqsim_dir: str) -> list:
+def recording_clock(roqsim_dir: str) -> list:
     """``[(wall, sim), ...]`` of roqsim's recording, from its ``clock`` channel."""
     pairs = []
     for path in segments(roqsim_dir):
@@ -823,8 +830,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
 
 
 __all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "RECORDING_TABLE",
-           "Run", "available_tables", "bag_information", "build",
-           "derived_sources", "find_runs", "recorded_topics", "recording_closed", "run_clock",
-           "topics_of",
+           "Run", "available_tables", "bag_clock", "bag_information", "build",
+           "derived_sources", "find_runs", "recorded_topics", "recording_clock",
+           "recording_closed", "run_clock", "topics_of",
            "recordings_closed",
            "roqsim_recording", "scenario_recording", "settled", "source_size"]

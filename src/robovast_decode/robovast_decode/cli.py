@@ -117,7 +117,8 @@ def main(argv=None) -> int:
 
 
 def _merge(args) -> int:
-    from .merge import merge_bags, simulator_part  # pylint: disable=import-outside-toplevel
+    # pylint: disable=import-outside-toplevel
+    from .merge import WallClockBag, merge_bags, simulator_part
     custom = None
     if args.record:
         with open(args.record, encoding="utf-8") as fh:
@@ -131,13 +132,15 @@ def _merge(args) -> int:
         custom = simulator_part(record, given_as)
     clock = None
     if args.recording:
-        # pylint: disable=import-outside-toplevel
-        from .build import _recording_clock, bag_information
-        from .recording_topics import BagClock
-        clock = BagClock(bag_information(args.live_dir) or {},
-                         pairs=lambda: _recording_clock(args.recording))
-    counts = merge_bags(args.live_dir, args.rebuilt_dir, args.out_dir, custom_data=custom,
-                        clock=clock)
+        from .build import bag_clock  # pylint: disable=import-outside-toplevel
+        clock = bag_clock(args.live_dir, args.recording)
+    try:
+        counts = merge_bags(args.live_dir, args.rebuilt_dir, args.out_dir, custom_data=custom,
+                            clock=clock)
+    except WallClockBag as exc:
+        print(f"robovast-decode merge: {exc}; give the run's recording with --recording",
+              file=sys.stderr)
+        return 2
     print(json.dumps({"topics": counts, "custom_data": custom or {}}))
     return 0
 

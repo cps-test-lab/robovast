@@ -168,10 +168,9 @@ def test_a_merge_never_writes_over_a_bag(tmp_path):
 def test_on_a_bag_recorded_on_wall_time_the_simulators_part_is_put_on_its_clock(tmp_path):
     """The rebuilt part logs sim time, a wall-time live bag the recorder's clock: merged on one
     clock, every message's log time and the bag's span are the live bag's."""
-    from robovast_decode.build import _recording_clock, bag_information
-    from robovast_decode.recording_topics import BagClock
+    from robovast_decode.build import bag_clock
     live = FIXTURE / "rosbag2_live_wall"
-    clock = BagClock(bag_information(str(live)), pairs=lambda: _recording_clock(str(FIXTURE)))
+    clock = bag_clock(str(live), str(FIXTURE))
     rebuilt = tmp_path / "rebuilt"
     rebuilt.mkdir()
     for path in (FIXTURE / "rosbag2_all").iterdir():
@@ -188,3 +187,14 @@ def test_on_a_bag_recorded_on_wall_time_the_simulators_part_is_put_on_its_clock(
     assert info["starting_time"]["nanoseconds_since_epoch"] == min(times)
     assert info["duration"]["nanoseconds"] == max(times) - min(times)
     assert {topic for _, topic, _ in merged} >= {"/odom", "/scan", "/tf", "/clock"}
+
+
+def test_a_wall_time_live_bag_without_the_runs_recording_is_refused_by_name(tmp_path, capsys):
+    """Merged as it is, the wall-time live bag and the sim-time part would interleave as if on
+    one clock; the merge says what it lacks and writes nothing."""
+    out = tmp_path / "merged"
+    assert main(["merge", str(FIXTURE / "rosbag2_live_wall"), str(FIXTURE / "rosbag2_all"),
+                 str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "wall time" in err and "--recording" in err
+    assert not any(out.glob("*.mcap"))

@@ -336,9 +336,8 @@ def finish(sim: str, live: str, whole: str, recording_config: str, recording: st
     in its result, and the part goes on."""
     import yaml  # noqa: PLC0415
 
-    from robovast_decode.build import _recording_clock, bag_information  # noqa: PLC0415
+    from robovast_decode.build import bag_clock  # noqa: PLC0415
     from robovast_decode.merge import merge_bags, simulator_part  # noqa: PLC0415
-    from robovast_decode.recording_topics import BagClock  # noqa: PLC0415
     result: dict = {"written": False}
     try:
         status = int(Path(sim + ".status").read_text().strip() or "1")
@@ -365,7 +364,7 @@ def finish(sim: str, live: str, whole: str, recording_config: str, recording: st
                 doc = yaml.safe_load(fh) or {}
             given_as = {row["topic"]: row.get("given_as", "on_demand")
                         for row in (doc.get("ros2") or {}).get("left_out") or []}
-        clock = BagClock(bag_information(live) or {}, pairs=lambda: _recording_clock(recording))
+        clock = bag_clock(live, recording)
         result["topics"] = merge_bags(live, sim, os.path.join(whole, "rosbag2"),
                                       custom_data=simulator_part(record, given_as), clock=clock)
         result["gl"] = record.get("gl")
