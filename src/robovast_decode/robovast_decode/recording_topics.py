@@ -169,9 +169,10 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
 
     *clock* is the live bag's (:class:`BagClock`): no message outside its span is given, and
     each is given at the bag's log time of its stamp, so its rows share the time base of the
-    stack's rows of the run. Without one every message is given, at its stamp. A topic the converter refuses (the recording kept too few of its values, a type
-    it cannot write) fails the handlers that read it, naming why; a missing
-    ``roqsim_ros_messages`` fails every handler.
+    stack's rows of the run. Without one every message is given, at its stamp. A topic the
+    converter refuses (the recording kept too few of its values, a type it cannot write) fails
+    the handlers that read it, naming why; a missing ``roqsim_ros_messages`` fails every
+    handler.
     """
     handlers = list(handlers)
     report = BagReport(bag_dir)
