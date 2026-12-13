@@ -1422,14 +1422,15 @@ tar for what it needs, one ``PUT`` of a tar for what it made. Both stream (a fet
 
 **A delivery sends only what the target does not hold.** Before its ``PUT`` the sender
 (``deliver.py``) posts the path and size of every regular file of its tree to the same
-route. It reaches a pod as a file, the way the file agent does: every campaign ships it in
-its ``_transient/``, from where a scenario pod's inputs bring it to ``/config`` and a
-table-build Job's staged records bring it beside the part; an aux pod, whose token reaches
-only its staged slot, has it staged in the slot beside its workspaces. A campaign whose
-``_transient/`` lacks it was composed by an earlier release: building its tables on the
-cluster is refused, naming the campaign, which has to be run again. The data plane answers, for each
-file whose copy is no longer than the sender's, the copy's size and the SHA-256 of its bytes,
-read from the copy; the sender hashes as many of its own bytes and sends:
+route. A scenario pod receives it as a file, the way it receives the file agent: every
+campaign ships it in its ``_transient/``, from where the pod's inputs bring it to
+``/config``. An aux pod, whose token reaches only its staged slot, has it staged in the slot
+beside its workspaces. A table-build Job runs it from the controller image it builds on,
+which carries robovast, so the tables of any campaign build whatever release composed it.
+
+The data plane answers, for each file whose copy is no longer than the sender's, the copy's
+size and the SHA-256 of its bytes, read from the copy; the sender hashes as many of its own
+bytes and sends:
 
 * nothing of a file the campaign holds byte for byte;
 * the missing tail of a file the campaign holds a prefix of, as a ``ROBOVAST.offset`` member;
@@ -1440,6 +1441,11 @@ restarted agent, a resync, a file rewritten or truncated after its last range, a
 retried after a failed attempt all end with the campaign's copy equal to the pod's tree. A
 check that cannot be made -- the request fails, the answer is malformed, a copy cannot be
 read -- sends the file whole and says so in the uploader's log; it costs bytes, never a file.
+The sender also reads the data plane's answer to its ``PUT``: an answer naming a ``resync``
+-- a tail the data plane did not take, because its copy moved between the check and the
+``PUT`` -- or no answer at all fails the attempt, and the next one checks again. The uploader
+retries on its usual schedule, and on its termination path makes a second attempt at once,
+since the file agent drains on the same signal; a delivery that stays short is a failed Job.
 
 The data plane compares every whole member with its copy as the member streams in, before
 it writes anything, so the same rule serves every whole member, whether its sender asked

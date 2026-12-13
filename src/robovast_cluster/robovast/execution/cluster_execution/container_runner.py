@@ -953,7 +953,7 @@ class ClusterContainerRunner:
         sender_dir = str(self._sender_dir)
         fetch = pod_access.fetch_command(self._route, sender_dir,
                                          f"path={quote(SENDER_DIR, safe='')}")
-        deliver = pod_access.deliver_command(os.path.join(sender_dir, DELIVER_SCRIPT),
+        deliver = pod_access.deliver_command(["python3", os.path.join(sender_dir, DELIVER_SCRIPT)],
                                              self.workspace, self._route, keep_name=True)
         self._transfer(f"{fetch} && {deliver}")
 

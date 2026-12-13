@@ -15,11 +15,8 @@ import shutil
 import tarfile
 import types
 
-from importlib.resources import files
-
 import pytest
 
-from robovast.common.execution import DELIVER_SCRIPT
 from robovast.execution import campaign_archive
 from robovast.execution.cluster_execution.table_jobs import (TablePods, job_name,
                                                               recorded_sizing)
@@ -90,12 +87,7 @@ class _Cluster:
 
 @pytest.fixture
 def campaign(tmp_path):
-    root = nav_campaign(tmp_path / "service" / "nav-2026-01-01-00000000", runs=RUNS)
-    # What every campaign this release composes ships, and its parts deliver with.
-    (root / "_transient").mkdir(exist_ok=True)
-    shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
-                 root / "_transient" / DELIVER_SCRIPT)
-    return root
+    return nav_campaign(tmp_path / "service" / "nav-2026-01-01-00000000", runs=RUNS)
 
 
 def _pods(campaign, cluster, monkeypatch, runs_per_part, cpu=3.0):
@@ -119,26 +111,14 @@ def _reference(campaign, tmp_path):
     return Campaign(str(whole), workers=1).sql(QUERY).to_dict("records")
 
 
-def test_a_campaign_composed_by_an_earlier_release_is_refused_before_any_job(
-        campaign, tmp_path, monkeypatch):
-    """Its _transient/ lacks the sender the parts deliver with: every part would fail its
-    delivery, so the build is refused, naming the campaign, and no Job is made."""
-    (campaign / "_transient" / DELIVER_SCRIPT).unlink()
-    cluster = _Cluster(campaign, tmp_path)
-    with pytest.raises(RuntimeError, match=f"campaign {campaign.name} was composed by an "
-                                           "earlier release.*run the campaign again"):
-        _pods(campaign, cluster, monkeypatch, runs_per_part=3).run(None)
-    assert cluster.manifests == []
-
-
-def test_a_part_delivers_with_the_sender_its_stage_brought(campaign, tmp_path, monkeypatch):
+def test_a_part_delivers_with_the_sender_of_its_image(campaign, tmp_path, monkeypatch):
+    """The build runs the controller image, which carries the sender: nothing of it is
+    needed from the campaign, whichever release composed it."""
     cluster = _Cluster(campaign, tmp_path)
     _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(None)
     build = cluster.manifests[0]["spec"]["template"]["spec"]["containers"][0]["command"][2]
-    assert f"&& python3 /work/{campaign.name}/_transient/{DELIVER_SCRIPT} /work/out " in build
-    name = cluster.manifests[0]["metadata"]["name"]
-    staged = tmp_path / "pods" / name / campaign.name / "_transient" / DELIVER_SCRIPT
-    assert staged.read_bytes() == (campaign / "_transient" / DELIVER_SCRIPT).read_bytes()
+    assert "&& python3 -m robovast.execution.data.deliver /work/out " in build
+    assert "| python3 -m robovast.execution.data.deliver --check-reply" in build
 
 
 def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(

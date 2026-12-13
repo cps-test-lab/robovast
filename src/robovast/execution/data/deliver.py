@@ -20,10 +20,10 @@
 Every pod that delivers a tree -- a scenario pod's uploader, a table-build Job, an aux pod's
 transfer container -- runs this file, as the command
 ``robovast.execution.cluster_execution.pod_access.deliver_command`` renders, and pipes its
-stdout into ``curl -X PUT``. It reaches the pod as a file, as the file agent does: shipped in
-the campaign's ``_transient/`` and fetched with the pod's inputs (``/config`` in a scenario
-pod, the staged records of a table part), or staged in an aux pod's slot. It asks before it
-sends:
+stdout into ``curl -X PUT``. A scenario pod receives it as a file, as it does the file
+agent: shipped in the campaign's ``_transient/`` and fetched with the pod's inputs into
+``/config``. An aux pod has it staged in its slot; a table-build Job runs it as a module of
+the controller image it builds on. It asks before it sends:
 
 1. ``POST <route>`` with the path and size of every regular file of the tree. The data plane
    answers, for the files whose copy a sender can build on, the copy's size and the SHA-256
@@ -34,6 +34,11 @@ sends:
    **whole**.
 3. The tar on stdout: every directory and symlink (a header each), the rest of each prefix,
    and each whole file.
+4. With ``--check-reply``, the data plane's answer to the ``PUT``, read from stdin: a
+   delivery is done only when the answer is one and names no ``resync`` -- a range the
+   data plane did not take, because its copy moved between the check and the ``PUT``.
+   Anything else fails, so the delivery is made again, checked again, and sends the right
+   tail or the file whole.
 
 A file the answer does not name is sent whole, and so is every file when the check cannot
 be made -- the request failed, or the answer is not one -- which is said on stderr. What
@@ -278,7 +283,39 @@ def summary(counts: dict) -> str:
             f"{tail[0]} extended ({tail[1]} bytes sent), {whole[0]} whole ({whole[1]} bytes sent)")
 
 
+def check_reply(text: str) -> int:
+    """``0`` when *text* is the data plane's answer to a ``PUT`` naming no resync, else ``1``.
+
+    A resync is a range the data plane did not append, because its copy no longer ends
+    where the check found it: the file is short there, and only another delivery repairs
+    it. An answer that is not one -- empty, because the ``PUT`` failed, or not JSON -- is a
+    delivery not known to have landed. Both fail, saying why.
+    """
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict) or not isinstance(reply.get("resync", []), list):
+        log("ERROR: no answer from the data plane to the delivery")
+        return 1
+    refused = reply.get("refused") or []
+    if refused:
+        log(f"the data plane refused: {', '.join(map(str, refused[:5]))}")
+    resync = reply.get("resync") or []
+    if resync:
+        log(f"ERROR: the data plane's copy moved during the delivery of "
+            f"{', '.join(map(str, resync[:5]))}; delivering again")
+        return 1
+    log(f"delivered: {reply.get('files', 0)} file(s) written, "
+        f"{reply.get('held_files', 0)} already held")
+    return 0
+
+
 def main(argv=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv == ["--check-reply"]:
+        return check_reply(sys.stdin.read())
     parser = argparse.ArgumentParser(
         description="Write a tar of what the data plane does not hold of a tree to stdout.")
     parser.add_argument("src", help="the tree to deliver")

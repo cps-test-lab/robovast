@@ -1831,9 +1831,8 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
     agent_src = str(files('robovast.execution.data').joinpath(FILE_AGENT_SCRIPT))
     shutil.copy2(agent_src, os.path.join(campaign_transient_dir, FILE_AGENT_SCRIPT))
 
-    # The sender of every delivery a pod makes (see its module docstring): mounted at
-    # /config like the agent, from where the pod's uploader runs it, and staged with the
-    # campaign's inputs for every other pod that delivers into the campaign.
+    # The sender of a scenario pod's delivery (see its module docstring): mounted at
+    # /config like the agent, from where the pod's uploader runs it.
     deliver_src = str(files('robovast.execution.data').joinpath(DELIVER_SCRIPT))
     shutil.copy2(deliver_src, os.path.join(campaign_transient_dir, DELIVER_SCRIPT))
 

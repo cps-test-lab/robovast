@@ -55,7 +55,6 @@ import shlex
 import uuid
 from typing import Callable, Iterable, List, Optional
 
-from robovast.common.execution import DELIVER_SCRIPT
 from robovast.results_processing.table_parts import (Part, clear_parts, merge_parts, pack_units,
                                                      plan_units, write_part)
 
@@ -66,6 +65,9 @@ from .pod_access import campaign_pod_env, deliver_command, fetch_command
 from .shrinking_jobs import Item, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
+
+#: The sender a part delivers with, run from the controller image the part builds on.
+DELIVER_MODULE = "robovast.execution.data.deliver"
 
 #: The jobgroup label of a table-building Job.
 TABLES_JOBGROUP = "table-build"
@@ -178,10 +180,10 @@ class TablePods:
              f"{WORK_DIR}/{self.campaign_id}", "--part", part.name, "--generation", str(level),
              "--workers", str(workers), "--out", f"{WORK_DIR}/out"]
             + [a for t in (tables or []) for a in ("--table", t)]))
-        # The sender arrives with the part's records: the stage keeps the campaign's
-        # _transient/, where every campaign ships it.
-        deliver = deliver_command(f"{WORK_DIR}/{self.campaign_id}/_transient/{DELIVER_SCRIPT}",
-                                  f"{WORK_DIR}/out", f"/campaigns/{self.campaign_id}/outputs")
+        # The build container runs the controller image, which carries robovast and so the
+        # sender of the service that made this Job, whatever release composed the campaign.
+        deliver = deliver_command(["python3", "-m", DELIVER_MODULE], f"{WORK_DIR}/out",
+                                  f"/campaigns/{self.campaign_id}/outputs")
         resources = {"requests": {"cpu": str(cpu), "memory": str(memory),
                                   "ephemeral-storage": str(ephemeral)},
                      "limits": {"cpu": str(cpu), "memory": str(memory)}}
@@ -228,19 +230,7 @@ class TablePods:
 
     def run(self, tables: Optional[Iterable[str]],
             should_stop: Optional[Callable[[], bool]] = None):
-        """Build the tables in parts, merge them, and clear the parts; what the merge compacted.
-
-        Refused before any Job exists for a campaign whose ``_transient/`` lacks the sender
-        its parts deliver with: a campaign composed by an earlier release, which has to be
-        run again rather than have every part fail its delivery.
-        """
-        sender = os.path.join(self.campaign_dir, "_transient", DELIVER_SCRIPT)
-        if not os.path.isfile(sender):
-            raise RuntimeError(
-                f"campaign {self.campaign_id} was composed by an earlier release: its "
-                f"_transient/ has no {DELIVER_SCRIPT}, which this release's table-build pods "
-                f"deliver with. Its tables cannot be built on the cluster; run the campaign "
-                f"again.")
+        """Build the tables in parts, merge them, and clear the parts; what the merge compacted."""
         tables = sorted(tables) if tables is not None else None
         clear_parts(self.campaign_dir)
         units = plan_units(self.campaign_dir)

@@ -45,8 +45,9 @@ pytestmark = [
 class _Chunked:
     """The body of a chunked request as a binary reader, cut after *cut* bytes when set."""
 
-    def __init__(self, rfile, cut=None):
+    def __init__(self, rfile, cut=None, on_first_byte=None):
         self._rfile = rfile
+        self._on_first_byte = on_first_byte
         self._left = 0
         self._eof = False
         self._cut = cut
@@ -68,6 +69,9 @@ class _Chunked:
             if self._cut is not None:
                 want = min(want, self._cut - self.count)
             data = self._rfile.read(want)
+            if data and self._on_first_byte is not None:
+                self._on_first_byte()
+                self._on_first_byte = None
             out += data
             self.count += len(data)
             self._left -= len(data)
@@ -92,6 +96,10 @@ class Plane:
         self.cut_first_put_at = None
         #: Answer every ``PUT`` with this status without reading it.
         self.refuse_puts = None
+        #: Called once, when the first ``PUT``'s body begins -- which the sender writes only
+        #: after its check: what moves the campaign's copy between the check and the
+        #: delivery, as the file agent's drain does.
+        self.before_first_put = None
         plane = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -138,7 +146,8 @@ class Plane:
                 if plane.refuse_puts is not None:
                     return self._reply(plane.refuse_puts, {"detail": "refused"})
                 cut = plane.cut_first_put_at if plane.puts == 1 else None
-                reader = _Chunked(self.rfile, cut)
+                hook = plane.before_first_put if plane.puts == 1 else None
+                reader = _Chunked(self.rfile, cut, hook)
                 before = _wchar()
                 try:
                     result = plane.plane.ingest_campaign_outputs(CAMPAIGN, reader)
@@ -413,6 +422,41 @@ def test_the_termination_path_sends_only_what_the_campaign_does_not_hold(pod):
     assert "delivered on termination" in out
     _complete(pod)
     assert pod.plane.sent["PUT"] < (pod.out / XML).stat().st_size + 64 * 1024, out
+
+
+def _a_copy_that_moves_before_the_put(pod: Pod):
+    """The agent delivered half the bag; between the uploader's check and its PUT the copy
+    gains a quarter more, so the tail the check asked for no longer continues it."""
+    bag = os.urandom(4 * MiB)
+    pod.write(BAG, bag[:2 * MiB])
+    pod.ship(final=True)
+    pod.write(BAG, bag[2 * MiB:], "ab")
+    copy = pod.plane.campaign / BAG
+
+    def the_agent_drains():
+        with open(copy, "ab") as fh:
+            fh.write(bag[2 * MiB:3 * MiB])
+    pod.plane.before_first_put = the_agent_drains
+
+
+def test_a_copy_that_moved_before_the_put_is_delivered_again(pod):
+    _a_copy_that_moves_before_the_put(pod)
+    rc, out, _ = pod.run_end(attempts=2)
+    assert rc == 0, out
+    assert pod.plane.puts == 2, out
+    _complete(pod)
+
+
+def test_a_copy_that_moved_on_the_termination_path_is_delivered_again(pod):
+    _a_copy_that_moves_before_the_put(pod)
+    pod.plane.reset()
+    proc = pod.start_uploader(wait_for=["simulation"])
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 0, out
+    assert "delivered on termination" in out
+    _complete(pod)
 
 
 # -- fail loudly --------------------------------------------------------------------------

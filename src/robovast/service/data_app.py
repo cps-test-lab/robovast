@@ -464,9 +464,9 @@ class FrameTimes(BaseModel):
 
 
 def data_router(source):
-    """The four data routes plus the archive, over *source*.
+    """The data routes, over *source*.
 
-    *source* is whatever answers the five interface methods -- a :class:`DataPlane` in
+    *source* is whatever answers the data plane's interface methods -- a :class:`DataPlane` in
     the standalone process, the control plane's transport when the routes are mounted
     into ``vast serve``'s one app. Both spell the same paths (``Routes``), so a pod, the
     web UI and the CLI reach them at one address whichever process answers.

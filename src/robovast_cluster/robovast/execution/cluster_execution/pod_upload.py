@@ -179,9 +179,10 @@ wait_for_markers() {
     done
 }
 
-# One run of the pipeline. Its status is curl's, or the sender's when the sender is what
-# failed (pipefail); the stderr of both is kept, so a 22 can be read for the HTTP status it
-# stands for and the sender's report printed.
+# One run of the pipeline: the sender, curl, and the sender reading the data plane's answer.
+# Non-zero when any of them failed (pipefail) -- a resync named in the answer included; the
+# stderr of all of them is kept, so a 22 can be read for the HTTP status it stands for and
+# the sender's report printed.
 deliver() {
     ( cd "${OUT_DIR}" && @@DELIVER@@ ) 2>"${IPC_DIR}/.upload.err"
 }
@@ -221,7 +222,7 @@ upload_with_retries() {
             return 0
         fi
         status=$(http_status)
-        log "ERROR: delivery failed (curl exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+        log "ERROR: delivery failed (exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
         if [ "${status}" = "507" ]; then
             log "the service's results volume is full; retrying while space is freed"
         fi
@@ -241,19 +242,27 @@ upload_with_retries() {
 }
 
 # A TERM before the result was delivered: the pod is being torn down -- a stop, a restart
-# the runner acted on, a deadline -- and whatever /out holds is the evidence of why. One
-# attempt, of everything there the campaign does not hold yet: a recording cut short is
-# readable up to its last complete chunk, and is the forensics of the kill.
+# the runner acted on, a deadline -- and whatever /out holds is the evidence of why. Of
+# everything there the campaign does not hold yet: a recording cut short is readable up to
+# its last complete chunk, and is the forensics of the kill. A second attempt at once when
+# the first failed short of a 4xx: the file agent drains on the same TERM, so the
+# campaign's copy can move between the check and the PUT, which fails the first.
 upload_on_term() {
     log "WARNING: terminated before the result was delivered; uploading what ${OUT_DIR} holds"
-    rc=0
-    deliver || rc=$?
-    if [ "${rc}" -eq 0 ]; then
-        sender_report
-        log "delivered on termination"
-        return 0
-    fi
-    log "ERROR: delivery on termination failed (curl exit ${rc}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+    for attempt in 1 2; do
+        rc=0
+        deliver || rc=$?
+        if [ "${rc}" -eq 0 ]; then
+            sender_report
+            log "delivered on termination"
+            return 0
+        fi
+        status=$(http_status)
+        log "ERROR: delivery on termination failed (exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+        if [ -n "${status}" ] && is_terminal "${status}"; then
+            return 1
+        fi
+    done
     return 1
 }
 
@@ -298,7 +307,7 @@ def uploader_script(campaign_id: str, wait_for: "list[str]", grace_s: int = UPLO
             .replace("@@GRACE_S@@", str(int(grace_s)))
             .replace("@@ATTEMPTS@@", str(int(attempts)))
             .replace("@@BACKOFF_S@@", str(int(backoff_s)))
-            .replace("@@DELIVER@@", deliver_command("@@SENDER@@", ".", route)
+            .replace("@@DELIVER@@", deliver_command(["python3", "@@SENDER@@"], ".", route)
                      .replace("@@SENDER@@", f'"${{CONFIG_DIR}}/{DELIVER_SCRIPT}"')))
 
 

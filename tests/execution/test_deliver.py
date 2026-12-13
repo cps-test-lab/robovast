@@ -52,9 +52,12 @@ def test_the_script_is_standard_library_only():
 
 def test_the_command_runs_the_shipped_file():
     """The sender reaches a pod as a file, as the file agent does; the command only names it."""
-    command = pod_access.deliver_command("/config/deliver.py", "/w/out", "/campaigns/c/outputs")
-    argv = shlex.split(command.split(" | ")[0])
-    assert argv == ["python3", "/config/deliver.py", "/w/out", "/campaigns/c/outputs"]
+    command = pod_access.deliver_command(["python3", "/config/deliver.py"], "/w/out",
+                                         "/campaigns/c/outputs")
+    sender, _curl, check = command.split(" | ")
+    assert shlex.split(sender) == ["python3", "/config/deliver.py", "/w/out",
+                                   "/campaigns/c/outputs"]
+    assert shlex.split(check) == ["python3", "/config/deliver.py", "--check-reply"]
     assert "import " not in command
 
 
@@ -70,6 +73,19 @@ def test_the_script_is_shipped_with_the_campaign_and_reserved_at_the_config_moun
                      "_read_files": []}], "execution": {"runs": 1}}, cluster=True)
     staged = out / "_transient" / execution.DELIVER_SCRIPT
     assert staged.read_bytes() == Path(deliver.__file__).read_bytes()
+
+
+@pytest.mark.parametrize("reply, rc", [
+    ('{"files": 1, "resync": [], "refused": []}', 0),
+    ('{"files": 0, "resync": ["cfg/0/x.mcap"], "refused": []}', 1),
+    ("", 1),
+    ("<html>bad gateway</html>", 1),
+    ('{"resync": "cfg/0/x.mcap"}', 1),
+])
+def test_a_delivery_is_done_only_when_its_answer_names_no_resync(reply, rc, capsys):
+    assert deliver.check_reply(reply) == rc
+    if rc:
+        assert "ERROR" in capsys.readouterr().err
 
 
 def test_the_uploader_runs_the_sender_its_inputs_brought():
@@ -176,7 +192,8 @@ def test_the_script_runs_as_the_pod_runs_it_and_says_what_it_did(tmp_path):
     (tmp_path / "out").mkdir()
     (tmp_path / "out" / "test.xml").write_text("<x/>")
     script = str(files("robovast.execution.data").joinpath("deliver.py"))
-    command = pod_access.deliver_command(script, str(tmp_path / "out"), "/campaigns/c/outputs")
+    command = pod_access.deliver_command(["python3", script], str(tmp_path / "out"),
+                                         "/campaigns/c/outputs")
     sender = command.split(" | ")[0]
     proc = subprocess.run(["sh", "-c", sender], capture_output=True, check=True,
                           env={**os.environ, "ROBOVAST_DATA_URL": "http://127.0.0.1:9/data",

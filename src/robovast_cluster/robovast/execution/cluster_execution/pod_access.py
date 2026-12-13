@@ -221,18 +221,24 @@ def fetch_command(route: str, dest: str, query: str = "", *,
             .replace("@@BACKOFF_S@@", str(int(backoff_s))))
 
 
-def deliver_command(script: str, src: str, route: str, *, keep_name: bool = False) -> str:
+def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: bool = False) -> str:
     """Shell that delivers what the data plane does not hold of *src* to
     ``PUT $ROBOVAST_DATA_URL<route>``.
 
-    *script* is where the pod has the sender, :mod:`robovast.execution.data.deliver`: shipped
-    as a file with the campaign's ``_transient/``, as the file agent is, and fetched with the
-    pod's inputs. It asks the route which of the tree's files the target already holds, and
+    *sender* is the command that starts :mod:`robovast.execution.data.deliver` in the pod:
+    ``python3 <file>`` where the pod receives it as a file -- with a scenario pod's inputs,
+    in an aux pod's slot -- and ``python3 -m robovast.execution.data.deliver`` on an image
+    that has robovast installed. It asks the route which of the tree's files the target already holds, and
     writes a tar of the rest -- every directory and symlink, the missing tail of a file
     held in part, every other file whole -- which ``curl -T -`` reads as a chunked body.
     Nothing is written a second time on the pod. Re-run for a retry, because a streamed
     body cannot be replayed; the caller decides how often. A check that cannot be made
     sends every file whole and says so on stderr.
+
+    The data plane's answer goes back into the sender (``--check-reply``), last in the
+    pipe: a delivery whose answer names a resync -- a range the data plane did not take,
+    because its copy moved since the check -- or that brought no answer at all fails, in a
+    shell with ``pipefail`` or without it, and the caller's next attempt checks again.
 
     The plain form lands *src*'s contents at the slot's root. With *keep_name* the
     members start with *src*'s own basename, so the tree lands under that name inside
@@ -240,7 +246,8 @@ def deliver_command(script: str, src: str, route: str, *, keep_name: bool = Fals
     -- and so one token, scoped to one slot -- serves them all.
     """
     url = f"${DATA_URL_ENV}{route}"
-    args = [shlex.quote(script), shlex.quote(src), shlex.quote(route)]
-    args += ["--keep-name"] if keep_name else []
-    return (f'python3 {" ".join(args)}'
-            f' | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"')
+    start = " ".join(shlex.quote(a) for a in sender)
+    args = [shlex.quote(src), shlex.quote(route)] + (["--keep-name"] if keep_name else [])
+    return (f'{start} {" ".join(args)}'
+            f' | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"'
+            f' | {start} --check-reply')
