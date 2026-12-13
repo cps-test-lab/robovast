@@ -1,11 +1,11 @@
 rosbag2_bagfile_information:
   version: 9
   storage_identifier: mcap
-  duration:
+  duration: &id001
     nanoseconds: 1000000000
-  starting_time:
+  starting_time: &id002
     nanoseconds_since_epoch: 1000000000
-  message_count: 101
+  message_count: 151
   topics_with_message_count:
   - topic_metadata:
       name: /tf
@@ -28,7 +28,7 @@ rosbag2_bagfile_information:
           nsec: 854775807
         avoid_ros_namespace_conventions: false
       type_description_hash: ''
-    message_count: 0
+    message_count: 50
   - topic_metadata:
       name: /clock
       type: rosgraph_msgs/msg/Clock
@@ -57,11 +57,9 @@ rosbag2_bagfile_information:
   - rosbag2_late_0.mcap
   files:
   - path: rosbag2_late_0.mcap
-    starting_time:
-      nanoseconds_since_epoch: 1000000000
-    duration:
-      nanoseconds: 1000000000
-    message_count: 101
+    duration: *id001
+    starting_time: *id002
+    message_count: 151
   custom_data:
     roqsim.source: roqsim.mcap
   ros_distro: jazzy

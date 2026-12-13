@@ -316,6 +316,8 @@ class RunBag:
     given_as: Dict[str, str]
     #: The live bag's span in sim seconds, which the written part is cut to.
     window: Optional[tuple]
+    #: Why the run's whole bag cannot be written, found while planning; ``""`` when it can.
+    problem: str = ""
 
 
 def select_runs(campaign_dir, runs: Optional[List[str]]):
@@ -336,7 +338,7 @@ def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
     """The selected runs whose whole bag needs a part written from the simulator's recording:
     a live bag, a recording, and a ``recording.config`` naming what the live bag left out."""
     from robovast_decode.build import (  # pylint: disable=import-outside-toplevel
-        roqsim_recording, run_window, scenario_recording)
+        roqsim_recording, run_clock, scenario_recording)
     from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
     from robovast_decode.recording_topics import \
         left_out  # pylint: disable=import-outside-toplevel
@@ -346,12 +348,14 @@ def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
         given = left_out(campaign_dir, run.config_name)
         if not (live and recording and given):
             continue
+        window, problem = None, ""
         try:
-            window = run_window(run, recording)
-        except HandlerError:
-            window = None
+            clock = run_clock(run, recording)
+            window = clock.window if clock is not None else None
+        except HandlerError as exc:
+            problem = f"the span to write is not known: {exc}"
         plans.append(RunBag(run.key, run.config_name, Path(live), Path(recording),
-                            sorted(given), given, window))
+                            sorted(given), given, window, problem))
     return plans
 
 
@@ -478,7 +482,9 @@ def write_whole_bags(campaign_dir, request: ExportRequest, plans: List[RunBag],
         if on_bags:
             on_bags(progress)
 
-    results = bag_writer(plans, out_dir, report)
+    report({plan.run_key: {"failed": plan.problem} for plan in plans if plan.problem})
+    plans = [plan for plan in plans if not plan.problem]
+    results = bag_writer(plans, out_dir, report) if plans else {}
     whole = {}
     root = Path(campaign_dir)
     for plan in plans:

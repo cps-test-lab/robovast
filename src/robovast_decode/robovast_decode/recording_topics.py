@@ -30,8 +30,10 @@ by construction:
 * **its window is the live bag's**: the recording covers the whole run and the recorder
   subscribes later and stops earlier, so rows outside the live bag's span are left out and the
   tables of the stack and of the simulator cover the same time;
-* **``timestamp`` is the bridge's stamp**, the sim time of the step that published the message,
-  where a live bag logs when the recorder received it -- the same step or a tick later.
+* **``timestamp`` is the bridge's stamp** on the live bag's clock -- the sim time of the step
+  that published the message, or for a bag recorded on wall time the simulator's wall time of
+  that step (:class:`BagClock`) -- where a live bag logs when the recorder received it: the same
+  step or a tick later.
 
 Which topics: the outputs the bridge bound that the recording stores (``record: stored``), less
 those the live bag keeps whatever the campaign asks (:data:`LEFT_TO_LIVE`). Listing them reads the
@@ -162,11 +164,12 @@ def bridge_topics(bag_dir: str) -> Dict[str, str]:
 
 
 def decode_recording(bag_dir: str, handlers: Iterable[Handler],
-                     window: Optional[Tuple[float, float]] = None) -> BagReport:
+                     clock: Optional["BagClock"] = None) -> BagReport:
     """Feed *handlers* the bridge's messages of their topics, from the recording in *bag_dir*.
 
-    *window* is ``(start, stop)`` in sim seconds: the live bag's span, outside which no message
-    is given. A topic the converter refuses (the recording kept too few of its values, a type
+    *clock* is the live bag's (:class:`BagClock`): no message outside its span is given, and
+    each is given at the bag's log time of its stamp, so its rows share the time base of the
+    stack's rows of the run. Without one every message is given, at its stamp. A topic the converter refuses (the recording kept too few of its values, a type
     it cannot write) fails the handlers that read it, naming why; a missing
     ``roqsim_ros_messages`` fails every handler.
     """
@@ -226,7 +229,8 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
                 for handler in wanted[missing]:
                     fail(handler, f"HandlerError: the run's ROS 2 bridge published no {missing} "
                                   "the recording keeps")
-            start, stop = window if window is not None else (None, None)
+            start, stop = clock.window if clock is not None else (None, None)
+            to_bag = clock.to_bag if clock is not None else (lambda t: t)
             live_plans = [p for p in plans if not p.refused]
             for m in export.messages(live_plans, start=start, stop=stop):
                 stats = report.topics[m.topic]
@@ -238,7 +242,7 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
                 msg = catalog.deserialize(m.data, m.type)
                 for handler in readers:
                     try:
-                        handler.message(m.topic, msg, m.type, m.log_time)
+                        handler.message(m.topic, msg, m.type, to_bag(m.log_time))
                     except Exception as exc:  # noqa: BLE001
                         fail(handler, f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 - the recording or its bridge record is unreadable
@@ -253,46 +257,63 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
     return report
 
 
-def live_window(bag_info: Optional[dict], clock=None) -> Optional[Tuple[float, float]]:
-    """The live bag's span in sim seconds, from its ``rosbag2_bagfile_information``.
+class BagClock:
+    """How a run's live bag logs time, against the simulator's clock its recording keeps.
 
-    A bag recorded on the simulator's clock logs sim time, and its span is read as it is. One
-    recorded on wall time is mapped through *clock*, a callable giving the recording's
-    ``(wall, sim)`` pairs in order, asked only then; without them it has no window, and that is
-    an error rather than the whole run.
+    A bag recorded on the simulator's clock (``use_sim_time``) logs sim time, and a message's
+    stamp is its log time as it is. One recorded on wall time logs the recorder's wall clock, and
+    a stamp is mapped onto it through the recording's ``clock`` channel -- ``(wall, sim)`` pairs
+    the simulator wrote as it ran -- so a simulator topic's rows and the stack's rows of one run
+    share one time base. The mapping is the simulator host's wall clock, which the recorder's is
+    taken to be.
+
+    *bag_info* is the live bag's ``rosbag2_bagfile_information``; *pairs* a callable giving the
+    recording's ``(wall, sim)`` pairs in seconds, asked only for a wall-time bag.
     """
-    if not bag_info:
-        return None
-    try:
-        start_ns = int(bag_info["starting_time"]["nanoseconds_since_epoch"])
-        duration_ns = int(bag_info["duration"]["nanoseconds"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    start, stop = start_ns / 1e9, (start_ns + duration_ns) / 1e9
-    if start < WALL_EPOCH_FLOOR_S:
-        return start, stop
-    pairs = clock() if clock is not None else []
-    if not pairs:
-        raise HandlerError("the run's bag was recorded on wall time and its recording has no "
-                           "clock to map that onto sim time")
-    return _sim_at(pairs, start), _sim_at(pairs, stop)
+
+    def __init__(self, bag_info: dict, pairs=None):
+        try:
+            start_ns = int(bag_info["starting_time"]["nanoseconds_since_epoch"])
+            duration_ns = int(bag_info["duration"]["nanoseconds"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HandlerError(f"the run's bag says no span ({exc})") from exc
+        start, stop = start_ns / 1e9, (start_ns + duration_ns) / 1e9
+        #: Whether the bag logs sim time, so a stamp is a log time as it is.
+        self.sim = start < WALL_EPOCH_FLOOR_S
+        self._by_sim = None
+        if self.sim:
+            self.window = (start, stop)
+            return
+        clock = sorted(pairs() if pairs is not None else [])
+        if not clock:
+            raise HandlerError("the run's bag was recorded on wall time and its recording has "
+                               "no clock to map that onto sim time")
+        self.window = (_interpolate(clock, start), _interpolate(clock, stop))
+        self._by_sim = sorted((sim, wall) for wall, sim in clock)
+
+    def to_bag(self, sim_ns: int) -> int:
+        """The bag's log time, in nanoseconds, of the sim time *sim_ns*."""
+        if self.sim:
+            return sim_ns
+        return int(round(_interpolate(self._by_sim, sim_ns / 1e9) * 1e9))
 
 
 #: A log time below this many seconds since the epoch (2001) is sim time, not wall time.
 WALL_EPOCH_FLOOR_S = 1e9
 
 
-def _sim_at(clock: list, wall: float) -> float:
+def _interpolate(pairs: list, x: float) -> float:
+    """*x* mapped through ``[(x, y), ...]`` sorted by x: linear between two pairs, and beyond the
+    ends along the nearest two -- the recording samples its clock at its capture rate, so the
+    run's first and last steps lie outside it."""
     import bisect  # pylint: disable=import-outside-toplevel
-    walls = [w for w, _ in clock]
-    i = bisect.bisect_left(walls, wall)
-    if i <= 0:
-        return clock[0][1]
-    if i >= len(clock):
-        return clock[-1][1]
-    (w0, s0), (w1, s1) = clock[i - 1], clock[i]
-    return s0 if w1 == w0 else s0 + (s1 - s0) * (wall - w0) / (w1 - w0)
+    if len(pairs) == 1:
+        return pairs[0][1] + (x - pairs[0][0])
+    xs = [a for a, _ in pairs]
+    i = min(max(bisect.bisect_left(xs, x), 1), len(pairs) - 1)
+    (x0, y0), (x1, y1) = pairs[i - 1], pairs[i]
+    return y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
-__all__ = ["LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "bridge_topics",
-           "decode_recording", "left_out", "left_out_note", "live_window"]
+__all__ = ["BagClock", "LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "bridge_topics",
+           "decode_recording", "left_out", "left_out_note"]

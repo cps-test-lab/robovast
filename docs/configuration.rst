@@ -1357,7 +1357,9 @@ not the stack under test reads it. And, for a simulator that records what it pub
 every topic its **own recording gives**: kept as published (``stored``: ``/odom``, ``/scan``,
 ``/imu``) or drawn again from the recorded state (``rebuilt``). Their tables are read from that
 recording under the names they have from a bag (``rosbag2_odom``), cut to the span the live bag
-covers; their ``timestamp`` is the simulator's stamp where a bag logs the recorder's receipt.
+covers, once that bag is closed; their ``timestamp`` is the simulator's stamp on the live bag's
+clock -- its wall time, mapped through the recording's clock, when the bag logs wall time --
+where a bag logs the recorder's receipt.
 The run's **whole bag** is written on request (:ref:`results-export`). Which streams those are
 is the simulator's to say (:ref:`on_demand_streams <simulators>`), for each configuration's
 world and overrides, and it is

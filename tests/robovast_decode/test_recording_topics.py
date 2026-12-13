@@ -8,12 +8,14 @@ it: every topic, only what a recorder keeps once the recording gives the rest, a
 shorter span.
 """
 
+import json
 import shutil
 import sys
 from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
+import yaml
 
 from robovast_decode.build import available_tables, build
 from robovast_decode.registry import ROQSIM_TOPICS
@@ -113,3 +115,104 @@ def test_a_topic_the_live_bag_left_out_is_named_with_how_to_get_it(tmp_path):
     assert "only while subscribed" in note and "--bags mcap --run goal-1/0" in note
     assert left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/odom", {"/odom": "x"}) is None
     assert left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/other", {}) is None
+
+
+def test_a_stored_topic_the_campaign_configures_a_handler_for_is_read_from_the_recording(
+        tmp_path, needs_converter):
+    """``rosbags_to_csv`` naming ``/odom``, which the live bag left out: the table is the
+    recording's, not an empty claim of the live bag's."""
+    live = _campaign(tmp_path / "live", "rosbag2_live")
+    full = _campaign(tmp_path / "full", "rosbag2_all")
+    config = {"groups": [{"bag_dir": "rosbag2",
+                          "plugins": [{"type": "to_csv", "topics": ["/odom"]}]}]}
+    for campaign in (live, full):
+        report = build(str(campaign), tables=["rosbag2_odom"], config=config)
+        assert not report.failed and "cfg/0" in report.built.get("rosbag2_odom", []), report
+    assert _rows(live, "rosbag2_odom") == _rows(full, "rosbag2_odom") != []
+
+
+def test_while_the_live_bag_is_open_the_simulator_tables_wait_for_it(tmp_path, needs_converter):
+    """Their span is the live bag's, which is not known until the recorder closes the bag: the
+    tables fail by name meanwhile, and are built once it is closed."""
+    live = _campaign(tmp_path / "live", "rosbag2_live")
+    meta = live / "cfg" / "0" / "rosbag2" / "metadata.yaml"
+    closed = meta.read_text()
+    meta.unlink()
+    report = build(str(live), tables=["rosbag2_odom"])
+    assert "not closed" in report.failed["rosbag2_odom"]["cfg/0"]
+    entry = json.loads((live / ".cache" / "MANIFEST.json").read_text())[
+        "tables"]["rosbag2_odom"]["runs"]["cfg/0"]
+    assert not entry.get("complete") and "cfg/0/rosbag2" in entry["sources"]
+    meta.write_text(closed)
+    report = build(str(live), tables=["rosbag2_odom"])
+    assert not report.failed and len(_rows(live, "rosbag2_odom")) == 150
+
+
+def test_on_a_bag_recorded_on_wall_time_the_rows_are_on_its_clock(tmp_path, needs_converter):
+    """``use_sim_time: false``: the simulator tables' ``timestamp`` is the wall time of the step,
+    as the stack's tables of the run are on the recorder's wall clock, and the span is the
+    bag's mapped onto sim time."""
+    wall = _campaign(tmp_path / "wall", "rosbag2_live_wall")
+    full = _campaign(tmp_path / "full", "rosbag2_all")
+    for campaign in (wall, full):
+        assert not build(str(campaign), tables=["rosbag2_odom"]).failed
+    info = yaml.safe_load((FIXTURE / "rosbag2_live_wall" / "metadata.yaml").read_text())[
+        "rosbag2_bagfile_information"]
+    start = info["starting_time"]["nanoseconds_since_epoch"]
+    stop = start + info["duration"]["nanoseconds"]
+    rows = _rows(wall, "rosbag2_odom")
+    assert rows and all(start - 10**6 <= r["timestamp"] <= stop + 10**6 for r in rows)
+    stamps = [r["timestamp"] for r in rows]
+    assert stamps == sorted(stamps)
+    other = lambda rs: [{k: v for k, v in r.items() if k != "timestamp"} for r in rs]
+    assert other(rows) == other(_rows(full, "rosbag2_odom"))
+
+
+def _with_map(bag: Path) -> None:
+    """Give *bag* a localiser's ``map -> odom`` on ``/tf_static``, as the stack would publish
+    it, in a second segment of the bag."""
+    from mcap.writer import Writer
+    from rosbags.typesys import Stores, get_typestore
+    store = get_typestore(Stores.ROS2_JAZZY)
+    T = store.types
+    msg = T["tf2_msgs/msg/TFMessage"](transforms=[T["geometry_msgs/msg/TransformStamped"](
+        header=T["std_msgs/msg/Header"](stamp=T["builtin_interfaces/msg/Time"](sec=0, nanosec=0),
+                                        frame_id="map"),
+        child_frame_id="odom",
+        transform=T["geometry_msgs/msg/Transform"](
+            translation=T["geometry_msgs/msg/Vector3"](x=1.0, y=2.0, z=0.0),
+            rotation=T["geometry_msgs/msg/Quaternion"](x=0.0, y=0.0, z=0.0, w=1.0)))])
+    data = bytes(store.serialize_cdr(msg, "tf2_msgs/msg/TFMessage"))
+    info_path = bag / "metadata.yaml"
+    doc = yaml.safe_load(info_path.read_text())
+    info = doc["rosbag2_bagfile_information"]
+    start = info["starting_time"]["nanoseconds_since_epoch"]
+    name = f"{bag.name}_1.mcap"
+    with open(bag / name, "wb") as fh:
+        writer = Writer(fh)
+        writer.start(profile="ros2", library="test")
+        sid = writer.register_schema("tf2_msgs/msg/TFMessage", "ros2msg",
+                                     store.generate_msgdef("tf2_msgs/msg/TFMessage")[0].encode())
+        cid = writer.register_channel("/tf_static", "cdr", sid, {})
+        writer.add_message(cid, start, data, start)
+        writer.finish()
+    info["relative_file_paths"].append(name)
+    info["topics_with_message_count"].append({"message_count": 1, "topic_metadata": {
+        "name": "/tf_static", "type": "tf2_msgs/msg/TFMessage", "serialization_format": "cdr"}})
+    info_path.write_text(yaml.safe_dump(doc))
+
+
+def test_poses_from_the_live_tf_beside_tables_from_the_recording(tmp_path, needs_converter):
+    """The bridge's ``/tf`` stays in the live bag beside the stack's: ``poses`` is the same from
+    a live bag that leaves the simulator's topics to the recording as from the full one."""
+    live = _campaign(tmp_path / "live", "rosbag2_live")
+    full = _campaign(tmp_path / "full", "rosbag2_all")
+    for campaign in (live, full):
+        _with_map(campaign / "cfg" / "0" / "rosbag2")
+        report = build(str(campaign), tables=["poses", "rosbag2_odom"])
+        assert not report.failed, report.failed
+    key = lambda r: (r["frame"], r["stamp"] or 0.0, r["timestamp"])
+    poses = sorted(_rows(live, "poses"), key=key)
+    assert poses == sorted(_rows(full, "poses"), key=key)
+    assert {r["frame"] for r in poses} >= {"odom", "base_link"}
+    assert _rows(live, "rosbag2_odom") == _rows(full, "rosbag2_odom")

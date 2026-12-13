@@ -150,3 +150,13 @@ def test_the_runs_narrow_the_recordings_and_an_unknown_one_is_refused(tmp_path, 
     names = _names(payload)
     assert f"{_CAMPAIGN}/other/0/rosbag2/rosbag2_0.mcap" in names
     assert not any(n.startswith(f"{_CAMPAIGN}/{_BAG}/") for n in names)
+
+
+def test_a_run_whose_span_is_not_known_is_named_and_not_written(tmp_path, campaign):
+    """A live bag never closed has no span to cut the simulator's part to: the run ships as
+    recorded, named with why, and the writer is not asked to write it."""
+    (campaign / _BAG / "metadata.yaml").unlink()
+    _resp, status, _payload = _export(tmp_path, {"bags": "mcap", "records": False})
+    assert status["bags"]["written"] == 0 and _Writing.asked == []
+    assert "span to write is not known" in status["bags"]["failed"]["cfg/0"]
+    assert "not closed" in status["bags"]["failed"]["cfg/0"]

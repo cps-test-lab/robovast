@@ -8,12 +8,16 @@ repository root::
 
     python3 tests/robovast_decode/fixtures/make_bridge_run.py
 
-It writes ``bridge_run/roqsim.mcap`` (a format-5 recording of 300 steps at 100 Hz) and three
-bags of it by ``roqsim rebuild --format rosbag``, every message logged at its stamp:
-``rosbag2_all/`` holds every topic the bridge published, ``rosbag2_live/`` only ``/tf`` and
-``/clock`` -- what the run's recorder keeps once the recording gives the rest -- and
-``rosbag2_late/`` the same from 1 s to 2 s. The tests build the tables of the bridge's topics from
-the recording and from ``rosbag2_all`` and hold them equal; a recorder that logged on receipt
+It writes ``bridge_run/roqsim.mcap`` (a format-5 recording of 300 steps at 100 Hz) and
+``rosbag2_all/``, the bag of every topic the bridge published, by ``roqsim rebuild --format
+rosbag``, every message logged at its stamp. Derived from that bag (``--derived`` writes these
+alone): ``rosbag2_live/`` holds only ``/tf`` -- the bridge's, which the stack shares -- and
+``/clock``, what the run's recorder keeps once the recording gives the rest; ``rosbag2_late/`` the
+same from 1 s to 2 s; ``rosbag2_live_wall/`` ``rosbag2_live/`` as a recorder on wall time
+(``use_sim_time: false``) logs it, each message at the simulator's wall time of its step, read
+from the recording's ``clock`` channel.
+The tests build the tables of the bridge's topics from the recording and from ``rosbag2_all``
+and hold them equal; a recorder that logged on receipt
 would differ only in ``timestamp``.
 
 The bridge is a stand-in that binds and records as roqsim's ROS 2 bridge does, without rclpy --
@@ -23,6 +27,7 @@ roqsim_ros_messages' own export tests use it.
 
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -105,6 +110,82 @@ class Ros2Bridge(BridgeBase):
         return out
 
 
+def _clock_to_wall(recording: Path):
+    """``(sim ns) -> wall ns`` through the recording's ``clock`` channel, linear between its
+    samples and along the nearest two beyond them."""
+    import bisect
+    import json
+
+    from mcap.reader import make_reader
+
+    with open(recording, "rb") as fh:
+        pairs = sorted((json.loads(m.data)["sim_ts"], json.loads(m.data)["wall_ts"])
+                       for _s, c, m in make_reader(fh).iter_messages() if c.topic == "clock")
+    sims = [p[0] for p in pairs]
+
+    def to_wall(ns):
+        t = ns / 1e9
+        i = min(max(bisect.bisect_left(sims, t), 1), len(pairs) - 1)
+        (s0, w0), (s1, w1) = pairs[i - 1], pairs[i]
+        return int(round((w0 + (w1 - w0) * (t - s0) / (s1 - s0)) * 1e9))
+    return to_wall
+
+
+def derive_bag(src: Path, dst: Path, topics, start=None, stop=None, to_log=None) -> None:
+    """*src* narrowed to *topics* and to the span *start*..*stop* (seconds of its log time), each
+    log time mapped through *to_log* where given; ``metadata.yaml`` likewise."""
+    from mcap.reader import make_reader
+    from mcap.writer import CompressionType, Writer
+
+    shutil.rmtree(dst, ignore_errors=True)
+    dst.mkdir()
+    name = f"{dst.name}_0.mcap"
+    bounds, counts = [], {}
+    with open(next(src.glob("*.mcap")), "rb") as fi, open(dst / name, "wb") as fo:
+        writer = Writer(fo, compression=CompressionType.ZSTD)
+        writer.start(profile="ros2", library="make_bridge_run")
+        schemas, channels = {}, {}
+        for schema, channel, message in make_reader(fi).iter_messages(log_time_order=True):
+            t = message.log_time
+            if channel.topic not in topics or (start is not None and t < start * 1e9 - 1) or (
+                    stop is not None and t > stop * 1e9 + 1):
+                continue
+            if schema.id not in schemas:
+                schemas[schema.id] = writer.register_schema(schema.name, schema.encoding,
+                                                            schema.data)
+            if channel.id not in channels:
+                channels[channel.id] = writer.register_channel(
+                    channel.topic, channel.message_encoding, schemas[schema.id], channel.metadata)
+            t = to_log(t) if to_log is not None else t
+            writer.add_message(channels[channel.id], t, message.data, t)
+            counts[channel.topic] = counts.get(channel.topic, 0) + 1
+            bounds = [min(bounds[0], t), max(bounds[1], t)] if bounds else [t, t]
+        writer.finish()
+    doc = yaml.safe_load((src / "metadata.yaml").read_text())
+    info = doc["rosbag2_bagfile_information"]
+    span = {"duration": {"nanoseconds": bounds[1] - bounds[0]},
+            "starting_time": {"nanoseconds_since_epoch": bounds[0]}}
+    info.update(span)
+    info["topics_with_message_count"] = [
+        {**t, "message_count": counts[t["topic_metadata"]["name"]]}
+        for t in info["topics_with_message_count"] if t["topic_metadata"]["name"] in counts]
+    info["message_count"] = sum(counts.values())
+    info["relative_file_paths"] = [name]
+    info["files"] = [{"path": name, **span, "message_count": info["message_count"]}]
+    (dst / "metadata.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+
+
+def derived_bags() -> None:
+    """The bags derived from ``rosbag2_all``: what a recorder keeps once the recording gives the
+    rest (``/tf`` -- the bridge's, which the stack shares -- and ``/clock``), over the whole run,
+    from 1 s to 2 s, and on wall time."""
+    live = ["/tf", "/clock"]
+    derive_bag(HERE / "rosbag2_all", HERE / "rosbag2_live", live)
+    derive_bag(HERE / "rosbag2_all", HERE / "rosbag2_late", live, start=1.0, stop=2.0)
+    derive_bag(HERE / "rosbag2_all", HERE / "rosbag2_live_wall", live,
+               to_log=_clock_to_wall(HERE / "roqsim.mcap"))
+
+
 def main():
     shutil.rmtree(HERE, ignore_errors=True)
     HERE.mkdir(parents=True)
@@ -141,9 +222,11 @@ def main():
     # recording gives would hold; and that one over a shorter span, as a recorder that subscribed
     # late and stopped early.
     run_export(state, Path("rosbag2_all"))
-    run_export(state, Path("rosbag2_live"), patterns=["/tf", "/clock"])
-    run_export(state, Path("rosbag2_late"), patterns=["/tf", "/clock"], start=1.0, stop=2.0)
+    derived_bags()
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--derived"]:     # the derived bags alone, from the fixture as it is
+        derived_bags()
+        sys.exit(0)
     main()
