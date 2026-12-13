@@ -291,3 +291,17 @@ def test_a_left_out_topic_the_bag_holds_after_all_is_served(client, root):
     campaign = _finished_run(root, _frames(2))
     _left_out(campaign, TOPIC, "rebuilt")
     assert _get_frame(client).status_code == 200
+
+
+@pytest.mark.parametrize("t", [None, 0.5])
+def test_a_point_cloud_topic_the_live_bag_left_out_is_a_409_at_any_moment(client, root, t):
+    """Asked at a moment or for the last cloud, a cloud topic the run's live bag left out says
+    how the whole bag is had; one the run never had stays a 404."""
+    campaign = _finished_run(root, _frames(2))
+    _left_out(campaign, "/lidar/points", "stored")
+    params = {"run": _RUN, "topic": "/lidar/points", **({} if t is None else {"t": t})}
+    response = client.get(Routes.campaign_points(_CAMPAIGN), params=params)
+    assert response.status_code == 409, response.text
+    assert "--bags mcap" in response.json()["detail"]
+    params["topic"] = "/nothing"
+    assert client.get(Routes.campaign_points(_CAMPAIGN), params=params).status_code == 404

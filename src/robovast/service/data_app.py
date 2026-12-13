@@ -356,8 +356,11 @@ class DataPlane:
         import pyarrow as pa  # pylint: disable=import-outside-toplevel
         from robovast_decode import points  # pylint: disable=import-outside-toplevel
         from robovast_decode.bulk import nearest_message  # pylint: disable=import-outside-toplevel
-        sample = nearest_message(self._recording(campaign_id, run), topic, t, after=after)
-        if sample is None and t is None:
+        recording = self._recording(campaign_id, run)
+        sample = nearest_message(recording, topic, t, after=after)
+        # No cloud at all, whatever the moment asked for: the topic may be one the live bag
+        # left out, which says how the whole bag is had.
+        if sample is None and (t is None or nearest_message(recording, topic, None) is None):
             self._not_left_out(self.campaign_dir(campaign_id), run, topic)
         if sample is None:
             raise KeyError(f"no point cloud of {topic} in run {run!r}"
