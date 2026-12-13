@@ -1,0 +1,188 @@
+# Copyright (C) 2026 Frederik Pasch
+# SPDX-License-Identifier: Apache-2.0
+"""The sender of a delivery (``robovast.execution.data.deliver``): what it believes of the
+data plane's answer, and what it sends.
+
+An answer is evidence of what the target holds only where it is well formed and names what
+was asked; everything else is sent whole. The whole pipeline against a served data plane is
+in ``test_deliver_once.py``.
+"""
+
+import ast
+import hashlib
+import io
+import os
+import shlex
+import subprocess
+import sys
+import tarfile
+from importlib.resources import files
+from pathlib import Path
+
+import pytest
+
+from robovast.common import execution
+from robovast.execution.cluster_execution import pod_access, pod_upload
+from robovast.execution.data import deliver
+from robovast.service import tar_io
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_the_names_the_script_states_are_the_ones_the_service_defines():
+    assert deliver.DATA_URL_ENV == pod_access.DATA_URL_ENV
+    assert deliver.TOKEN_ENV == pod_access.TOKEN_ENV
+    assert deliver.OFFSET_HEADER == tar_io.OFFSET_HEADER
+
+
+def test_the_script_is_standard_library_only():
+    """It runs on the sidecar image, rendered into the command on its own."""
+    source = files("robovast.execution.data").joinpath("deliver.py").read_text()
+    imported = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "a relative import cannot resolve in the pod"
+            imported.add(node.module.split(".")[0])
+    assert imported <= set(sys.stdlib_module_names), imported - set(sys.stdlib_module_names)
+
+
+def test_the_command_runs_the_shipped_file():
+    """The sender reaches a pod as a file, as the file agent does; the command only names it."""
+    command = pod_access.deliver_command("/config/deliver.py", "/w/out", "/campaigns/c/outputs")
+    argv = shlex.split(command.split(" | ")[0])
+    assert argv == ["python3", "/config/deliver.py", "/w/out", "/campaigns/c/outputs"]
+    assert "import " not in command
+
+
+def test_the_script_is_shipped_with_the_campaign_and_reserved_at_the_config_mount(tmp_path):
+    assert execution.DELIVER_SCRIPT in execution.RESERVED_CONFIG_MOUNT_NAMES
+    (tmp_path / "s.vast").write_text("version: 7\n", encoding="utf-8")
+    (tmp_path / "s.osc").write_text("scenario x:\n    do serial:\n        wait elapsed(1s)\n",
+                                    encoding="utf-8")
+    out = tmp_path / "campaign"
+    execution.prepare_campaign_configs(str(out), {
+        "vast": str(tmp_path / "s.vast"), "scenario_file": str(tmp_path / "s.osc"),
+        "configs": [{"name": "c1", "config": {}, "_config_block": {"name": "c1"},
+                     "_read_files": []}], "execution": {"runs": 1}}, cluster=True)
+    staged = out / "_transient" / execution.DELIVER_SCRIPT
+    assert staged.read_bytes() == Path(deliver.__file__).read_bytes()
+
+
+def test_the_uploader_runs_the_sender_its_inputs_brought():
+    script = pod_upload.uploader_script("c-1", [])
+    assert f'python3 "${{CONFIG_DIR}}/{execution.DELIVER_SCRIPT}" . /campaigns/c-1/outputs |' \
+        in script
+    assert 'CONFIG_DIR="${ROBOVAST_CONFIG_DIR:-/config}"' in script
+
+
+_SIZES = {"a.log": 10, "b.mcap": 100}
+
+
+@pytest.mark.parametrize("item", [
+    {"path": "other", "size": 1, "sha256": "0" * 64},           # not asked about
+    {"path": "a.log", "size": 11, "sha256": "0" * 64},          # longer than the sender's
+    {"path": "a.log", "size": -1, "sha256": "0" * 64},
+    {"path": "a.log", "size": True, "sha256": "0" * 64},
+    {"path": "a.log", "size": "10", "sha256": "0" * 64},
+    {"path": "a.log", "size": 10, "sha256": "0" * 63},
+    {"path": "a.log", "size": 10, "sha256": "G" * 64},
+    {"path": "a.log", "size": 10},
+    "a.log",
+])
+def test_an_entry_that_is_not_an_answer_is_dropped(item):
+    assert deliver.answers({"files": [item]}, _SIZES) == {}
+
+
+def test_a_path_answered_twice_is_believed_neither_time():
+    entry = {"path": "a.log", "size": 10, "sha256": "a" * 64}
+    assert deliver.answers({"files": [entry, entry]}, _SIZES) == {}
+
+
+@pytest.mark.parametrize("reply", [None, [], "x", {"files": "x"}, {}])
+def test_a_reply_that_is_not_an_answer_raises(reply):
+    with pytest.raises(ValueError):
+        deliver.answers(reply, _SIZES)
+
+
+def _entries(tmp_path, files_):
+    for rel, data in files_.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(data)
+    return deliver.walk(str(tmp_path), ".")
+
+
+def _kinds(planned):
+    return {e.name: (k, o) for e, k, o in planned if k is not None}
+
+
+def test_held_extended_and_whole_are_decided_from_the_answer(tmp_path):
+    entries = _entries(tmp_path, {"held.mcap": b"abc", "grown.mcap": b"abcdef",
+                                  "changed.mcap": b"xyz", "new.xml": b"<x/>"})
+    reply = {"files": [
+        {"path": "held.mcap", "size": 3, "sha256": _sha(b"abc")},
+        {"path": "grown.mcap", "size": 3, "sha256": _sha(b"abc")},
+        {"path": "changed.mcap", "size": 3, "sha256": _sha(b"abc")},
+    ]}
+    planned, counts = deliver.plan(entries, reply)
+    assert _kinds(planned) == {"./held.mcap": ("held", 0), "./grown.mcap": ("tail", 3),
+                               "./changed.mcap": ("whole", 0), "./new.xml": ("whole", 0)}
+    assert counts == {"held": [1, 3], "tail": [1, 3], "whole": [2, 7]}
+
+
+def test_a_check_that_could_not_be_made_sends_every_file_whole(tmp_path, capsys):
+    entries = _entries(tmp_path, {"a.mcap": b"abc"})
+    planned, _ = deliver.plan(entries, ConnectionRefusedError("refused"))
+    assert _kinds(planned) == {"./a.mcap": ("whole", 0)}
+    assert "WARNING: the check could not be made" in capsys.readouterr().err
+
+
+def test_the_tar_carries_directories_links_tails_and_wholes(tmp_path):
+    entries = _entries(tmp_path, {"d/grown.mcap": b"abcdef", "d/held.mcap": b"abc"})
+    os.symlink("d", tmp_path / "latest")
+    entries = deliver.walk(str(tmp_path), ".")
+    reply = {"files": [{"path": "d/grown.mcap", "size": 3, "sha256": _sha(b"abc")},
+                       {"path": "d/held.mcap", "size": 3, "sha256": _sha(b"abc")}]}
+    planned, _ = deliver.plan(entries, reply)
+    buf = io.BytesIO()
+    deliver.write_tar(planned, buf)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r|") as tar:
+        members = {m.name: (m.type, m.pax_headers.get(deliver.OFFSET_HEADER),
+                            tar.extractfile(m).read() if m.isfile() else m.linkname)
+                   for m in tar}
+    assert members == {
+        ".": (tarfile.DIRTYPE, None, ""),
+        "./d": (tarfile.DIRTYPE, None, ""),
+        "./latest": (tarfile.SYMTYPE, None, "d"),
+        "./d/grown.mcap": (tarfile.REGTYPE, "3", b"def"),
+    }
+
+
+def test_keep_name_names_the_members_after_the_tree(tmp_path):
+    tree = tmp_path / "robovast_aux_x"
+    (tree / "out").mkdir(parents=True)
+    (tree / "out" / "world.yaml").write_text("w")
+    names = [e.name for e in deliver.walk(str(tree), "robovast_aux_x")]
+    assert names == ["robovast_aux_x", "robovast_aux_x/out", "robovast_aux_x/out/world.yaml"]
+    assert deliver.check_name("robovast_aux_x/out/world.yaml") == "robovast_aux_x/out/world.yaml"
+    assert deliver.check_name("./out/world.yaml") == "out/world.yaml"
+
+
+def test_the_script_runs_as_the_pod_runs_it_and_says_what_it_did(tmp_path):
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "test.xml").write_text("<x/>")
+    script = str(files("robovast.execution.data").joinpath("deliver.py"))
+    command = pod_access.deliver_command(script, str(tmp_path / "out"), "/campaigns/c/outputs")
+    sender = command.split(" | ")[0]
+    proc = subprocess.run(["sh", "-c", sender], capture_output=True, check=True,
+                          env={**os.environ, "ROBOVAST_DATA_URL": "http://127.0.0.1:9/data",
+                               "ROBOVAST_TOKEN": "t"})
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r|") as tar:
+        assert [m.name for m in tar] == [".", "./test.xml"]
+    err = proc.stderr.decode()
+    assert "WARNING: the check could not be made" in err
+    assert "1 file(s): 0 held (0 bytes not sent), 0 extended (0 bytes sent), 1 whole (4 bytes sent)" in err

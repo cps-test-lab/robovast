@@ -20,12 +20,15 @@ long.
 """
 
 import os
+from importlib.resources import files
 
 import pytest
 
 from robovast.common.errors import ExecTargetGone
+from robovast.common.execution import DELIVER_SCRIPT
 from robovast.common.variation.container_runner import ContainerSpec
-from robovast.execution.cluster_execution.container_runner import (TRANSFER_CONTAINER,
+from robovast.execution.cluster_execution.container_runner import (SENDER_DIR,
+                                                                   TRANSFER_CONTAINER,
                                                                    AuxPodSession,
                                                                    ClusterContainerRunner,
                                                                    aux_pod_name,
@@ -187,9 +190,27 @@ def test_copy_out_delivers_the_workspace_under_its_own_name(monkeypatch, staged)
     (cmd, _payload, container), = rec.calls
     assert container == TRANSFER_CONTAINER
     script = cmd[2]
-    parent, name = os.path.split(runner.workspace)
-    assert f"tar -C {parent} -cf - {name} |" in script
+    sender = os.path.join(os.path.dirname(runner.workspace), SENDER_DIR, DELIVER_SCRIPT)
+    assert f"python3 {sender} {runner.workspace} /staged/{aux_slot('pod-x')} --keep-name |" \
+        in script
     assert f'-X PUT -T - -H "Content-Type: application/x-tar" "${DATA_URL_ENV}/staged/{aux_slot("pod-x")}"' in script
+
+
+def test_the_sender_is_staged_in_the_slot_and_fetched_before_the_delivery(monkeypatch, staged):
+    """An aux pod's token reaches its slot only, so the delivery's sender reaches the pod as a
+    file there, beside the workspaces, and comes in by the slot's own fetch."""
+    runner = _runner(staged)
+    slot_dir = os.path.dirname(runner.workspace)
+    staged_sender = os.path.join(slot_dir, SENDER_DIR, DELIVER_SCRIPT)
+    with open(staged_sender, "rb") as fh:
+        assert fh.read() == files("robovast.execution.data").joinpath(DELIVER_SCRIPT).read_bytes()
+    rec = _Recorder()
+    monkeypatch.setattr(runner, "_exec", rec)
+    runner._copy_out()
+    (cmd, _payload, _container), = rec.calls
+    script = cmd[2]
+    fetch = script.index(f"/staged/{aux_slot('pod-x')}?path={SENDER_DIR}")
+    assert fetch < script.index(f"python3 {staged_sender} ")
 
 
 def test_copy_in_of_an_empty_workspace_transfers_nothing(monkeypatch, staged):

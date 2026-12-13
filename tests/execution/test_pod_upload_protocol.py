@@ -16,8 +16,11 @@ import subprocess
 import tarfile
 import time
 
+from importlib.resources import files
+
 import pytest
 
+from robovast.common.execution import DELIVER_SCRIPT
 from robovast.execution.cluster_execution import pod_upload
 from robovast.execution.cluster_execution.pod_upload import uploader_script
 
@@ -73,10 +76,14 @@ class _Pod:
     def __init__(self, tmp_path, plan: str):
         self.ipc = tmp_path / "ipc"
         self.out = tmp_path / "out"
+        self.config = tmp_path / "config"
         self.record = tmp_path / "curl"
         bin_dir = tmp_path / "bin"
-        for d in (self.ipc, self.out, self.record, bin_dir):
+        for d in (self.ipc, self.out, self.config, self.record, bin_dir):
             d.mkdir()
+        # What the pod's fetch of its inputs lands from the campaign's _transient/.
+        shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
+                     self.config / DELIVER_SCRIPT)
         fake = bin_dir / "curl"
         fake.write_text(_FAKE_CURL)
         fake.chmod(0o755)
@@ -87,10 +94,13 @@ class _Pod:
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CURL_RECORD": str(self.record),
             "CURL_PLAN": plan,
-            "ROBOVAST_DATA_URL": "http://robovast.example.com/data",
+            # Nothing listens there: the sender's check is refused at once and every
+            # file goes whole, which is what these tests read the bodies for.
+            "ROBOVAST_DATA_URL": "http://127.0.0.1:9/data",
             "ROBOVAST_TOKEN": "t",
             pod_upload.IPC_DIR_ENV: str(self.ipc),
             pod_upload.OUT_DIR_ENV: str(self.out),
+            pod_upload.CONFIG_DIR_ENV: str(self.config),
         }
 
     def start(self, script: str) -> subprocess.Popen:

@@ -17,8 +17,8 @@
 
 """The file agent of a cluster scenario pod: ships the growth of the run's files while it runs.
 
-A pod's ``/out`` reaches the campaign in one tar once the run is over (the uploader,
-``pod_upload``). This script makes the run's log files, line-format files (CSV, JSONL) and
+A pod's ``/out`` is complete in the campaign once the run is over and the uploader
+(``pod_upload``) has delivered what the campaign does not hold of it. This script makes the run's log files, line-format files (CSV, JSONL) and
 bags visible in the campaign directory **as they grow**: it watches ``/out`` with inotify,
 coalesces what changed for one second, and delivers the new bytes of each grown file to the
 data plane as a byte range -- a tar member carrying the pax header ``ROBOVAST.offset``,
@@ -30,7 +30,8 @@ which the data plane appends when its copy of the file ends at that offset
   ``rosbag2/``, ``logs/rosout_bag/`` and ``roqsim_bag/`` as every new byte, since a
   write-through bag is readable up to its last complete record; and the small files that
   appear beside a bag (``metadata.yaml``, ``message_definitions.json``) whole, each time
-  they are written. Never a data-plane temp file.
+  they are written. Never a data-plane temp file. The data plane reads the same rule to
+  know which files grow, and extends only those in place (``tar_io.grows``).
 * **Complete lines only** for a line file: a delivery ends at the last ``\\n`` of what the
   file holds, so a reader of the campaign's copy never parses half a line. The final drain
   sends the rest.
@@ -38,7 +39,7 @@ which the data plane appends when its copy of the file ends at that offset
   repaired by sending the file whole (a member without the header replaces it).
 * **Restart-safe**: the delivered offsets persist in ``/ipc/file_agent.json``.
 * **Best effort**: a failed delivery is retried on the next cycle with a bounded backoff.
-  The uploader's run-end tar is what makes the campaign's copy complete.
+  The uploader's run-end delivery is what makes the campaign's copy complete.
 
 It ends when ``done.main`` and every ``done.<sidecar>`` named on its command line exist in
 ``/ipc`` -- or when ``done.main`` has existed for ``--grace`` seconds -- with a final drain,
@@ -589,7 +590,7 @@ def drain(agent: Agent) -> bool:
 def _end(agent: Agent, ipc_dir: str, why: str) -> int:
     log(f"{why}: final drain")
     if not drain(agent):
-        log("the final drain did not complete; the uploader's tar carries the rest")
+        log("the final drain did not complete; the uploader's delivery carries the rest")
     with open(os.path.join(ipc_dir, f"done.{AGENT_CONTAINER}"), "w", encoding="utf-8"):
         pass
     return 0

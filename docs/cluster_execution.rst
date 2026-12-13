@@ -75,8 +75,8 @@ them. Internally:
    so a campaign cannot oversubscribe the cluster. Step 2 therefore paces itself
    against this rather than creating the whole plan up front.
 4. **Result collection** — Every scenario pod carries an ``uploader`` container that
-   delivers the pod's whole ``/out`` to the campaign as one tar ``PUT``, so a Job is
-   complete only when its results are in the campaign; its ``agent`` container delivers
+   delivers what the campaign does not yet hold of the pod's ``/out`` as one tar ``PUT``,
+   so a Job is complete only when its results are in the campaign; its ``agent`` container delivers
    the growth of the log and line files and of the bags while the run runs (see *Pods move bytes as tar
    streams*). The campaign directory on the
    service's **results volume** is both the durable home and the delivery mechanism:
@@ -1417,18 +1417,51 @@ Pods move bytes as tar streams
 Every pod the service launches exchanges whole trees with the service's **data plane** —
 the ``/data`` routes, listed in :doc:`http_api` under *Addressing files*: one ``GET`` of a
 tar for what it needs, one ``PUT`` of a tar for what it made. Both stream (a fetch is
-``curl | tar`` onto a mount, a delivery is ``tar | curl`` off one), so nothing is written
-twice on the pod and nothing is buffered on the service.
+``curl | tar`` onto a mount, a delivery is a tar written by the pod's sender piped into
+``curl``), so nothing is written twice on the pod and nothing is buffered on the service.
+
+**A delivery sends only what the target does not hold.** Before its ``PUT`` the sender
+(``deliver.py``) posts the path and size of every regular file of its tree to the same
+route. It reaches a pod as a file, the way the file agent does: every campaign ships it in
+its ``_transient/``, from where a scenario pod's inputs bring it to ``/config`` and a
+table-build Job's staged records bring it beside the part; an aux pod, whose token reaches
+only its staged slot, has it staged in the slot beside its workspaces. A campaign whose
+``_transient/`` lacks it was composed by an earlier release: building its tables on the
+cluster is refused, naming the campaign, which has to be run again. The data plane answers, for each
+file whose copy is no longer than the sender's, the copy's size and the SHA-256 of its bytes,
+read from the copy; the sender hashes as many of its own bytes and sends:
+
+* nothing of a file the campaign holds byte for byte;
+* the missing tail of a file the campaign holds a prefix of, as a ``ROBOVAST.offset`` member;
+* every other file whole, and every directory and symlink as a header.
+
+It is decided from the campaign's copy, never from what a sender remembers sending, so a
+restarted agent, a resync, a file rewritten or truncated after its last range, and a delivery
+retried after a failed attempt all end with the campaign's copy equal to the pod's tree. A
+check that cannot be made -- the request fails, the answer is malformed, a copy cannot be
+read -- sends the file whole and says so in the uploader's log; it costs bytes, never a file.
+
+The data plane compares every whole member with its copy as the member streams in, before
+it writes anything, so the same rule serves every whole member, whether its sender asked
+first or not -- the file agent's whole files, a file that changed after its sender asked:
+
+* a member the campaign holds byte for byte is not written and raises no change event;
+* a file that grows while a run lasts (what the file agent ships as lines or bytes) is
+  extended in place by what it lacks, so its readers see it grow;
+* any other file is written under a ``.robovast-incoming`` name and renamed into place,
+  what it shares with the copy taken from the copy, so no file that does not grow is ever
+  found cut short under its own name, and a file truncated in the pod is replaced rather
+  than truncated under a reader.
 
 * A **scenario Job** runs a ``fetch-inputs`` init container that fetches the campaign's
   inputs into ``/config`` — the campaign's ``_config/`` and ``_transient/``, with this
   cell's own files on top. Of the per-job documents in ``_transient/`` the pod asks for
   its own by tag, so what it downloads stays the same size however many jobs the campaign
-  has — and an ``uploader`` container that delivers the pod's whole
-  ``/out`` as one tar ``PUT`` once every workload container has written its done marker on
-  the shared ``/ipc`` volume. The uploader is a regular container, and that is the point:
-  **a Job is complete only when its results are in the campaign**, and a delivery that
-  could not be made is a failed Job rather than a quiet one.
+  has — and an ``uploader`` container that delivers the pod's ``/out`` once every
+  workload container has written its done marker on the shared ``/ipc`` volume. The
+  uploader is a regular container, and that is the point: **a Job is complete only when its
+  results are in the campaign**, and a delivery that could not be made is a failed Job
+  rather than a quiet one.
 
   Beside it runs an ``agent`` container, the **file agent**
   (``python3 /config/file_agent.py``, shipped in ``_transient/`` with the other run
@@ -1443,8 +1476,10 @@ twice on the pod and nothing is buffered on the service.
   and bags are readable in the campaign while it runs. The agent keeps its
   delivered offsets in ``/ipc/file_agent.json``, retries a failed delivery with a backoff,
   and after the others' done markers makes a final drain and writes ``done.agent``; the
-  uploader waits for that marker, so its tar is the pod's last delivery and the one that
-  leaves every file complete.
+  uploader waits for that marker, so its delivery is the pod's last and the one that
+  leaves every file complete: it sends nothing of what the agent already delivered, the tail
+  of what the agent fell behind on, and the files the agent does not ship (a ``test.xml``, a
+  scenario's own outputs).
 * **Aux, exec and build pods** work on a **staged slot** instead
   (``GET``/``PUT /data/staged/<slot>``), which the service stages under
   ``<results_root>/_staged/<slot>/``: scratch beside the campaigns, sharing their disk and

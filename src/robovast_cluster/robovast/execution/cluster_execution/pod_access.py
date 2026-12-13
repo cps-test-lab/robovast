@@ -31,13 +31,13 @@ such pod needs to agree on with the service:
   spec would be readable in every one of them; a slot's token is a pod-lifetime value
   in the pod's own env, scoped to a scratch tree that is deleted with it;
 * **the two shell forms** a container uses: ``curl | tar`` to land a stream on a mount,
-  ``tar | curl`` to deliver one. Both stream; neither touches the pod's disk twice;
+  and a delivery of what the data plane does not already hold, piped into ``curl``. Both
+  stream; neither touches the pod's disk twice;
 * **the retry schedule** both follow, which outlasts a service being upgraded.
 
 A pod carries nothing else that reaches a campaign.
 """
 
-import os
 import shlex
 
 #: Environment the pod reads its access from.
@@ -221,24 +221,26 @@ def fetch_command(route: str, dest: str, query: str = "", *,
             .replace("@@BACKOFF_S@@", str(int(backoff_s))))
 
 
-def deliver_command(src: str, route: str, exclude: "tuple[str, ...]" = (),
-                    *, keep_name: bool = False) -> str:
-    """Shell that streams *src* as a plain tar into ``PUT $ROBOVAST_DATA_URL<route>``.
+def deliver_command(script: str, src: str, route: str, *, keep_name: bool = False) -> str:
+    """Shell that delivers what the data plane does not hold of *src* to
+    ``PUT $ROBOVAST_DATA_URL<route>``.
 
-    ``tar`` writes to the pipe and ``curl -T -`` reads it as a chunked body: the tree is
-    never written a second time on the pod. Re-run for a retry, because a streamed body
-    cannot be replayed; the caller decides how often.
+    *script* is where the pod has the sender, :mod:`robovast.execution.data.deliver`: shipped
+    as a file with the campaign's ``_transient/``, as the file agent is, and fetched with the
+    pod's inputs. It asks the route which of the tree's files the target already holds, and
+    writes a tar of the rest -- every directory and symlink, the missing tail of a file
+    held in part, every other file whole -- which ``curl -T -`` reads as a chunked body.
+    Nothing is written a second time on the pod. Re-run for a retry, because a streamed
+    body cannot be replayed; the caller decides how often. A check that cannot be made
+    sends every file whole and says so on stderr.
 
     The plain form lands *src*'s contents at the slot's root. With *keep_name* the
     members start with *src*'s own basename, so the tree lands under that name inside
     the slot: what several trees delivered to one slot need to stay apart, when one pod
     -- and so one token, scoped to one slot -- serves them all.
     """
-    excludes = "".join(f" --exclude={shlex.quote(pattern)}" for pattern in exclude)
     url = f"${DATA_URL_ENV}{route}"
-    if keep_name:
-        parent, name = os.path.split(os.path.normpath(src))
-        tar = f'tar -C {shlex.quote(parent or "/")}{excludes} -cf - {shlex.quote(name)}'
-    else:
-        tar = f'tar -C {shlex.quote(src)}{excludes} -cf - .'
-    return f'{tar} | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"'
+    args = [shlex.quote(script), shlex.quote(src), shlex.quote(route)]
+    args += ["--keep-name"] if keep_name else []
+    return (f'python3 {" ".join(args)}'
+            f' | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"')

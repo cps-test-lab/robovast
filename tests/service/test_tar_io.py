@@ -261,6 +261,106 @@ def test_a_whole_file_after_ranges_replaces_the_file(tmp_path):
     assert out.files == 3 and out.resync == []
 
 
+# -- what the tree already holds ----------------------------------------------------------
+
+def _sha(data: bytes) -> str:
+    return __import__("hashlib").sha256(data).hexdigest()
+
+
+def test_held_answers_the_copy_no_longer_than_the_senders(tmp_path):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "system.log").write_bytes(b"one\n")
+    (tmp_path / "test.xml").write_bytes(b"<x/>")
+    (tmp_path / "long.csv").write_bytes(b"a,b\nc,d\n")
+    os.symlink("test.xml", tmp_path / "link.xml")
+    answer = tar_io.held(tmp_path, [
+        {"path": "logs/system.log", "size": 8},   # a prefix of the sender's
+        {"path": "test.xml", "size": 4},          # the same length
+        {"path": "long.csv", "size": 4},          # longer here: sent whole, so no answer
+        {"path": "link.xml", "size": 4},          # not a regular file here
+        {"path": "missing.mcap", "size": 4},
+        {"path": "../escape", "size": 4},
+        {"path": "campaign.db", "size": 4},
+    ])
+    assert answer == [
+        {"path": "logs/system.log", "size": 4, "sha256": _sha(b"one\n")},
+        {"path": "test.xml", "size": 4, "sha256": _sha(b"<x/>")},
+    ]
+
+
+def test_held_leaves_out_a_copy_it_cannot_read(tmp_path):
+    (tmp_path / "test.xml").write_bytes(b"<x/>")
+    (tmp_path / "test.xml").chmod(0)
+    try:
+        if os.access(tmp_path / "test.xml", os.R_OK):
+            pytest.skip("this user reads what mode 0 forbids")
+        assert tar_io.held(tmp_path, [{"path": "test.xml", "size": 4}]) == []
+    finally:
+        (tmp_path / "test.xml").chmod(0o644)
+
+
+def test_a_whole_member_held_byte_for_byte_is_not_written(tmp_path):
+    (tmp_path / "test.xml").write_bytes(b"<x/>" * 1000)
+    before = os.stat(tmp_path / "test.xml")
+    out = tar_io.extract_stream(_ranges([("test.xml", b"<x/>" * 1000, None)]), tmp_path)
+    after = os.stat(tmp_path / "test.xml")
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert (out.files, out.bytes, out.held_files, out.held_bytes) == (0, 0, 1, 4000)
+
+
+def test_a_whole_member_a_growing_file_holds_a_prefix_of_is_appended_in_place(tmp_path):
+    (tmp_path / "rosbag2").mkdir()
+    bag = tmp_path / "rosbag2" / "b.mcap"
+    bag.write_bytes(b"a" * 100)
+    inode = bag.stat().st_ino
+    out = tar_io.extract_stream(_ranges([("rosbag2/b.mcap", b"a" * 100 + b"b" * 50, None)]),
+                                tmp_path)
+    assert bag.read_bytes() == b"a" * 100 + b"b" * 50 and bag.stat().st_ino == inode
+    assert (out.files, out.bytes, out.held_bytes) == (1, 50, 100)
+
+
+def test_any_other_difference_is_written_whole_under_a_new_name(tmp_path):
+    """A prefix of a file that does not grow, and a changed file, are replaced: a reader
+    finds the old file or the new one, never one being written."""
+    (tmp_path / "test.xml").write_bytes(b"<x/>")
+    (tmp_path / "rosbag2").mkdir()
+    (tmp_path / "rosbag2" / "b.mcap").write_bytes(b"abcdef")
+    inodes = {n: os.stat(tmp_path / n).st_ino for n in ("test.xml", "rosbag2/b.mcap")}
+    tar_io.extract_stream(_ranges([("test.xml", b"<x/><y/>", None),
+                                   ("rosbag2/b.mcap", b"abcXYZ", None)]), tmp_path)
+    assert (tmp_path / "test.xml").read_bytes() == b"<x/><y/>"
+    assert (tmp_path / "rosbag2" / "b.mcap").read_bytes() == b"abcXYZ"
+    for name, inode in inodes.items():
+        assert os.stat(tmp_path / name).st_ino != inode, name
+    assert not list(tmp_path.rglob(f"*{tar_io.INCOMING_SUFFIX}"))
+
+
+def test_a_tail_of_a_file_that_does_not_grow_is_added_under_a_new_name(tmp_path):
+    (tmp_path / "test.xml").write_bytes(b"<x/>")
+    inode = (tmp_path / "test.xml").stat().st_ino
+    out = tar_io.extract_stream(_ranges([("test.xml", b"<y/>", 4)]), tmp_path)
+    assert (tmp_path / "test.xml").read_bytes() == b"<x/><y/>"
+    assert (tmp_path / "test.xml").stat().st_ino != inode
+    assert (out.files, out.bytes, out.resync) == (1, 4, [])
+
+
+def test_a_tail_cut_off_leaves_a_file_that_does_not_grow_as_it_was(tmp_path):
+    (tmp_path / "test.xml").write_bytes(b"<x/>")
+    full = _ranges([("test.xml", b"y" * 100000, 4)]).getvalue()
+    with pytest.raises(Exception):
+        tar_io.extract_stream(io.BytesIO(full[: len(full) // 2]), tmp_path)
+    assert (tmp_path / "test.xml").read_bytes() == b"<x/>"
+
+
+def test_a_symlink_already_there_is_not_made_again(tmp_path):
+    os.symlink("target", tmp_path / "link")
+    inode = os.lstat(tmp_path / "link").st_ino
+    tar_io.extract_stream(_tar([("link", "->target", 0o777)]), tmp_path)
+    assert os.lstat(tmp_path / "link").st_ino == inode
+    tar_io.extract_stream(_tar([("link", "->other", 0o777)]), tmp_path)
+    assert os.readlink(tmp_path / "link") == "other"
+
+
 def test_the_stream_reader_hands_pushed_chunks_to_a_blocking_reader():
     reader = tar_io.StreamReader(max_chunks=4)
     reader.push(b"abc")

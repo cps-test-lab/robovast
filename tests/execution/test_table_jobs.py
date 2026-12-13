@@ -15,8 +15,11 @@ import shutil
 import tarfile
 import types
 
+from importlib.resources import files
+
 import pytest
 
+from robovast.common.execution import DELIVER_SCRIPT
 from robovast.execution import campaign_archive
 from robovast.execution.cluster_execution.table_jobs import (TablePods, job_name,
                                                               recorded_sizing)
@@ -87,7 +90,12 @@ class _Cluster:
 
 @pytest.fixture
 def campaign(tmp_path):
-    return nav_campaign(tmp_path / "service" / "nav-2026-01-01-00000000", runs=RUNS)
+    root = nav_campaign(tmp_path / "service" / "nav-2026-01-01-00000000", runs=RUNS)
+    # What every campaign this release composes ships, and its parts deliver with.
+    (root / "_transient").mkdir(exist_ok=True)
+    shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
+                 root / "_transient" / DELIVER_SCRIPT)
+    return root
 
 
 def _pods(campaign, cluster, monkeypatch, runs_per_part, cpu=3.0):
@@ -109,6 +117,28 @@ def _reference(campaign, tmp_path):
     shutil.copytree(campaign, whole, symlinks=True)
     Campaign(str(whole)).build(workers=1, progress=False)
     return Campaign(str(whole), workers=1).sql(QUERY).to_dict("records")
+
+
+def test_a_campaign_composed_by_an_earlier_release_is_refused_before_any_job(
+        campaign, tmp_path, monkeypatch):
+    """Its _transient/ lacks the sender the parts deliver with: every part would fail its
+    delivery, so the build is refused, naming the campaign, and no Job is made."""
+    (campaign / "_transient" / DELIVER_SCRIPT).unlink()
+    cluster = _Cluster(campaign, tmp_path)
+    with pytest.raises(RuntimeError, match=f"campaign {campaign.name} was composed by an "
+                                           "earlier release.*run the campaign again"):
+        _pods(campaign, cluster, monkeypatch, runs_per_part=3).run(None)
+    assert cluster.manifests == []
+
+
+def test_a_part_delivers_with_the_sender_its_stage_brought(campaign, tmp_path, monkeypatch):
+    cluster = _Cluster(campaign, tmp_path)
+    _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(None)
+    build = cluster.manifests[0]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    assert f"&& python3 /work/{campaign.name}/_transient/{DELIVER_SCRIPT} /work/out " in build
+    name = cluster.manifests[0]["metadata"]["name"]
+    staged = tmp_path / "pods" / name / campaign.name / "_transient" / DELIVER_SCRIPT
+    assert staged.read_bytes() == (campaign / "_transient" / DELIVER_SCRIPT).read_bytes()
 
 
 def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(
