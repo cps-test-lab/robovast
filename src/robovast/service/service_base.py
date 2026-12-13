@@ -2086,6 +2086,11 @@ class ServiceBase(RobovastInterface):
         if self.campaign_is_live(campaign_id):
             raise RuntimeError(f"not exporting {campaign_id} now: it is still running, and "
                                "its records and tables are changing as it goes")
+        if request.runs is not None and not request.runs:
+            raise ValueError("runs names no run: leave it out to ship every run's recordings")
+        if request.runs and request.bags == "none":
+            raise ValueError("runs narrows the recordings that ship, and bags none ships none: "
+                             "ask for bags live, mcap or sqlite3, or leave runs out")
         tables = plan_tables(Engine([Scope(str(campaign_dir))], **query_limits()).catalog(),
                              request.tables)
         try:

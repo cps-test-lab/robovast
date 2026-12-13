@@ -1554,7 +1554,8 @@ What it contains is the request's to decide:
   install without the mcap plugin. A channel whose definition none of the three carry fails
   the export, naming the topic and the type, rather than being left out. roqsim's recording
   is not a rosbag2 and is copied as it is. ``runs`` (``config/run``, repeatable as ``--run``)
-  narrows the recordings to those runs; the tables and records stay the campaign's.
+  narrows the recordings to those runs; the tables and records stay the campaign's. It names
+  at least one run, and with ``bags`` ``none``, which ships no recording, it is refused.
 * **Records** (on by default) -- ``campaign.db``, ``_config/``, ``_execution/``,
   ``_transient/``, the metadata documents and every run's own files: everything the
   archive carries except the recordings and ``.cache``. With them, the export's

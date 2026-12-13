@@ -1028,7 +1028,8 @@ def download_cmd(campaigns, output, force, extract, raw):
                    "run's whole bag, the simulator's part its recording gives written and "
                    "merged in (mcap); or that with every rosbag2 bag in sqlite3 storage.")
 @click.option('--run', 'runs', multiple=True, metavar='CONFIG/RUN',
-              help='Ship the recordings of this run only; repeatable [default: every run].')
+              help='Ship the recordings of this run only; repeatable [default: every run]. '
+                   'Refused with --bags none.')
 @click.option('--no-records', 'records', flag_value=False, default=True,
               help="Leave the campaign's records out: campaign.db, _config/, _execution/ "
                    "and every run's own files ship by default.")

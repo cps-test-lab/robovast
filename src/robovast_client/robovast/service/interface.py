@@ -968,8 +968,8 @@ class ExportRequest(BaseModel):
     #: copied as mcap). ``none`` ships no recording.
     bags: Literal["none", "live", "mcap", "sqlite3"] = "none"
     #: The runs whose recordings ship, as ``config/run`` (``goal-1/0``); ``None`` is every run.
-    #: The tables and records are the campaign's either way. A run the campaign does not have
-    #: is refused before anything is built.
+    #: The tables and records are the campaign's either way. A run the campaign does not have,
+    #: an empty list, and runs with ``bags`` ``none`` are refused before anything is built.
     runs: Optional[list[str]] = None
     #: Whether the campaign's records ship: ``campaign.db``, ``_config/``, ``_execution/``,
     #: the metadata documents and every run's own files -- everything the archive carries

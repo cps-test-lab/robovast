@@ -160,3 +160,15 @@ def test_a_run_whose_span_is_not_known_is_named_and_not_written(tmp_path, campai
     assert status["bags"]["written"] == 0 and _Writing.asked == []
     assert "span to write is not known" in status["bags"]["failed"]["cfg/0"]
     assert "not closed" in status["bags"]["failed"]["cfg/0"]
+
+
+@pytest.mark.parametrize("body, said", [
+    ({"bags": "none", "runs": ["cfg/0"]}, "bags none ships none"),
+    ({"runs": ["cfg/0"]}, "bags none ships none"),
+    ({"bags": "live", "runs": []}, "names no run"),
+])
+def test_runs_that_would_be_ignored_are_refused_by_name(tmp_path, campaign, body, said):
+    """``runs`` narrows the recordings: with none to ship, or naming no run, it would be ignored,
+    so the request is refused before anything is built."""
+    resp, _status, _payload = _export(tmp_path, body)
+    assert resp.status_code == 400 and said in resp.json()["detail"]

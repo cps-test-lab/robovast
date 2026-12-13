@@ -251,7 +251,7 @@ def export_campaign(campaign_id: str, tables: list | None = None, format: str = 
         bags: ``none``; ``live``, as recorded; ``mcap``, whole bags, the simulator's part
             written from its recording; ``sqlite3``, that as sqlite3.
         records: Whether the campaign's records ship too.
-        runs: Only these runs' recordings (``config/run``).
+        runs: Only these runs' recordings (``config/run``); refused with ``bags`` ``none``.
 
     Returns:
         ``{campaign_id, export_id, status, path, next_step}`` plus ``url`` when this

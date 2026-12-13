@@ -163,3 +163,25 @@ def _client_with(fake, statuses):
     def _client(*_a, **_k):
         yield _Client(), "fake service"
     return _client
+
+
+def test_runs_with_no_bags_go_to_the_service_as_typed_and_its_refusal_is_printed(
+        fake, monkeypatch):
+    """The client does not drop ``--run`` for ``--bags none``: the service refuses the pair by
+    name, and the command fails with that sentence."""
+    said = ("runs narrows the recordings that ship, and bags none ships none: ask for bags "
+            "live, mcap or sqlite3, or leave runs out")
+
+    def refuse(campaign_id, request):
+        fake.requests.append((campaign_id, request))
+        raise ValueError(said)
+
+    @contextlib.contextmanager
+    def _client(*_a, **_k):
+        yield SimpleNamespace(create_export=refuse), "fake service"
+
+    monkeypatch.setattr(campaign_cli, "service_client", _client)
+    result = _run('export', 'camp-1', '--run', 'goal-1/0')
+    assert result.exit_code != 0
+    assert fake.requests[0][1].runs == ["goal-1/0"] and fake.requests[0][1].bags == "none"
+    assert said in result.output

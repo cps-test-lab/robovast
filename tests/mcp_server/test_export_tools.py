@@ -105,3 +105,19 @@ def test_the_status_is_the_services_answer(calls):
 def test_without_a_service_the_export_fails_loudly(monkeypatch):
     monkeypatch.setattr(service_access, "service_client", lambda: None)
     assert "no robovast-service" in results_lifecycle.export_campaign(_CAMPAIGN)["error"]
+
+
+def test_runs_with_no_bags_reach_the_service_and_its_refusal_is_the_answer(monkeypatch):
+    asked = []
+    said = ("runs narrows the recordings that ship, and bags none ships none: ask for bags "
+            "live, mcap or sqlite3, or leave runs out")
+
+    def _refuse(cid, req):
+        asked.append(req)
+        raise ValueError(said)
+    impl = SimpleNamespace(
+        version=lambda: VersionInfo(robovast_version="test", backend="docker"),
+        create_export=_refuse)
+    monkeypatch.setattr(service_access, "service_client", lambda: impl)
+    assert results_lifecycle.export_campaign(_CAMPAIGN, runs=["goal-1/0"]) == {"error": said}
+    assert asked[0].runs == ["goal-1/0"] and asked[0].bags == "none"
