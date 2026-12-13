@@ -187,3 +187,19 @@ def test_a_pod_stuck_behind_an_oom_killed_init_step_fails_the_work_and_is_delete
         work.run(list(range(8)))
     assert "t-g0-1" in cluster.deleted
     assert {lv for _, lv, _ in cluster.created} == {0}
+
+
+def test_with_on_failed_a_failed_or_floor_killed_job_fails_its_own_units_and_the_rest_go_on():
+    # Units that stand alone: a Job that failed, and one killed at the floor, are told to the
+    # caller with their units, nothing is shrunk or taken back, and every other Job delivers.
+    cluster = _Cluster(lambda units, level: "failed" if 2 in units else
+                       "oom" if 5 in units else "succeeded")
+    work = _work(cluster, per_job=2)
+    work.at_floor = lambda item, level: True
+    told = []
+    work.on_failed = lambda name, units, why: told.append((name, list(units), why))
+    delivered = work.run(list(range(8)))
+    assert sorted(told) == [("t-g0-1", [2, 3], "its Job failed"),
+                            ("t-g0-2", [4, 5], "its Job ran out of memory")]
+    assert sorted(u for units in delivered.values() for u in units) == [0, 1, 6, 7]
+    assert {lv for _, lv, _ in cluster.created} == {0} and not cluster.deleted

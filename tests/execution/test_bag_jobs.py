@@ -38,10 +38,13 @@ RUNS = tuple(("cfg-a", r) for r in range(3))
 class _Cluster:
     """Jobs whose pod runs here when created and ends on the next listing."""
 
-    def __init__(self, campaign, tmp_path, oom=lambda name: False, refuse=(), killed=()):
+    def __init__(self, campaign, tmp_path, oom=lambda name: False, refuse=(), killed=(),
+                 fail=lambda name: False):
         self.campaign = campaign
         self.tmp = tmp_path
         self.oom = oom
+        #: Jobs that fail for another reason than memory, their pod never run.
+        self.fail = fail
         self.refuse = set(refuse)
         #: Runs whose rebuild the kernel kills for memory inside the part's script.
         self.oom_runs = set(killed)
@@ -49,12 +52,15 @@ class _Cluster:
         self.manifests = []
         self.killed = set()
         self.deleted = []
+        #: Jobs that still run at the next listing, ending only at the one after.
+        self.slow = set()
 
     def create(self, manifest):
         self.manifests.append(manifest)
         name = manifest["metadata"]["name"]
-        if self.oom(name):
-            self.killed.add(name)
+        if self.oom(name) or self.fail(name):
+            if self.oom(name):
+                self.killed.add(name)
             self.jobs[name] = types.SimpleNamespace(active=None, succeeded=None, failed=1,
                                                     completion_time=None)
             return
@@ -94,9 +100,13 @@ class _Cluster:
                                                 completion_time="t")
 
     def list_namespaced_job(self, namespace, label_selector):
-        return types.SimpleNamespace(items=[
-            types.SimpleNamespace(metadata=types.SimpleNamespace(name=n), status=s)
-            for n, s in self.jobs.items()])
+        running = types.SimpleNamespace(active=1, succeeded=None, failed=None,
+                                        completion_time=None)
+        items = [types.SimpleNamespace(metadata=types.SimpleNamespace(name=n),
+                                       status=running if n in self.slow else s)
+                 for n, s in self.jobs.items()]
+        self.slow.clear()
+        return types.SimpleNamespace(items=items)
 
     def delete_namespaced_job(self, name, namespace, propagation_policy):
         self.deleted.append(name)
@@ -193,7 +203,7 @@ def test_a_part_whose_job_is_killed_fails_its_runs_and_is_not_tried_smaller(
     results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
                                                         told.update)
     assert set(results) == set(told) == {f"cfg-a/{r}" for r in range(3)}
-    assert all("Job failed" in r["failed"] and "bags live" in r["failed"]
+    assert all("ran out of memory" in r["failed"] and "bags live" in r["failed"]
                for r in results.values())
     levels = [int(re.search(r"-g(\d+)-", m["metadata"]["name"]).group(1))
               for m in cluster.manifests]
@@ -224,3 +234,31 @@ def test_a_campaign_whose_launch_fixed_no_simulator_image_is_refused_naming_bags
         cluster_bag_writer(campaign.name, str(campaign), namespace="ns", kube_context=None,
                            cluster_config=None, admission=None)
     assert "bags live" in str(err.value)
+
+
+@pytest.mark.parametrize("how, said", [("oom", "ran out of memory"), ("fail", "Job failed")])
+def test_a_part_whose_job_fails_fails_only_its_own_runs(campaign, tmp_path, monkeypatch, how,
+                                                       said):
+    """One run a part: the Job of cfg-a/1's part is killed for memory, or fails, while the
+    others still run; that run fails naming why, and the other parts' runs are written."""
+    import robovast.execution.cluster_execution.bag_jobs as bag_jobs
+    monkeypatch.setattr(bag_jobs, "BAG_RUNS_PER_PART", 1)
+    holder = {}
+
+    def hit(name):
+        return holder["pods"].parts.get(name) == ["cfg-a/1"]
+    cluster = _Cluster(campaign, tmp_path, **{how: hit})
+    holder["pods"] = _pods(campaign, cluster, monkeypatch)
+    create = cluster.create
+
+    def create_slow(manifest):
+        create(manifest)
+        if not hit(manifest["metadata"]["name"]):
+            cluster.slow.add(manifest["metadata"]["name"])
+    holder["pods"].create_job = create_slow
+    out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
+    told = {}
+    results = holder["pods"].run(plan_run_bags(campaign, None), out, told.update)
+    assert said in results["cfg-a/1"]["failed"] and "bags live" in results["cfg-a/1"]["failed"]
+    assert results["cfg-a/0"]["bag"] and results["cfg-a/2"]["bag"]
+    assert set(told) == {f"cfg-a/{r}" for r in range(3)} and len(cluster.manifests) == 3

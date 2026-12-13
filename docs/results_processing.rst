@@ -1570,7 +1570,9 @@ order, the simulator's first at an equal time; on the shared ``/tf`` a live mess
 bridge's gives way to the simulator's; the live bag's split files in order and its message
 definitions kept. On a cluster this runs as Jobs of up to ten runs each, written one after
 another, in the simulator image the campaign's launch recorded and on a CPU node like the runs',
-sized for whether a camera is drawn. A run killed for memory, or whose Job fails, fails alone.
+sized for whether a camera is drawn. A run killed for memory fails alone; a Job that fails or
+is killed fails only its own runs, and the other Jobs go on; a Job that cannot start ends the
+writing, and the runs not yet written fail, naming why.
 The export's status says how far it is (``bags``: runs, written, the runs that failed and why,
 those that lack a topic and which). A run that cannot be written ships its live bag and is
 named; a service that cannot run the simulator refuses whole bags by name, and ``live`` is what

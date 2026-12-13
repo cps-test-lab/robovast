@@ -37,8 +37,8 @@ what it does**, not from the system under test: :data:`MEMORY_WITH_CAMERA` per p
 of it rebuilds a camera, :data:`MEMORY_WITHOUT_CAMERA` when not, and the disk to stage, write
 and merge. A part writes its runs one after another, so a smaller part would need no less
 memory: a run the kernel kills for memory fails alone (:data:`OOM_STATUSES`), and a Job that
-fails -- killed whole, or unable to start -- fails the runs it had, each naming why, while the
-export goes on with the rest.
+fails or is killed whole fails the runs it had, each naming why, while the other parts go on.
+A part that cannot start ends the writing: the runs not yet written fail, naming why.
 """
 
 from __future__ import annotations
@@ -296,22 +296,30 @@ class BagPods:
             results.update(update)
             report(update)
 
+        def failed(name, _units, why):
+            update = {key: {"failed": f"{why} ({name}){AS_RECORDED}"}
+                      for key in self.parts.get(name, [])}
+            results.update(update)
+            report(update)
+
         work = ShrinkingJobs(
             admission=self.admission, owner_prefix=f"{self.campaign_id}#bags-{self.build}",
             batch_api=self.batch_api, core_api=self.core_api, namespace=self.namespace,
             label_selector=self.label_selector, make_items=make_items,
             # A part writes its runs one after another, so a smaller part needs no less memory:
             # a run the kernel kills for memory fails alone (OOM_STATUSES), and a part whose
-            # Job is killed is not tried again smaller.
+            # Job is killed or fails fails its own runs (on_failed), not tried again smaller,
+            # while the other parts go on.
             at_floor=lambda item, level: True,
             submit_kwargs={"started_at": self.started_at, "priority": BAGS_PRIORITY,
                            "campaign": self.campaign_id},
-            poll_seconds=self.poll_seconds, on_delivered=delivered)
+            poll_seconds=self.poll_seconds, on_delivered=delivered, on_failed=failed)
         try:
             work.run(units, should_stop=should_stop)
         except ShrinkingFailed as exc:
-            # The runs no Job delivered fail with the reason; what was delivered stands.
-            update = {key: {"failed": f"its Job failed: {exc}{AS_RECORDED}"}
+            # A part that cannot start, or a stop, ends the writing: the runs no Job delivered
+            # fail with the reason; what was delivered stands.
+            update = {key: {"failed": f"its part was not written: {exc}{AS_RECORDED}"}
                       for keys in self.parts.values() for key in keys if key not in results}
             results.update(update)
             report(update)
