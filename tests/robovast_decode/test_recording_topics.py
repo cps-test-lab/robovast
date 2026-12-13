@@ -248,3 +248,24 @@ def test_a_topic_the_recording_keeps_as_rebuilt_is_its_table_drawn_again(tmp_pat
     rows = _rows(campaigns["live"], "rosbag2_rear_scan")
     assert rows == _rows(campaigns["full"], "rosbag2_rear_scan") != []
     assert _recording(campaigns["live"])[(ROQSIM_TOPICS, "/rear/scan")]["messages"] == len(rows)
+
+
+def test_a_recording_never_closed_fails_the_tables_the_live_bag_left_out_to_it(tmp_path):
+    """A run stopped while roqsim recorded leaves its recording without a footer: nothing can be
+    listed from it, but the live bag still left /odom and /scan out to it, so their tables are
+    named and fail saying why, rather than the run having none."""
+    live = _campaign(tmp_path / "live", "rosbag2_live")
+    recording = live / "cfg" / "0" / "roqsim_bag" / "roqsim.mcap"
+    data = recording.read_bytes()
+    recording.write_bytes(data[:len(data) // 2])
+    (live / "cfg" / "_config").mkdir(parents=True)
+    (live / "cfg" / "_config" / "recording.config").write_text(yaml.safe_dump({"ros2": {
+        "left_out": [{"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"},
+                     {"topic": "/scan", "type": "sensor_msgs/msg/LaserScan",
+                      "given_as": "stored"}]}}))
+    tables = available_tables(str(live))
+    for table in SIMULATOR_TABLES:
+        assert tables[table]["runs"] == 1
+    report = build(str(live))
+    for table in SIMULATOR_TABLES:
+        assert "was not closed" in report.failed[table]["cfg/0"]

@@ -86,6 +86,21 @@ def left_out(campaign_dir: str, config_name: str) -> Dict[str, str]:
             for row in (doc.get("ros2") or {}).get("left_out") or [] if row.get("topic")}
 
 
+def promised_topics(campaign_dir: str, config_name: str) -> Dict[str, str]:
+    """``{topic: type}`` *config_name*'s live bag left out because the simulator's recording
+    keeps it (``stored`` or ``rebuilt`` in its ``recording.config``): the topics whose tables
+    that recording owes, readable or not. Empty without the file."""
+    import yaml  # pylint: disable=import-outside-toplevel
+    path = os.path.join(campaign_dir, config_name, "_config", RECORDING_CONFIG)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh) or {}
+    return {row["topic"]: _canonical(row.get("type") or "")
+            for row in (doc.get("ros2") or {}).get("left_out") or []
+            if row.get("topic") and row.get("given_as") in _KEPT}
+
+
 def left_out_note(campaign_dir: str, config_name: str, run_key: str, topic: str,
                   recorded: Dict[str, str]) -> Optional[str]:
     """Why *topic* is not in run *run_key*'s bag, when its live bag left it out, and where it
@@ -324,4 +339,5 @@ def _interpolate(pairs: list, x: float) -> float:
 
 
 __all__ = ["BagClock", "LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "bridge_topics",
+           "promised_topics",
            "decode_recording", "left_out", "left_out_note"]

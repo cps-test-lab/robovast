@@ -1359,7 +1359,8 @@ every topic its **own recording gives**: kept as published (``stored``: ``/odom`
 recording under the names they have from a bag (``rosbag2_odom``), cut to the span the live bag
 covers, once that bag is closed; their ``timestamp`` is the simulator's stamp on the live bag's
 clock -- its wall time, mapped through the recording's clock, when the bag logs wall time --
-where a bag logs the recorder's receipt.
+where a bag logs the recorder's receipt. A run stopped while the simulator recorded leaves its
+recording unclosed: the tables of the topics its live bag left out to it fail, naming why.
 The run's **whole bag** is written on request (:ref:`results-export`). Which streams those are
 is the simulator's to say (:ref:`on_demand_streams <simulators>`), for each configuration's
 world and overrides, and it is

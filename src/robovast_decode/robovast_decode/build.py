@@ -66,7 +66,7 @@ from .framing import Channel, McapTail, Message, has_footer, summary_channels
 from .ground_truth import GROUND_TRUTH
 from .handlers import HandlerError, Videos
 from .layout import YAML_LOADER, job_links, run_dirs
-from .recording_topics import BagClock, bridge_topics, decode_recording
+from .recording_topics import BagClock, bridge_topics, decode_recording, promised_topics
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
 from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
@@ -237,12 +237,15 @@ def recorded_topics(bag_dir: str) -> Dict[str, str]:
     return topics
 
 
-def topics_of(role: str, bag_dir: str) -> Dict[str, str]:
+def topics_of(role: str, bag_dir: str, promised: Optional[Dict[str, str]] = None
+              ) -> Dict[str, str]:
     """``{topic: type}`` a recording gives in *role*: its channels, or for
     :data:`~.registry.ROQSIM_TOPICS` the ROS 2 topics roqsim's recording keeps the bridge's
-    messages of."""
+    messages of, and the *promised* ones (:func:`~.recording_topics.promised_topics`) the
+    live bag left out to it: a recording that does not give one, or cannot be read, fails its
+    table by name rather than leaving the run without it."""
     if role == ROQSIM_TOPICS:
-        return bridge_topics(bag_dir)
+        return {**(promised or {}), **bridge_topics(bag_dir)}
     return recorded_topics(bag_dir)
 
 
@@ -392,8 +395,9 @@ def _build_run(campaign_dir: str, campaign_id: str, run: Run, groups: Dict[str, 
     # {table: sources} of each bag table: the one recording it comes from, which is what
     # its entry is current against, rows or none.
     bag_sources: Dict[str, dict] = {}
+    promised = promised_topics(campaign_dir, run.config_name)
     for role, bag_dir in sources:
-        recorded = topics_of(role, bag_dir)
+        recorded = topics_of(role, bag_dir, promised)
         plan = plan_for(role, recorded, groups.get(role),
                         taken=held if role == ROQSIM_TOPICS else claimed)
         claimed.update({t: role for t in plan.tables})
@@ -502,6 +506,11 @@ def _held(role: str, plan, recorded: Dict[str, str]) -> Dict[str, str]:
 def _decode_recording_topics(run: Run, bag_dir: str, handlers):
     """:func:`decode_recording` over *handlers*, on the scenario recording's clock."""
     try:
+        if not recording_closed(ROQSIM_TOPICS, bag_dir):
+            raise HandlerError(
+                f"roqsim's recording of the run ({os.path.basename(bag_dir)}) was not closed "
+                "(no footer: the run was stopped while it recorded, or it still runs), so the "
+                "simulator topics its live bag left out to it cannot be read")
         clock = run_clock(run, bag_dir)
     except HandlerError as exc:
         report = BagReport(bag_dir)
@@ -805,10 +814,12 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
             continue
         bag_tables = set()
         held: Dict[str, str] = {}
+        promised = promised_topics(campaign_dir, run.config_name)
         for role, bag_dir in _sources(run):
-            plan = plan_for(role, topics_of(role, bag_dir), groups.get(role),
+            recorded = topics_of(role, bag_dir, promised)
+            plan = plan_for(role, recorded, groups.get(role),
                             taken=held if role == ROQSIM_TOPICS else None)
-            held.update(_held(role, plan, topics_of(role, bag_dir)))
+            held.update(_held(role, plan, recorded))
             for table in plan.tables:
                 bag_tables.add(table)
                 keys.setdefault(table, set()).add(run.key)
