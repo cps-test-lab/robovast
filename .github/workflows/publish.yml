@@ -189,7 +189,8 @@ jobs:
   #
   # Order follows the dependency edges: `robovast` requires `robovast-client` and pins
   # `robovast-sim-roqsim` at exactly this version, so both precede it; `robovast-decode`
-  # depends on nothing of ours and `robovast-data` on it alone, and both precede it too;
+  # depends on nothing of ours, `robovast-data` and `robovast-sim-roqsim` on it alone, and
+  # all precede it too;
   # `robovast-nav` and `robovast-cluster` require `robovast ^2`, so they follow it.
 
   publish-robovast-client:
@@ -213,7 +214,7 @@ jobs:
 
   publish-robovast-sim-roqsim:
     name: Publish robovast-sim-roqsim
-    needs: build
+    needs: [build, publish-robovast-decode]
     runs-on: ubuntu-latest
     environment:
       name: ${{ needs.build.outputs.target }}
