@@ -216,3 +216,35 @@ def test_poses_from_the_live_tf_beside_tables_from_the_recording(tmp_path, needs
     assert poses == sorted(_rows(full, "poses"), key=key)
     assert {r["frame"] for r in poses} >= {"odom", "base_link"}
     assert _rows(live, "rosbag2_odom") == _rows(full, "rosbag2_odom")
+
+
+REBUILT = Path(__file__).parent / "fixtures" / "bridge_run_rebuilt"
+
+
+def test_a_topic_the_recording_keeps_as_rebuilt_is_its_table_drawn_again(tmp_path,
+                                                                       needs_converter):
+    """``/rear/scan`` costs more than a recording stores, so roqsim keeps it as rebuilt: its
+    table is drawn again from the recorded state, the rows the bag of every topic gives."""
+    import tempfile
+
+    # Where the recording names its world (make_bridge_run.REBUILT_WORLD): rebuilding loads it.
+    world = Path(tempfile.gettempdir()) / "bridge_run_rebuilt_world"
+    world.mkdir(exist_ok=True)
+    shutil.copy(REBUILT / "s.xml", world / "s.xml")
+    campaigns = {}
+    for name, bag in (("full", "rosbag2_all"), ("live", "rosbag2_live")):
+        run = tmp_path / name / "cfg" / "0"
+        (run / "roqsim_bag").mkdir(parents=True)
+        shutil.copy(REBUILT / "roqsim.mcap", run / "roqsim_bag" / "roqsim.mcap")
+        shutil.copytree(REBUILT / bag, run / "rosbag2")
+        (run / "test.xml").write_text("<testsuite/>")
+        (tmp_path / name / "_transient").mkdir()
+        (tmp_path / name / "_transient" / "job_links.yaml").write_text("{}\n")
+        campaigns[name] = tmp_path / name
+    assert available_tables(str(campaigns["live"]))["rosbag2_rear_scan"]["runs"] == 1
+    for campaign in campaigns.values():
+        report = build(str(campaign), tables=["rosbag2_rear_scan"])
+        assert not report.failed, report.failed
+    rows = _rows(campaigns["live"], "rosbag2_rear_scan")
+    assert rows == _rows(campaigns["full"], "rosbag2_rear_scan") != []
+    assert _recording(campaigns["live"])[(ROQSIM_TOPICS, "/rear/scan")]["messages"] == len(rows)

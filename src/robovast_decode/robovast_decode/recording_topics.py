@@ -35,10 +35,12 @@ by construction:
   that step (:class:`BagClock`) -- where a live bag logs when the recorder received it: the same
   step or a tick later.
 
-Which topics: the outputs the bridge bound that the recording stores (``record: stored``), less
-those the live bag keeps whatever the campaign asks (:data:`LEFT_TO_LIVE`). Listing them reads the
-recording's metadata only; reading their messages needs ``roqsim_ros_messages``, and a build
-without it fails each such table by name rather than leaving it empty.
+Which topics: the outputs the bridge bound that the recording keeps -- stored as given
+(``record: stored``) or drawn again from the recorded state (``record: rebuilt``) -- less those
+the live bag keeps whatever the campaign asks (:data:`LEFT_TO_LIVE`). Listing them reads the
+recording's metadata only; reading their messages needs ``roqsim_ros_messages``, and a rebuilt
+one also the run's world, which roqsim rebuilds from where the recording names it. A build
+without either fails each such table by name rather than leaving it empty.
 """
 
 from __future__ import annotations
@@ -65,6 +67,8 @@ RECORDING_CONFIG = "recording.config"
 _TRANSPORTS = "roqsim.transports"
 _ENDPOINTS = "roqsim.endpoints"
 _OUTPUTS = "outputs/"
+#: How a recording keeps an output whose topic is read from it: as given, or drawn again.
+_KEPT = ("stored", "rebuilt")
 
 
 def left_out(campaign_dir: str, config_name: str) -> Dict[str, str]:
@@ -134,7 +138,8 @@ def _read_metadata(path: str, mtime_ns: int, size: int) -> Tuple[dict, frozenset
 
 
 def bridge_topics(bag_dir: str) -> Dict[str, str]:
-    """``{topic: type}`` the run's ROS 2 bridge published from outputs the recording stores.
+    """``{topic: type}`` the run's ROS 2 bridge published from outputs the recording keeps,
+    stored or rebuilt.
 
     Read from the recording's metadata alone, so listing needs no simulator. A recording with
     no ROS 2 bridge, or one still being written, gives none.
@@ -156,8 +161,8 @@ def bridge_topics(bag_dir: str) -> Dict[str, str]:
         for path_, binding in (bridge.get("bindings") or {}).items():
             topic = binding.get("topic")
             if (binding.get("direction") != "out" or not topic or binding.get("static")
-                    or topic in LEFT_TO_LIVE or records.get(path_) != "stored"
-                    or path_ not in outputs):
+                    or topic in LEFT_TO_LIVE or records.get(path_) not in _KEPT
+                    or (records.get(path_) == "stored" and path_ not in outputs)):
                 continue
             topics.setdefault(topic, _canonical(binding.get("type", "")))
     return topics
@@ -214,7 +219,9 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
     recorded: Dict[str, str] = {}
     try:
         with Export(path) as export:
-            plans = [p for p in export.plan(rebuild=False)
+            # Rebuilt streams too: only the wanted ones are drawn, and bulk ones (a camera) are
+            # never wanted here, since they are no table.
+            plans = [p for p in export.plan(rebuild=True)
                      if p.topic in wanted and not p.left_out]
             for plan in plans:
                 if plan.refused:

@@ -15,7 +15,8 @@ alone): ``rosbag2_live/`` holds only ``/tf`` -- the bridge's, which the stack sh
 ``/clock``, what the run's recorder keeps once the recording gives the rest; ``rosbag2_late/`` the
 same from 1 s to 2 s; ``rosbag2_live_wall/`` ``rosbag2_live/`` as a recorder on wall time
 (``use_sim_time: false``) logs it, each message at the simulator's wall time of its step, read
-from the recording's ``clock`` channel.
+from the recording's ``clock`` channel. ``bridge_run_rebuilt/`` (``--rebuilt`` writes it alone)
+is a run whose recording keeps a lidar as rebuilt (:func:`rebuilt_run`).
 The tests build the tables of the bridge's topics from the recording and from ``rosbag2_all``
 and hold them equal; a recorder that logged on receipt
 would differ only in ``timestamp``.
@@ -186,6 +187,60 @@ def derived_bags() -> None:
                to_log=_clock_to_wall(HERE / "roqsim.mcap"))
 
 
+#: The scene of ``bridge_run_rebuilt``: ``SCENE`` with a second lidar site, behind the first.
+SCENE_REBUILT = SCENE.replace('<site name="scan" pos="0 0 .3"/>',
+                              '<site name="scan" pos="0 0 .3"/><site name="rear" pos="0 0 .4"/>')
+
+#: Where ``bridge_run_rebuilt``'s world is loaded from, under the temporary directory: its
+#: recording names it, and rebuilding an output from the recording loads the world from there
+#: (the tests write ``bridge_run_rebuilt/s.xml`` back to it).
+REBUILT_WORLD = "bridge_run_rebuilt_world"
+
+
+def rebuilt_run() -> None:
+    """``bridge_run_rebuilt/``: a run whose bridge also published a lidar costing more than a
+    recording stores (``/rear/scan``, 4000 rays at 20 Hz), so its recording keeps it as
+    rebuilt -- drawn again from the recorded state -- beside the stored odometry and scan.
+    ``rosbag2_all/`` is the bag of every topic, ``rosbag2_live/`` its ``/tf`` and ``/clock``,
+    ``s.xml`` the scene, which a reader that rebuilds the lidar loads."""
+    here = HERE.parent / "bridge_run_rebuilt"
+    shutil.rmtree(here, ignore_errors=True)
+    here.mkdir(parents=True)
+    work = Path(tempfile.gettempdir()) / REBUILT_WORLD
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    (work / "s.xml").write_text(SCENE_REBUILT)
+    (here / "s.xml").write_text(SCENE_REBUILT)
+    world = work / "w.yaml"
+    world.write_text(yaml.safe_dump({
+        "sim": {"world": "s.xml"},
+        "components": [{"lidar": {"site": "scan", "range_stddev": 0.05, "rate_hz": 10},
+                        "name": "front"},
+                       {"lidar": {"site": "rear", "rays": 4000, "rate_hz": 20,
+                                  "namespace": "rear"}, "name": "rear"}]}))
+    engine = Engine(load_config(str(world)))
+    engine.plugins.append(Wheels({}, name="wheels"))
+    engine.plugins.append(Ros2Bridge({"frame_prefix": ""}, name="ros2_bridge"))
+    engine.ctx.seed = 9
+    engine.setup()
+    engine.reset()
+    rec = StateRecorder(engine.ctx, here / "roqsim.mcap", snap_fps(25, 0.01), world="w.yaml",
+                        config=engine.config)
+    for _ in range(100):
+        engine.step()
+        rec.sample(engine.ctx)
+    rec.close()
+    engine.shutdown()
+    cwd = os.getcwd()
+    os.chdir(here)
+    try:
+        run_export(Path("roqsim.mcap"), Path("rosbag2_all"))
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(work)
+    derive_bag(here / "rosbag2_all", here / "rosbag2_live", ["/tf", "/clock"])
+
+
 def main():
     shutil.rmtree(HERE, ignore_errors=True)
     HERE.mkdir(parents=True)
@@ -229,4 +284,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--derived"]:     # the derived bags alone, from the fixture as it is
         derived_bags()
         sys.exit(0)
+    if sys.argv[1:] == ["--rebuilt"]:     # bridge_run_rebuilt alone
+        rebuilt_run()
+        sys.exit(0)
     main()
+    rebuilt_run()
