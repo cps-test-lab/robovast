@@ -39,7 +39,7 @@
 # through roqsim_ros_messages, the converter the run's bridge published with -- so it carries the
 # roqsim that wrote the recordings it reads.
 ARG ROQSIM_REPO=https://github.com/cps-test-lab/roqsim.git
-ARG ROQSIM_REF=91c867c25b45bafbc79e80b9fc5843217abe777a
+ARG ROQSIM_REF=e8540c86d26d9d5e3c410d0ee6f3c505f1f930e3
 
 # Cloned as container/robovast/Dockerfile.roqsim clones it, for the reasons given there: a commit,
 # not a branch; an optional token as a BuildKit secret; overridable with
