@@ -27,7 +27,8 @@ import yaml
 from robovast.execution import campaign_archive
 from robovast.execution.cluster_execution.bag_jobs import (BAG_RUNS_PER_PART, MEMORY_WITH_CAMERA,
                                                             MEMORY_WITHOUT_CAMERA, BagPods,
-                                                            cluster_bag_writer, read_result)
+                                                            cluster_bag_writer, finish,
+                                                            read_result)
 from robovast.service.exports import plan_run_bags
 from tests.robovast_data.conftest import nav_campaign
 
@@ -225,6 +226,20 @@ def test_a_part_without_a_camera_asks_for_less(campaign, tmp_path, monkeypatch):
 def test_a_run_without_a_result_says_so(tmp_path):
     assert read_result(tmp_path, "cfg/0") == {
         "failed": "the job delivered no result for this run"}
+
+
+def test_a_part_cut_short_by_a_recording_error_is_no_bag_written(tmp_path):
+    """Exit 4 without the record that names refused topics is the rebuild failing part-way:
+    the bag it left is not merged into a whole one."""
+    sim = tmp_path / "sim"
+    shutil.copytree(FIXTURE / "rosbag2_all", sim)
+    Path(f"{sim}.status").write_text("4\n")
+    Path(f"{sim}.err").write_text("roqsim rebuild: the recording ends inside a chunk\n")
+    result = finish(str(sim), str(FIXTURE / "rosbag2_live"), str(tmp_path / "whole"),
+                    str(tmp_path / "recording.config"), str(FIXTURE))
+    assert not result["written"]
+    assert "exit 4" in result["failed"] and "ends inside a chunk" in result["failed"]
+    assert not (tmp_path / "whole" / "rosbag2").exists()
 
 
 def test_a_campaign_whose_launch_fixed_no_simulator_image_is_refused_naming_bags_live(campaign):

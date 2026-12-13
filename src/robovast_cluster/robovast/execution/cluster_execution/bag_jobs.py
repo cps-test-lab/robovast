@@ -358,7 +358,9 @@ def finish(sim: str, live: str, whole: str, recording_config: str, recording: st
             raise RuntimeError(
                 f"the simulator ran out of memory writing the run's part (exit {status}: killed "
                 f"at the part's memory limit); its bag ships as recorded{AS_RECORDED}")
-        if status not in (0, 4) or not os.path.isdir(sim):
+        # 4 is a bag with some topics refused only with the record that names them; without one
+        # it is the recording failing part-way through, and what was written is no whole part.
+        if status not in (0, 4) or (status == 4 and not record) or not os.path.isdir(sim):
             err = Path(sim + ".err").read_text() if Path(sim + ".err").is_file() else ""
             raise RuntimeError(f"the simulator wrote no bag (exit {status}): "
                                f"{err.strip()[-500:] or 'no output'}; its bag ships as "
