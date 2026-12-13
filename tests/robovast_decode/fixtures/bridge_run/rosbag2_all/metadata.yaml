@@ -107,5 +107,5 @@ rosbag2_bagfile_information:
       nanoseconds: 2990000000
     message_count: 630
   custom_data:
-    roqsim.source: /work/packages/robovast/tests/robovast_decode/fixtures/bridge_run/roqsim.mcap
+    roqsim.source: roqsim.mcap
   ros_distro: jazzy

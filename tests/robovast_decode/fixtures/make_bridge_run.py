@@ -21,7 +21,9 @@ the type table's resolution, the frame prefix, the transform it derives, the clo
 roqsim_ros_messages' own export tests use it.
 """
 
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -106,12 +108,17 @@ class Ros2Bridge(BridgeBase):
 def main():
     shutil.rmtree(HERE, ignore_errors=True)
     HERE.mkdir(parents=True)
-    work = HERE / "_work"
+    # The recording keeps the directory its world was loaded from and the path of the recording
+    # each bag was written from: the world goes to a scratch directory of a fixed name, and the
+    # bags are written from the recording by a relative path, so the fixture names no directory
+    # of the machine that made it.
+    work = Path(tempfile.gettempdir()) / "bridge_run_world"
+    shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     (work / "s.xml").write_text(SCENE)
     world = work / "w.yaml"
     world.write_text(yaml.safe_dump({
-        "sim": {"world": str(work / "s.xml")},
+        "sim": {"world": "s.xml"},
         "components": [{"lidar": {"site": "scan", "range_stddev": 0.05, "rate_hz": 10},
                          "name": "front"}]}))
     engine = Engine(load_config(str(world)))
@@ -128,13 +135,14 @@ def main():
     rec.close()
     engine.shutdown()
     shutil.rmtree(work)
-    state = HERE / "roqsim.mcap"
+    os.chdir(HERE)
+    state = Path("roqsim.mcap")
     # The bag a recorder of every topic would hold; the one a recorder that leaves out what the
     # recording gives would hold; and that one over a shorter span, as a recorder that subscribed
     # late and stopped early.
-    run_export(state, HERE / "rosbag2_all")
-    run_export(state, HERE / "rosbag2_live", patterns=["/tf", "/clock"])
-    run_export(state, HERE / "rosbag2_late", patterns=["/tf", "/clock"], start=1.0, stop=2.0)
+    run_export(state, Path("rosbag2_all"))
+    run_export(state, Path("rosbag2_live"), patterns=["/tf", "/clock"])
+    run_export(state, Path("rosbag2_late"), patterns=["/tf", "/clock"], start=1.0, stop=2.0)
 
 
 if __name__ == "__main__":
