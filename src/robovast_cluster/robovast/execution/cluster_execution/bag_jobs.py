@@ -27,9 +27,10 @@ parts as a campaign's tables are (:mod:`.table_jobs`), and each part is one Job:
   recorded) runs the backend's rebuild command for each run, one after another
   (:meth:`~robovast.common.simulators.SimulatorBackend.rebuild_bag`), on the node's own
   renderer -- a CPU node, as the runs had;
-* ``merge`` (the controller image, which carries the decoder) merges each run's two bags
-  (``robovast-decode merge``) and delivers them, with one result document per run, into the
-  export's scratch over the outputs route.
+* ``merge`` (the controller image, which carries the decoder) runs :func:`finish` for each
+  run (``python3 -m robovast.execution.cluster_execution.bag_jobs finish``), which merges the
+  run's two bags on its live bag's clock and writes the run's result document, then delivers
+  the part into the export's scratch over the outputs route.
 
 A run that cannot be written fails alone: its result says why and the Job goes on. **Sized from
 what it does**, not from the system under test: :data:`MEMORY_WITH_CAMERA` per part when a run
