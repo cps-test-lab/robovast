@@ -3091,11 +3091,6 @@ export interface components {
                 [key: string]: string;
             };
             /**
-             * Renderer
-             * @default run
-             */
-            renderer: string;
-            /**
              * Runs
              * @default 0
              */

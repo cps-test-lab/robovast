@@ -1004,8 +1004,6 @@ class ExportBags(BaseModel):
     incomplete: dict[str, str] = Field(default_factory=dict)
     #: ``queued``, ``rebuilding`` or ``done``.
     stage: str = ""
-    #: What the cameras are drawn with: ``run``, the renderer and kind of device the run had.
-    renderer: str = "run"
 
 
 class ExportStatus(BaseModel):

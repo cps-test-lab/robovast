@@ -88,7 +88,7 @@ describe('the line on the bags', () => {
 
   it('counts the runs written and the failed, and the stage until done', () => {
     const bags = { runs: 1000, written: 37, failed: { 'a/0': 'x', 'b/0': 'y' }, incomplete: {},
-                   stage: 'rebuilding', renderer: 'run' }
+                   stage: 'rebuilding' }
     expect(bagsLine(bags)).toBe('bags: 37/1000 runs written (2 failed), rebuilding')
     expect(bagsLine({ ...bags, written: 998, stage: 'done' }))
       .toBe('bags: 998/1000 runs written (2 failed)')

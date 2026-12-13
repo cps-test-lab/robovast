@@ -105,7 +105,7 @@ def test_a_run_whose_bag_left_out_the_simulators_part_ships_its_whole_bag(tmp_pa
     _resp, status, payload = _export(tmp_path, {"bags": "mcap", "records": False})
     assert status["error"] == "", status
     assert status["bags"]["runs"] == 1 and status["bags"]["written"] == 1
-    assert status["bags"]["stage"] == "done" and status["bags"]["renderer"] == "run"
+    assert status["bags"]["stage"] == "done"
     assert status["bags"]["incomplete"] == {"cfg/0": "/cam/image: no tick states"}
     whole = sorted(p.name for p in WHOLE.iterdir())
     for name in whole:
