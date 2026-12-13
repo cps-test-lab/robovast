@@ -27,7 +27,7 @@ import yaml
 from robovast.execution import campaign_archive
 from robovast.execution.cluster_execution.bag_jobs import (BAG_RUNS_PER_PART, MEMORY_WITH_CAMERA,
                                                             MEMORY_WITHOUT_CAMERA, BagPods,
-                                                            read_result)
+                                                            cluster_bag_writer, read_result)
 from robovast.service.exports import plan_run_bags
 from tests.robovast_data.conftest import nav_campaign
 
@@ -38,11 +38,13 @@ RUNS = tuple(("cfg-a", r) for r in range(3))
 class _Cluster:
     """Jobs whose pod runs here when created and ends on the next listing."""
 
-    def __init__(self, campaign, tmp_path, oom=lambda name: False, refuse=()):
+    def __init__(self, campaign, tmp_path, oom=lambda name: False, refuse=(), killed=()):
         self.campaign = campaign
         self.tmp = tmp_path
         self.oom = oom
         self.refuse = set(refuse)
+        #: Runs whose rebuild the kernel kills for memory inside the part's script.
+        self.oom_runs = set(killed)
         self.jobs = {}
         self.manifests = []
         self.killed = set()
@@ -68,7 +70,7 @@ class _Cluster:
             argv = shlex.split(line.split(";")[1].split(">")[0])
             state, out = (a.replace("/work", str(work)) for a in argv[1:3])
             run_key = os.path.relpath(Path(state).parents[1], work / self.campaign.name)
-            status = 2 if run_key in self.refuse else 0
+            status = 2 if run_key in self.refuse else 137 if run_key in self.oom_runs else 0
             if not status:
                 shutil.copytree(FIXTURE / "rosbag2_all", out)
                 Path(out + ".json").write_text(json.dumps({
@@ -164,20 +166,38 @@ def test_a_run_the_simulator_cannot_write_fails_alone(campaign, tmp_path, monkey
                                                         lambda update: None)
     assert "exit 2" in results["cfg-a/1"]["failed"] and results["cfg-a/1"]["bag"] is None
     assert "refused by the stand-in" in results["cfg-a/1"]["failed"]
+    # What the user does to have every run's bag regardless.
+    assert "bags live" in results["cfg-a/1"]["failed"]
     assert results["cfg-a/0"]["bag"] and results["cfg-a/2"]["bag"]
 
 
-def test_a_part_that_runs_out_of_memory_is_written_again_smaller(campaign, tmp_path,
-                                                                 monkeypatch):
-    cluster = _Cluster(campaign, tmp_path, oom=lambda name: "-g0-" in name)
+def test_a_rebuild_the_kernel_kills_for_memory_is_said_to_have_run_out_of_it(
+        campaign, tmp_path, monkeypatch):
+    """The part's script goes on past a killed rebuild, so the Job is not OOM-killed: the run's
+    result says it ran out of memory, and the others are written."""
+    cluster = _Cluster(campaign, tmp_path, killed={"cfg-a/2"})
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
     results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
                                                         lambda update: None)
-    assert all(r["bag"] for r in results.values())
+    assert "ran out of memory" in results["cfg-a/2"]["failed"]
+    assert results["cfg-a/0"]["bag"] and results["cfg-a/1"]["bag"]
+
+
+def test_a_part_whose_job_is_killed_fails_its_runs_and_is_not_tried_smaller(
+        campaign, tmp_path, monkeypatch):
+    """A part writes its runs one after another, so a smaller part needs no less memory: a Job
+    killed whole fails the runs it had, each naming why, and the export goes on."""
+    cluster = _Cluster(campaign, tmp_path, oom=lambda name: True)
+    out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
+    told = {}
+    results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
+                                                        told.update)
+    assert set(results) == set(told) == {f"cfg-a/{r}" for r in range(3)}
+    assert all("Job failed" in r["failed"] and "bags live" in r["failed"]
+               for r in results.values())
     levels = [int(re.search(r"-g(\d+)-", m["metadata"]["name"]).group(1))
               for m in cluster.manifests]
-    assert levels == [0, 1]             # the part at level 0, then again at level 1
-    assert BAG_RUNS_PER_PART >= len(RUNS)
+    assert levels == [0] and BAG_RUNS_PER_PART >= len(RUNS)
 
 
 def test_a_part_without_a_camera_asks_for_less(campaign, tmp_path, monkeypatch):
@@ -195,3 +215,12 @@ def test_a_part_without_a_camera_asks_for_less(campaign, tmp_path, monkeypatch):
 def test_a_run_without_a_result_says_so(tmp_path):
     assert read_result(tmp_path, "cfg/0") == {
         "failed": "the job delivered no result for this run"}
+
+
+def test_a_campaign_whose_launch_fixed_no_simulator_image_is_refused_naming_bags_live(campaign):
+    """A campaign launched before its images were pinned cannot have its runs' parts written by
+    the simulator that recorded them; the refusal says what the user can export instead."""
+    with pytest.raises(RuntimeError, match="no digest") as err:
+        cluster_bag_writer(campaign.name, str(campaign), namespace="ns", kube_context=None,
+                           cluster_config=None, admission=None)
+    assert "bags live" in str(err.value)

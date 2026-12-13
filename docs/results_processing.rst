@@ -1563,11 +1563,13 @@ What it contains is the request's to decide:
 **Whole bags.** A run whose live bag left out topics the simulator's recording gives
 (:ref:`recording-config`) has its whole bag written as the export builds: the simulator writes
 the part left out from its recording, over the span the live bag covers, and the decoder merges
-it with the live bag -- messages in log-time order, the simulator's first at an equal time; on
-the shared ``/tf`` a live message wholly the bridge's gives way to the simulator's; the live
-bag's split files in order and its message definitions kept. On a cluster this runs as Jobs of
-up to ten runs each, in the simulator image the campaign's launch recorded and on a CPU node
-like the runs', sized for whether a camera is drawn and halved when one runs out of memory.
+it with the live bag -- on the live bag's clock (a bag recorded on wall time has the
+simulator's part put on that clock through the recording's own clock), messages in log-time
+order, the simulator's first at an equal time; on the shared ``/tf`` a live message wholly the
+bridge's gives way to the simulator's; the live bag's split files in order and its message
+definitions kept. On a cluster this runs as Jobs of up to ten runs each, written one after
+another, in the simulator image the campaign's launch recorded and on a CPU node like the runs',
+sized for whether a camera is drawn. A run killed for memory, or whose Job fails, fails alone.
 The export's status says how far it is (``bags``: runs, written, the runs that failed and why,
 those that lack a topic and which). A run that cannot be written ships its live bag and is
 named; a service that cannot run the simulator refuses whole bags by name, and ``live`` is what

@@ -34,8 +34,10 @@ parts as a campaign's tables are (:mod:`.table_jobs`), and each part is one Job:
 A run that cannot be written fails alone: its result says why and the Job goes on. **Sized from
 what it does**, not from the system under test: :data:`MEMORY_WITH_CAMERA` per part when a run
 of it rebuilds a camera, :data:`MEMORY_WITHOUT_CAMERA` when not, and the disk to stage, write
-and merge. An OOM-killed part is done again in parts of half the runs (:mod:`.shrinking_jobs`);
-at one run it fails the export, naming the run.
+and merge. A part writes its runs one after another, so a smaller part would need no less
+memory: a run the kernel kills for memory fails alone (:data:`OOM_STATUSES`), and a Job that
+fails -- killed whole, or unable to start -- fails the runs it had, each naming why, while the
+export goes on with the rest.
 """
 
 from __future__ import annotations
@@ -55,14 +57,14 @@ from .campaign_job import campaign_job_manifest, pin_campaign_job
 from .cluster_execution import _label_safe_campaign
 from .node_admission import JobSizing
 from .pod_access import campaign_pod_env, deliver_command, fetch_command
-from .shrinking_jobs import Item, ShrinkingJobs
+from .shrinking_jobs import Item, ShrinkingFailed, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
 
 #: The jobgroup label of a bag-writing Job.
 BAGS_JOBGROUP = "bag-write"
 
-#: Runs a part starts with. Each level down halves it.
+#: Runs a part writes, one after another.
 BAG_RUNS_PER_PART = 10
 
 #: Where the part is staged and written in the pod.
@@ -84,6 +86,14 @@ BAGS_JOB_TTL_SECONDS = 600
 
 #: Queue priority: asked for by a person waiting on it, like a campaign's own end work.
 BAGS_PRIORITY = 2
+
+#: Exit statuses of a rebuild the kernel killed for memory: SIGKILL, as the shell and as Python
+#: report it. The part's script goes on to the next run, so the Job does not end OOM-killed.
+OOM_STATUSES = (137, -9)
+
+#: How a failed run's reason ends: what the user does to have every run's bag as recorded.
+AS_RECORDED = " (an export with bags live ships every run's bag as recorded)"
+
 
 def job_name(campaign_id: str, build: str, level: int, index: int) -> str:
     """A DNS-safe Job name, unique per campaign, build, level and part."""
@@ -114,7 +124,8 @@ def cluster_bag_writer(campaign_id: str, campaign_dir: str, *, namespace: str, k
     if not simulator or not pins.sidecar:
         raise RuntimeError(f"{campaign_id}'s launch record fixes no digest for its simulator "
                            "or its sidecar, so its runs' recordings cannot be read by the "
-                           "simulator that wrote them")
+                           "simulator that wrote them; an export with bags live ships each "
+                           "run's bag as recorded")
     execution = campaign_execution(campaign_dir)
 
     def rebuild(plan, state, out):
@@ -223,9 +234,11 @@ class BagPods:
                 f"{' '.join(shlex.quote(a) for a in argv)} > {shlex.quote(sim + '.json')}"
                 f" 2> {shlex.quote(sim + '.err')}; echo $? > {shlex.quote(sim + '.status')}")
             config = f"{root}/{plan.config_name}/_config/recording.config"
+            recording = f"{root}/{os.path.relpath(plan.recording, self.campaign_dir)}"
             merge.append(" ".join([
                 "python3", "-m", "robovast.execution.cluster_execution.bag_jobs", "finish",
-                shlex.quote(sim), shlex.quote(live), shlex.quote(whole), shlex.quote(config)]))
+                shlex.quote(sim), shlex.quote(live), shlex.quote(whole), shlex.quote(config),
+                shlex.quote(recording)]))
         deliver = deliver_command(f"{WORK_DIR}/out", f"/campaigns/{self.campaign_id}/outputs")
         mount = [{"name": "work", "mountPath": WORK_DIR}]
         resources = {"requests": {"cpu": str(cpu), "memory": str(memory),
@@ -286,13 +299,21 @@ class BagPods:
             admission=self.admission, owner_prefix=f"{self.campaign_id}#bags-{self.build}",
             batch_api=self.batch_api, core_api=self.core_api, namespace=self.namespace,
             label_selector=self.label_selector, make_items=make_items,
-            at_floor=lambda item, level: len(item.units) == 1,
+            # A part writes its runs one after another, so a smaller part needs no less memory:
+            # a run the kernel kills for memory fails alone (OOM_STATUSES), and a part whose
+            # Job is killed is not tried again smaller.
+            at_floor=lambda item, level: True,
             submit_kwargs={"started_at": self.started_at, "priority": BAGS_PRIORITY,
                            "campaign": self.campaign_id},
             poll_seconds=self.poll_seconds, on_delivered=delivered)
-        work.run(units, should_stop=should_stop)
-        for line in work.shrinks:
-            logger.warning("bags of %s: %s", self.campaign_id, line)
+        try:
+            work.run(units, should_stop=should_stop)
+        except ShrinkingFailed as exc:
+            # The runs no Job delivered fail with the reason; what was delivered stands.
+            update = {key: {"failed": f"its Job failed: {exc}{AS_RECORDED}"}
+                      for keys in self.parts.values() for key in keys if key not in results}
+            results.update(update)
+            report(update)
         return results
 
 
@@ -308,13 +329,16 @@ def read_result(out_dir: Path, key: str) -> dict:
             "failed": doc.get("failed", ""), "incomplete": doc.get("incomplete", "")}
 
 
-def finish(sim: str, live: str, whole: str, recording_config: str) -> dict:
+def finish(sim: str, live: str, whole: str, recording_config: str, recording: str) -> dict:
     """In the pod: merge one run's simulator part at *sim* with its live bag into
-    ``<whole>/rosbag2`` and write ``<whole>.json``, the run's result. Never raises: a run that
-    cannot be finished says why in its result, and the part goes on."""
+    ``<whole>/rosbag2``, on the live bag's clock (*recording* is the run's ``roqsim_bag/``), and
+    write ``<whole>.json``, the run's result. Never raises: a run that cannot be finished says why
+    in its result, and the part goes on."""
     import yaml  # noqa: PLC0415
 
+    from robovast_decode.build import _recording_clock, bag_information  # noqa: PLC0415
     from robovast_decode.merge import merge_bags, simulator_part  # noqa: PLC0415
+    from robovast_decode.recording_topics import BagClock  # noqa: PLC0415
     result: dict = {"written": False}
     try:
         status = int(Path(sim + ".status").read_text().strip() or "1")
@@ -322,10 +346,15 @@ def finish(sim: str, live: str, whole: str, recording_config: str) -> dict:
         text = Path(sim + ".json").read_text() if Path(sim + ".json").is_file() else ""
         if text.strip():
             record = json.loads(text.strip().splitlines()[-1])
+        if status in OOM_STATUSES:
+            raise RuntimeError(
+                f"the simulator ran out of memory writing the run's part (exit {status}: killed "
+                f"at the part's memory limit); its bag ships as recorded{AS_RECORDED}")
         if status not in (0, 4) or not os.path.isdir(sim):
             err = Path(sim + ".err").read_text() if Path(sim + ".err").is_file() else ""
             raise RuntimeError(f"the simulator wrote no bag (exit {status}): "
-                               f"{err.strip()[-500:] or 'no output'}")
+                               f"{err.strip()[-500:] or 'no output'}; its bag ships as "
+                               f"recorded{AS_RECORDED}")
         refused = record.get("refused") or []
         if refused:
             result["incomplete"] = "; ".join(f"{r.get('topic')}: {r.get('why')}"
@@ -336,8 +365,9 @@ def finish(sim: str, live: str, whole: str, recording_config: str) -> dict:
                 doc = yaml.safe_load(fh) or {}
             given_as = {row["topic"]: row.get("given_as", "on_demand")
                         for row in (doc.get("ros2") or {}).get("left_out") or []}
+        clock = BagClock(bag_information(live) or {}, pairs=lambda: _recording_clock(recording))
         result["topics"] = merge_bags(live, sim, os.path.join(whole, "rosbag2"),
-                                      custom_data=simulator_part(record, given_as))
+                                      custom_data=simulator_part(record, given_as), clock=clock)
         result["gl"] = record.get("gl")
         result["timing"] = record.get("timing")
         result["written"] = True
@@ -352,9 +382,9 @@ def finish(sim: str, live: str, whole: str, recording_config: str) -> dict:
 def main(argv=None) -> int:
     import sys  # noqa: PLC0415
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 5 or args[0] != "finish":
+    if len(args) != 6 or args[0] != "finish":
         print("usage: python -m robovast.execution.cluster_execution.bag_jobs finish "
-              "SIM LIVE WHOLE RECORDING_CONFIG", file=sys.stderr)
+              "SIM LIVE WHOLE RECORDING_CONFIG RECORDING", file=sys.stderr)
         return 2
     finish(*args[1:])
     return 0
