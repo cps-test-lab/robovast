@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import base64
 import bisect
-import collections
 import contextlib
 import json
 import math
@@ -185,9 +184,11 @@ class TfPoses(Handler):
 
     **A transform is resolved at its own stamp, once the buffer can answer for that stamp**,
     not only at the moment it arrives. One that cannot be placed in ``map`` yet -- its
-    ``map -> odom`` partner at or after that stamp has not arrived -- waits, and is tried again
-    whenever a transform stamped at or after it arrives; one whose frame is not connected to
-    ``map`` at all is tried again only when an edge the buffer did not have arrives. So the rows do not depend on how the
+    ``map -> odom`` partner at or after that stamp has not arrived -- waits on the edge that
+    lacked the sample, and is tried again when that edge gets a sample stamped at or after it;
+    one whose frame is not connected to ``map`` at all is tried again only when an edge the
+    buffer did not have arrives. A transform is so looked up about once for each sample that
+    could change the answer, not once for every message. The rows do not depend on how the
     transforms of different publishers were interleaved: as long as each edge's transforms
     arrive in stamp order, the bracketing samples a lookup interpolates between are the same
     whatever came in between. One that can no longer be answered -- its time is before an
@@ -196,7 +197,8 @@ class TfPoses(Handler):
 
     A ``/tf_static`` transform stamped zero has no time of its own: it is resolved at the first
     moment its chain connects to ``map``, at the latest time that chain then has in common, as
-    a ``tf2`` lookup at time zero would be at that moment.
+    a ``tf2`` lookup at time zero would be at that moment; until then it is tried again at
+    every sample, since any edge's sample moves that time.
     """
 
     ALL = "all"
@@ -212,12 +214,13 @@ class TfPoses(Handler):
         self._tf = TransformBuffer()
         self._counts: Dict[str, int] = {f: 0 for f in self._frames}
         self._edges: set = set()
-        #: Transforms waiting for a newer sample to bracket their stamp, oldest stamp first:
-        #: ``(stamp_ns, child, log_time, static, stamp_s)``.
-        self._pending: list = []
-        #: Transforms whose frame is not connected to ``map``, in arrival order: tried again
+        #: Transforms waiting for a newer sample of an edge, by that edge's child frame, each
+        #: list oldest stamp first: ``(stamp_ns, child, log_time, static, stamp_s)``. Under
+        #: ``None``, those tried at every sample.
+        self._waiting: Dict[Optional[str], list] = {}
+        #: Transforms whose frame is not connected to ``map``, oldest stamp first: tried again
         #: only once an edge the buffer did not have arrives.
-        self._unlinked: collections.deque = collections.deque()
+        self._unlinked: list = []
         self._newest = 0
 
     def topics(self) -> List[str]:
@@ -229,9 +232,10 @@ class TfPoses(Handler):
     def message(self, topic, msg, typename, log_time):
         static = topic == "/tf_static"
         buf = self._buffer(self._table, fixed(POSE_FIELDNAMES))
-        reach = 0
         new_edge = False
         arrived = []
+        #: ``{child frame: newest stamp}`` of the samples this message brought.
+        sampled: Dict[str, int] = {}
         for transform in msg.transforms:
             child = transform.child_frame_id
             t = transform.transform.translation
@@ -243,33 +247,50 @@ class TfPoses(Handler):
             if edge not in self._edges:
                 self._edges.add(edge)
                 new_edge = True
-            reach = max(reach, stamp)
+            sampled[child] = max(sampled.get(child, stamp), stamp)
             self._newest = max(self._newest, stamp)
             if self._all:
                 self._counts.setdefault(child, 0)
             elif child not in self._counts:
                 continue
             arrived.append((stamp, child, log_time, static, _seconds(transform.header.stamp)))
-        self._resolve(buf, reach, new_edge, arrived)
+        self._resolve(buf, sampled, new_edge, arrived)
 
-    def _resolve(self, buf, reach: int, new_edge: bool, arrived: list) -> None:
-        """Try what may now be answered: the transforms that just *arrived*, those waiting for a
-        newer sample stamped at or before *reach* (a transform can only help answer a time at or
-        before its own stamp), and, when a *new_edge* arrived, those not connected to ``map``.
-        Nothing else is tried, so a tree that never reaches ``map`` costs one lookup a
-        transform, not one a transform for every message."""
+    @staticmethod
+    def _prune(entries: list, horizon: int) -> None:
+        """Drop the transforms of sorted *entries* stamped before *horizon*: the buffer has moved
+        past them and ``tf2`` has no answer. Those stamped zero, at the head, have no time to
+        fall behind and stay."""
+        lo = bisect.bisect_left(entries, (1,))
+        hi = bisect.bisect_left(entries, (horizon,))
+        if hi > lo:
+            del entries[lo:hi]
+
+    def _resolve(self, buf, sampled: Dict[str, int], new_edge: bool, arrived: list) -> None:
+        """Try what may now be answered: the transforms that just *arrived*, those waiting on an
+        edge that got a sample stamped at or after them (*sampled*: a sample can only help
+        answer a time at or before its own stamp), and, when a *new_edge* arrived, those not
+        connected to ``map``. Nothing else is tried."""
         horizon = self._newest - self._tf.cache_time
-        while self._unlinked and self._unlinked[0][0] and self._unlinked[0][0] < horizon:
-            self._unlinked.popleft()        # the buffer has moved past it: tf2 has no answer
+        self._prune(self._unlinked, horizon)
+        for entries in self._waiting.values():
+            self._prune(entries, horizon)
         if not self._tf.knows("map"):
-            self._unlinked.extend(arrived)
+            for entry in arrived:
+                bisect.insort(self._unlinked, entry)
             return
-        upto = bisect.bisect_right(self._pending, (reach, "\uffff"))
-        tries = self._pending[:upto]
-        del self._pending[:upto]
+        tries = []
+        for frame in [None, *sampled]:
+            entries = self._waiting.get(frame)
+            if not entries:
+                continue
+            upto = (len(entries) if frame is None
+                    else bisect.bisect_right(entries, (sampled[frame], "\uffff")))
+            tries += entries[:upto]
+            del entries[:upto]
         if new_edge:
-            tries += list(self._unlinked)
-            self._unlinked.clear()
+            tries += self._unlinked
+            self._unlinked = []
         tries += arrived
         for entry in tries:
             stamp, child, log_time, static, seconds = entry
@@ -278,12 +299,14 @@ class TfPoses(Handler):
             try:
                 (px, py, pz), (qx, qy, qz, qw) = self._tf.lookup("map", child, stamp)
             except ExtrapolationError as exc:
-                # At time zero the lookup is at the chain's latest common time, which moves on.
+                # At time zero the lookup is at the chain's latest common time, which any
+                # edge's sample moves: such a transform waits on no one edge.
                 if not exc.past or stamp == 0:
-                    bisect.insort(self._pending, entry)
+                    edge = None if stamp == 0 else exc.frame
+                    bisect.insort(self._waiting.setdefault(edge, []), entry)
                 continue
             except TransformError:
-                self._unlinked.append(entry)
+                bisect.insort(self._unlinked, entry)
                 continue
             buf.add({
                 "frame": child,

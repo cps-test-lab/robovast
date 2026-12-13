@@ -133,3 +133,49 @@ def test_a_tree_not_connected_to_map_is_not_looked_up_again_on_every_message():
     assert not any(r["frame"] == "arm_link" for r in rows)
     # One lookup a transform, give or take the few tried again when an edge appeared.
     assert len(calls) <= 3 * n + 10
+
+
+def _counted(handler):
+    calls = []
+    lookup = handler._tf.lookup  # pylint: disable=protected-access
+
+    def counted(*args):
+        calls.append(args)
+        return lookup(*args)
+    handler._tf.lookup = counted  # pylint: disable=protected-access
+    return calls
+
+
+def test_a_localiser_that_stops_does_not_make_every_later_transform_be_tried_again():
+    """``map -> odom`` once, then never again, while odometry and a child frame go on: each later
+    transform waits on ``map -> odom`` and is not looked up again on every message."""
+    handler = TfPoses(frames="all", require=[])
+    calls = _counted(handler)
+    handler.message("/tf", _msg(_tf("map", "odom", S)), "tf2_msgs/msg/TFMessage", S)
+    n = 2000
+    for i in range(1, n + 1):
+        t = S + int(i * 0.01 * S)
+        handler.message("/tf", _msg(_tf("odom", "base_link", t, x=0.001 * i),
+                                    _tf("base_link", "wheel", t, y=0.1)),
+                        "tf2_msgs/msg/TFMessage", t)
+    rows = handler.flush()["poses"].to_pylist()
+    assert not any(r["frame"] in ("base_link", "wheel") for r in rows)
+    # One lookup a transform as it arrives; none again, since map -> odom never moves on.
+    assert len(calls) <= 2 * n + 10
+
+
+def test_a_static_transform_waiting_at_the_head_does_not_keep_the_rest_from_being_dropped():
+    """A ``/tf_static`` frame stamped zero, not connected to ``map``, waits with the dynamic ones;
+    those the buffer has moved past are dropped all the same."""
+    handler = TfPoses(frames="all", require=[])
+    handler.message("/tf_static", _msg(_tf("arm_base", "arm_mount", 0)),
+                    "tf2_msgs/msg/TFMessage", 0)
+    for i in range(1, 3001):
+        t = int(i * 0.01 * S)
+        handler.message("/tf", _msg(_tf("arm_mount", "arm_link", t)), "tf2_msgs/msg/TFMessage", t)
+        handler.message("/tf", _msg(_tf("map", "odom", t)), "tf2_msgs/msg/TFMessage", t)
+    unlinked = handler._unlinked  # pylint: disable=protected-access
+    horizon = handler._newest - handler._tf.cache_time  # pylint: disable=protected-access
+    assert unlinked and unlinked[0][0] == 0
+    assert all(entry[0] == 0 or entry[0] >= horizon for entry in unlinked)
+    assert len(unlinked) < 1500

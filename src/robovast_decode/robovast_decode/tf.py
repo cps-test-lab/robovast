@@ -66,12 +66,14 @@ class ExtrapolationError(TransformError):
 
     ``past`` is true when it lies before that edge's oldest sample: no later message can answer
     it, as long as each edge's transforms arrive in stamp order. Otherwise the data that would
-    answer it may still come.
+    answer it may still come. ``frame`` is the child frame of that edge: a sample of it is
+    what the lookup waits for.
     """
 
-    def __init__(self, message: str, past: bool = False):
+    def __init__(self, message: str, past: bool = False, frame: Optional[str] = None):
         super().__init__(message)
         self.past = past
+        self.frame = frame
 
 
 # -- tf2's quaternion arithmetic, reproduced exactly ---------------------------------------
@@ -353,7 +355,8 @@ class TransformBuffer:
                 break
             tf = self._gather(frame, time)
             if tf is None:
-                raise ExtrapolationError(f"no {frame} -> parent at {time}", past=self._past)
+                raise ExtrapolationError(f"no {frame} -> parent at {time}", past=self._past,
+                                         frame=frame)
             if frame == source:                               # source is a parent of target
                 vec, quat = _accumulate(target_chain)
                 inv = _qinv(quat)
@@ -365,7 +368,7 @@ class TransformBuffer:
         if frame != top_parent:
             if extrapolated:
                 raise ExtrapolationError(f"no {top_parent} -> parent at {time}",
-                                         past=source_past)
+                                         past=source_past, frame=top_parent)
             raise ConnectivityError(f"{source} and {target} are not in one tree")
         return _full_path(source_chain, target_chain)
 
