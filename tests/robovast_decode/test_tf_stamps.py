@@ -108,3 +108,28 @@ def test_a_required_frame_that_never_resolves_still_fails_the_table():
         handler.message(topic, msg, "tf2_msgs/msg/TFMessage", log_time)
     with pytest.raises(HandlerError, match="base_link"):
         handler.end({"/tf": "tf2_msgs/msg/TFMessage"})
+
+
+def test_a_tree_not_connected_to_map_is_not_looked_up_again_on_every_message():
+    """A frame that cannot reach ``map`` waits for an edge the buffer did not have; the
+    transforms of a localised robot beside it do not make it be tried again."""
+    handler = TfPoses(frames="all", require=[])
+    calls = []
+    lookup = handler._tf.lookup  # pylint: disable=protected-access
+
+    def counted(*args):
+        calls.append(args)
+        return lookup(*args)
+    handler._tf.lookup = counted  # pylint: disable=protected-access
+    n = 2000
+    for i in range(1, n + 1):
+        t = int(i * 0.002 * S)
+        handler.message("/tf", _msg(_tf("arm_base", "arm_link", t)), "tf2_msgs/msg/TFMessage", t)
+        handler.message("/tf", _msg(_tf("map", "odom", t)), "tf2_msgs/msg/TFMessage", t)
+        handler.message("/tf", _msg(_tf("odom", "base_link", t, x=0.001 * i)),
+                        "tf2_msgs/msg/TFMessage", t)
+    rows = handler.flush()["poses"].to_pylist()
+    assert sum(1 for r in rows if r["frame"] == "base_link") == n
+    assert not any(r["frame"] == "arm_link" for r in rows)
+    # One lookup a transform, give or take the few tried again when an edge appeared.
+    assert len(calls) <= 3 * n + 10
