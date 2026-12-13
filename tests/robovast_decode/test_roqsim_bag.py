@@ -339,7 +339,11 @@ def test_a_cbor_poses_channel_it_cannot_read_fails_its_table_by_name(tmp_path, m
         _manifest(campaign)["tables"]["sim_poses"])
 
 
-def test_a_cbor_track_message_needs_its_channel_record():
+def test_a_cbor_track_that_is_not_its_stated_layout_is_refused():
+    with pytest.raises(HandlerError, match="'joints' as '\"ab\"', not a JSON array of names"):
+        SimJoints().channel("joints", "cbor", {"joints": '"ab"', "decimals": "6"})
+    with pytest.raises(HandlerError, match="not a JSON array of names"):
+        SimJoints().channel("joints", "cbor", {"joints": '{"a": 1}', "decimals": "6"})
     handler = SimJoints()
     handler.channel("joints", "cbor", {"joints": '["a"]', "decimals": "6"})
     with pytest.raises(HandlerError, match="'q' at t=0.0 is not an integer typed array"):

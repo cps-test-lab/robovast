@@ -133,7 +133,8 @@ never installed. A type the recording does not define is looked for in the
 ``message_definitions.json`` sidecar beside the bag, then among the distro's own types; a type
 none of the three cover is listed in ``_recording`` as recorded and not tabulated, with that
 reason. A ``json``- or ``cbor``-encoded channel needs no definition: its message is the parsed
-document.
+document, a ``cbor`` one read in the subset the simulator's track channels are written in
+(:mod:`robovast_decode.cbor`).
 
 **What becomes a table in** ``rosbag2/``: ``/tf`` + ``/tf_static`` -> ``poses``,
 ``/behavior_tree_log`` -> ``nav2_behavior_tree``, every occupancy grid -> ``costmaps``, every

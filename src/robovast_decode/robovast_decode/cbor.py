@@ -1,15 +1,15 @@
 # Copyright (C) 2026 Frederik Pasch
 # SPDX-License-Identifier: Apache-2.0
-"""A reader of the CBOR (RFC 8949) a simulator's channel of message encoding ``cbor`` carries.
+"""A reader of the CBOR (RFC 8949) a simulator's track channels of message encoding ``cbor`` carry.
 
-It reads the subset such a channel is written in: maps, arrays, text and byte strings, unsigned
+It reads the subset those channels are written in: maps, arrays, text and byte strings, unsigned
 and negative integers, float64, ``true``/``false``/``null``, and numeric data as RFC 8746 typed
 arrays -- little-endian int64 (tag 79) and float64 (tag 86), and the row-major multi-dimensional
 array around one (tag 40). A typed array comes back as a ``numpy`` array of its dtype and shape.
 
 Anything else is refused by name rather than guessed at: an indefinite length, a half or single
-precision float, a tag outside the subset. A message such a channel carries never holds one, so
-meeting one means the bytes are not what the channel says they are.
+precision float, a tag outside the subset. A ``cbor`` channel of another kind may hold one; a
+table read from such a channel fails with the item's name.
 """
 
 from __future__ import annotations

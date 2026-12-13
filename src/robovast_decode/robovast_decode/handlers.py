@@ -645,12 +645,16 @@ class _TrackLayout:
                 raise HandlerError(f"{table}: cbor channel {topic!r} has no {key!r} in its "
                                    "metadata")
         try:
-            self.names = [str(n) for n in json.loads(metadata[names_key])]
+            names = json.loads(metadata[names_key])
             decimals = int(metadata["decimals"])
             stated = json.loads(metadata["fields"]) if fields else None
         except (ValueError, TypeError) as exc:
             raise HandlerError(f"{table}: cbor channel {topic!r} has unreadable metadata: "
                                f"{exc}") from exc
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise HandlerError(f"{table}: cbor channel {topic!r} states {names_key!r} as "
+                               f"{metadata[names_key]!r}, not a JSON array of names")
+        self.names = names
         if fields and list(stated) != list(fields):
             raise HandlerError(f"{table}: cbor channel {topic!r} states fields {stated}, "
                                f"not {list(fields)}")
