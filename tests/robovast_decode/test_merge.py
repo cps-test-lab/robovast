@@ -163,3 +163,28 @@ def test_a_merge_never_writes_over_a_bag(tmp_path):
     with pytest.raises(FileExistsError):
         merge_bags(str(FIXTURE / "rosbag2_live"), str(FIXTURE / "rosbag2_all"),
                    str(tmp_path / "merged"))
+
+
+def test_on_a_bag_recorded_on_wall_time_the_simulators_part_is_put_on_its_clock(tmp_path):
+    """The rebuilt part logs sim time, a wall-time live bag the recorder's clock: merged on one
+    clock, every message's log time and the bag's span are the live bag's."""
+    from robovast_decode.build import _recording_clock, bag_information
+    from robovast_decode.recording_topics import BagClock
+    live = FIXTURE / "rosbag2_live_wall"
+    clock = BagClock(bag_information(str(live)), pairs=lambda: _recording_clock(str(FIXTURE)))
+    rebuilt = tmp_path / "rebuilt"
+    rebuilt.mkdir()
+    for path in (FIXTURE / "rosbag2_all").iterdir():
+        if path.suffix == ".mcap" or path.name == "metadata.yaml":
+            shutil.copy(path, rebuilt / path.name)
+    merge_bags(str(live), str(rebuilt), str(tmp_path / "merged"), clock=clock)
+    merged = _messages(tmp_path / "merged")
+    times = [t for t, _, _ in merged]
+    wall = {topic: [t for t, top, _ in _messages(live) if top == topic] for topic in ("/clock",)}
+    assert times == sorted(times)
+    assert min(times) >= min(wall["/clock"]) - 10**7 and max(times) <= max(wall["/clock"]) + 10**7
+    info = yaml.safe_load((tmp_path / "merged" / "metadata.yaml").read_text())[
+        "rosbag2_bagfile_information"]
+    assert info["starting_time"]["nanoseconds_since_epoch"] == min(times)
+    assert info["duration"]["nanoseconds"] == max(times) - min(times)
+    assert {topic for _, topic, _ in merged} >= {"/odom", "/scan", "/tf", "/clock"}

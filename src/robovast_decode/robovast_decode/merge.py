@@ -52,8 +52,9 @@ _TF = "tf2_msgs/msg/TFMessage"
 BAG_VERSION = 9
 
 
-def _messages(bag_dir: str, order: int) -> Iterator[tuple]:
-    """``(log_time, order, topic, schema, channel, data)`` of every message, file by file."""
+def _messages(bag_dir: str, order: int, to_bag=None) -> Iterator[tuple]:
+    """``(log_time, order, topic, schema, channel, data)`` of every message, file by file; with
+    *to_bag*, each log time mapped through it."""
     for path in segments(bag_dir):
         tail = McapTail(path)
         for record in tail.read():
@@ -63,7 +64,8 @@ def _messages(bag_dir: str, order: int) -> Iterator[tuple]:
             if channel is None:
                 continue
             schema = tail.schemas.get(channel.schema_id)
-            yield (record.log_time, order, channel.topic, schema, channel, bytes(record.data))
+            log_time = to_bag(record.log_time) if to_bag is not None else record.log_time
+            yield (log_time, order, channel.topic, schema, channel, bytes(record.data))
 
 
 def _bag_info(bag_dir: str) -> dict:
@@ -80,13 +82,20 @@ def _pairs(catalog: TypeCatalog, data: bytes) -> set:
 
 
 def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
-               custom_data: Optional[Dict[str, str]] = None) -> dict:
-    """Write the merged bag into the new directory *out_dir*; ``{topic: messages}`` written."""
+               custom_data: Optional[Dict[str, str]] = None, clock=None) -> dict:
+    """Write the merged bag into the new directory *out_dir*; ``{topic: messages}`` written.
+
+    *clock* is the live bag's (:class:`~robovast_decode.recording_topics.BagClock`): the
+    rebuilt bag logs the simulator's stamps, and a live bag recorded on wall time logs the
+    recorder's wall clock, so the rebuilt messages are put on the live bag's clock before the
+    two are merged. Without one the two are taken to log one clock.
+    """
     from mcap.writer import CompressionType, Writer  # pylint: disable=import-outside-toplevel
 
     if os.path.exists(out_dir) and os.listdir(out_dir):
         raise FileExistsError(f"{out_dir} exists and is not empty")
     os.makedirs(out_dir, exist_ok=True)
+    to_bag = None if clock is None or clock.sim else clock.to_bag
     catalog = TypeCatalog()
     rebuilt_topics: Dict[str, Tuple] = {}
     bridge_tf: set = set()
@@ -116,7 +125,7 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
         channel_ids: Dict[str, int] = {}
         live = (i for i in _messages(live_dir, 1) if keep(i))
         for log_time, _, topic, schema, channel, data in heapq.merge(
-                _messages(rebuilt_dir, 0), live, key=lambda i: (i[0], i[1])):
+                _messages(rebuilt_dir, 0, to_bag), live, key=lambda i: (i[0], i[1])):
             if topic not in channel_ids:
                 key = schema.name if schema is not None else ""
                 if key not in schema_ids:

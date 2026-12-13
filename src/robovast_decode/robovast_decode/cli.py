@@ -72,6 +72,8 @@ def main(argv=None) -> int:
     m.add_argument("--record", help="the JSON record `roqsim rebuild --format rosbag` printed, "
                                     "to say in the bag what its camera frames are")
     m.add_argument("--recording-config", help="the run's recording.config")
+    m.add_argument("--recording", help="the run's roqsim_bag/ directory: puts the rebuilt bag on "
+                                       "the live bag's clock when the live bag logged wall time")
     args = parser.parse_args(argv)
 
     if args.command == "merge":
@@ -127,7 +129,15 @@ def _merge(args) -> int:
             given_as = {row["topic"]: row.get("given_as", "on_demand")
                         for row in (doc.get("ros2") or {}).get("left_out") or []}
         custom = simulator_part(record, given_as)
-    counts = merge_bags(args.live_dir, args.rebuilt_dir, args.out_dir, custom_data=custom)
+    clock = None
+    if args.recording:
+        # pylint: disable=import-outside-toplevel
+        from .build import _recording_clock, bag_information
+        from .recording_topics import BagClock
+        clock = BagClock(bag_information(args.live_dir) or {},
+                         pairs=lambda: _recording_clock(args.recording))
+    counts = merge_bags(args.live_dir, args.rebuilt_dir, args.out_dir, custom_data=custom,
+                        clock=clock)
     print(json.dumps({"topics": counts, "custom_data": custom or {}}))
     return 0
 
