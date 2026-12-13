@@ -655,7 +655,7 @@ class _TrackLayout:
             raise HandlerError(f"{table}: cbor channel {topic!r} states {names_key!r} as "
                                f"{metadata[names_key]!r}, not a JSON array of names")
         self.names = names
-        if fields and list(stated) != list(fields):
+        if fields and stated != list(fields):
             raise HandlerError(f"{table}: cbor channel {topic!r} states fields {stated}, "
                                f"not {list(fields)}")
         if decimals < 0:

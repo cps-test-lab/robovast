@@ -344,6 +344,8 @@ def test_a_cbor_track_that_is_not_its_stated_layout_is_refused():
         SimJoints().channel("joints", "cbor", {"joints": '"ab"', "decimals": "6"})
     with pytest.raises(HandlerError, match="not a JSON array of names"):
         SimJoints().channel("joints", "cbor", {"joints": '{"a": 1}', "decimals": "6"})
+    with pytest.raises(HandlerError, match="states fields 5, not"):
+        SimPoses().channel("poses", "cbor", {"bodies": '["a"]', "fields": "5", "decimals": "6"})
     handler = SimJoints()
     handler.channel("joints", "cbor", {"joints": '["a"]', "decimals": "6"})
     with pytest.raises(HandlerError, match="'q' at t=0.0 is not an integer typed array"):
