@@ -11,7 +11,8 @@ import types
 
 import pytest
 
-from robovast.execution.cluster_execution.node_governor import (ABSENT, DAEMONSET_NAME, FAILED,
+from robovast.execution.cluster_execution.node_governor import (ABSENT, APPLIED_MARKER,
+                                                                DAEMONSET_NAME, FAILED,
                                                                 PERFORMANCE, REMOVED,
                                                                 ensure_cpu_governor,
                                                                 manifest, refusal_message,
@@ -90,6 +91,70 @@ def test_it_fails_loudly_when_no_policy_accepts_the_value():
     script = manifest("default", PERFORMANCE)["spec"]["template"]["spec"][
         "containers"][0]["command"][2]
     assert "exit 1" in script
+
+
+def _container():
+    return manifest("default", PERFORMANCE)["spec"]["template"]["spec"]["containers"][0]
+
+
+def _run(tmp_path, policies, *, writable=True, timeout=3):
+    """The pod's script against a fake sysfs of *policies* governor files, for *timeout*
+    seconds: its exit code (None while it still runs), what it printed, and whether it marked
+    itself Ready."""
+    import shutil
+    import subprocess
+
+    if not shutil.which("sh"):
+        pytest.skip("no POSIX shell")
+    sys_root = tmp_path / "sys"
+    for n in range(policies):
+        f = sys_root / f"devices/system/cpu/cpu{n}/cpufreq/scaling_governor"
+        f.parent.mkdir(parents=True)
+        f.write_text("powersave\n")
+        if not writable:
+            f.chmod(0o444)
+    marker = tmp_path / "applied"
+    script = (_container()["command"][2]
+              .replace("/sys/", f"{sys_root}/").replace(APPLIED_MARKER, str(marker)))
+    try:
+        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                              timeout=timeout)
+        return done.returncode, done.stdout + done.stderr, marker.exists()
+    except subprocess.TimeoutExpired as running:
+        out = (running.stdout or b"").decode() + (running.stderr or b"").decode()
+        return None, out, marker.exists()
+
+
+def test_a_node_with_no_cpufreq_idles_without_restarting_and_is_never_ready(tmp_path):
+    """A VM's guest has no cpufreq: its host owns the clock, and there is nothing to set. The
+    pod says so and stays up, so it does not restart forever -- and is never Ready, so the
+    node is never counted as one the governor was applied to."""
+    code, out, ready = _run(tmp_path, policies=0)
+    assert code is None, "still running, no exit to restart on"
+    assert "no cpufreq policy on this node" in out
+    assert not ready
+
+
+def test_a_node_whose_policies_refuse_the_value_exits_non_zero(tmp_path):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes a read-only file")
+    code, out, ready = _run(tmp_path, policies=2, writable=False)
+    assert code == 1 and f"no cpufreq policy accepted {PERFORMANCE}" in out
+    assert not ready
+
+
+def test_a_node_whose_policies_take_the_value_is_ready_and_set_everywhere(tmp_path):
+    code, out, ready = _run(tmp_path, policies=2)
+    assert code is None and ready, "Ready once it set the clock, and still re-asserting"
+    files = sorted((tmp_path / "sys").rglob("scaling_governor"))
+    assert [f.read_text().strip() for f in files] == [PERFORMANCE, PERFORMANCE]
+
+
+def test_the_pod_is_ready_only_where_it_set_the_governor():
+    probe = _container()["readinessProbe"]["exec"]["command"]
+    assert probe == ["test", "-e", APPLIED_MARKER]
 
 
 def test_the_setting_is_re_asserted_rather_than_written_once():

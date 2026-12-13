@@ -19,7 +19,8 @@ the conventions the route table assumes.
 Who may call it
 ===============
 
-**Every request needs the shared access token** — there is no unauthenticated mode.
+**Every request needs a credential** — there is no unauthenticated mode. The shared
+access token is the one a person or client holds.
 A browser exchanges it for a session cookie at ``/login``; the CLI and MCP send
 ``Authorization: Bearer``. ``vast cluster setup`` mints the token and ``vast service
 token`` prints it; a published service sits behind an Ingress with TLS, and a one-node
@@ -44,6 +45,13 @@ already proved itself. It needs no registry: every process holding the secret ve
 a restart forgets nothing, and a scope stops mattering the moment nothing answers for it.
 Handing a pod the shared secret instead would let any container in the cluster start
 campaigns.
+
+A **one-time upload grant** is the third. ``POST /uploads`` (and ``POST
+/campaigns/archives``) issues it to an authenticated caller; the ``PUT`` to the token URL it
+returns needs no other credential, so the URL can be handed to ``curl`` or a browser upload
+that does not hold the shared secret. The token is random and too long to guess, writes one
+file (or one archive) within its lifetime, and is refused once spent or expired. Only that
+``PUT`` passes the gate without a token.
 
 The file routes serve real paths on the service host, which is the point of the address
 space below.

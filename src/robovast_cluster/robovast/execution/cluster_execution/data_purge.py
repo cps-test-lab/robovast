@@ -34,6 +34,8 @@ import time
 
 from kubernetes import client
 
+from .data_paths import host_path_type
+
 logger = logging.getLogger(__name__)
 
 JOB_NAME = "robovast-purge"
@@ -66,7 +68,10 @@ def purge_manifest(namespace, paths, node_selector=None):
     """A Job that empties each of *paths* on the node *node_selector* selects.
 
     The **contents** go, not the directories: a mount point that vanished would leave the
-    next setup creating a plain directory over a disk nobody noticed had gone.
+    next setup creating a plain directory over a disk nobody noticed had gone. For the same
+    reason a path the operator placed is mounted as it is everywhere else
+    (:func:`.data_paths.host_path_type`): one whose disk is not mounted is refused by the
+    kubelet rather than created on the root filesystem and emptied there.
     """
     for path in paths:
         refuse_an_unsafe_path(path)
@@ -75,7 +80,7 @@ def purge_manifest(namespace, paths, node_selector=None):
         name = f"target-{i}"
         mounts.append({"name": name, "mountPath": f"/purge/{i}"})
         volumes.append({"name": name,
-                        "hostPath": {"path": path, "type": "DirectoryOrCreate"}})
+                        "hostPath": {"path": path, "type": host_path_type(path)}})
         targets.append(f"/purge/{i}")
     script = " ; ".join(
         [f'echo "emptying {p}" && rm -rf {t}/..?* {t}/.[!.]* {t}/* 2>/dev/null || true'
@@ -109,6 +114,50 @@ def purge_manifest(namespace, paths, node_selector=None):
             },
         },
     }
+
+
+def _refused_mount(namespace, paths) -> tuple:
+    """``(path, message)`` for a directory of *paths* the purge pod cannot mount, or ``("", "")``.
+
+    *paths* in the order :func:`purge_manifest` mounts them, so ``target-N`` is ``paths[N]``.
+    Read from the events of the Job's own pods, by uid, and of these volumes only.
+    """
+    from .storage_checks import owned_mount_failure  # pylint: disable=import-outside-toplevel
+
+    core = client.CoreV1Api()
+    volumes = {f"target-{i}": path for i, path in enumerate(paths)}
+    for pod in core.list_namespaced_pod(namespace, label_selector=f"job-name={JOB_NAME}").items:
+        failure = owned_mount_failure(core, namespace, pod, volumes)
+        if failure is not None:
+            return failure
+    return "", ""
+
+
+def refuse_while_purging(namespace) -> None:
+    """Raise while a cleanup's purge Job in *namespace* has not finished.
+
+    A purge that cannot mount its directories yet stays, and empties them once their disk is
+    mounted. A deployment set up meanwhile would put its data in those directories and have
+    it emptied under it, so setup waits for the purge to finish or for someone to delete it.
+    A Job that succeeded or failed has done all it will.
+    """
+    batch = client.BatchV1Api()
+    try:
+        job = batch.read_namespaced_job_status(JOB_NAME, namespace)
+    except client.exceptions.ApiException as e:
+        if e.status != 404:
+            raise
+        return
+    if (job.status.succeeded or 0) >= 1 or (job.status.failed or 0) >= 1:
+        return
+    volumes = getattr(job.spec.template.spec, "volumes", None) or []
+    paths = [v.host_path.path for v in volumes if getattr(v, "host_path", None)]
+    raise RuntimeError(
+        f"the purge Job of a `vast cluster cleanup --delete-data` has not finished in "
+        f"{namespace}: it empties {', '.join(paths) or 'the data directories'} on the data "
+        f"node once it can mount them, and would empty them under the deployment this setup "
+        f"creates. Wait for it (`kubectl -n {namespace} get job/{JOB_NAME}`), or delete it if "
+        f"nothing is left to empty, then run setup again. Nothing was changed.")
 
 
 def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
@@ -147,6 +196,19 @@ def purge_node_paths(namespace, paths, node_selector=None, kube_context=None):
                 f"the purge Job failed; the directories {', '.join(paths)} may be partly "
                 f"emptied. `kubectl logs job/{JOB_NAME} -n {namespace}` says why, and "
                 f"re-running cleanup with --delete-data is safe.")
+        refused, message = _refused_mount(namespace, paths)
+        if refused:
+            # Not "re-run cleanup": the objects that named these directories are gone by
+            # now, so a re-run finds nothing to empty. The Job has no deadline, and the
+            # kubelet keeps retrying the mount, so the Job itself is what finishes the work.
+            raise RuntimeError(
+                f"the purge Job cannot mount {refused} ({message}): its disk is not mounted "
+                f"or the path was already removed, and nothing has been emptied yet. The Job "
+                f"stays and empties {', '.join(paths)} on the data node once the disk is "
+                f"mounted (`kubectl -n {namespace} get job/{JOB_NAME}` shows when). The rest "
+                f"of this deployment is already removed, so re-running cleanup would not find "
+                f"these directories. If there is nothing left to empty, delete "
+                f"`job/{JOB_NAME}` in {namespace}.")
         time.sleep(2)
     raise RuntimeError(
         f"the purge Job did not finish within {PURGE_TIMEOUT_SECONDS}s. It may still be "
