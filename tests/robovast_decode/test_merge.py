@@ -148,6 +148,16 @@ def test_the_live_definitions_are_kept_and_the_bag_says_what_its_frames_are(tmp_
     assert custom["robovast.frames./cam/depth"] == "as_run_would"
 
 
+def test_a_recording_config_without_the_record_it_labels_is_refused(tmp_path, capsys):
+    (tmp_path / "recording.config").write_text("ros2: {}\n")
+    with pytest.raises(SystemExit) as exc:
+        main(["merge", str(FIXTURE / "rosbag2_live"), str(FIXTURE / "rosbag2_all"),
+              str(tmp_path / "merged"), "--recording-config", str(tmp_path / "recording.config")])
+    assert exc.value.code == 2
+    assert "--record" in capsys.readouterr().err
+    assert not (tmp_path / "merged").exists()
+
+
 @pytest.mark.parametrize("same, label", [(False, "rerendered"), (None, "unknown")])
 def test_frames_drawn_elsewhere_or_unknowably_say_so(same, label):
     record = {"gl": {"run": [{"device": "a"}], "rebuild": [{"device": "b"}], "same_device": same},

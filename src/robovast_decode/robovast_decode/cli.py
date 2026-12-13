@@ -77,6 +77,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "merge":
+        if args.recording_config and not args.record:
+            parser.error("merge: --recording-config says which camera frames --record labels; "
+                         "give --record with it")
         return _merge(args)
 
     if args.command == "tables":
