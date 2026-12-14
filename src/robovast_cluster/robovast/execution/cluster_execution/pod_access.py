@@ -238,8 +238,8 @@ def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: boo
     The data plane's answer goes back into the sender (``--check-reply``), last in the
     pipe, with the sender's own status beside it in a file: the delivery fails, in a shell
     with ``pipefail`` or without it, when the sender did not send all it planned -- a file
-    that vanished, shrank or could not be read, which it leaves out or pads so the tar
-    stays one the data plane reads, never a 4xx -- when the answer names a resync -- a
+    that vanished, shrank, was replaced or could not be read, which it leaves out or pads so
+    the tar stays one the data plane reads, never a 4xx -- when the answer names a resync -- a
     range the data plane did not take, because its copy moved since the check -- or when
     there was no answer at all. The caller's next attempt checks again. The pipe runs in a
     subshell of its own, which removes the status file and exits with the pipe's status.

@@ -1445,8 +1445,8 @@ copy the data plane cannot read is left out of its answer and named in the servi
 The sender also reads the data plane's answer to its ``PUT``, and its own status: an answer
 naming a ``resync`` -- a tail the data plane did not take, because its copy moved between the
 check and the ``PUT`` -- no answer at all, or a file the sender could not send whole -- one
-that vanished, shrank or could not be read while it was sent, which it leaves out or pads so
-the body stays a tar the data plane reads -- fails the attempt, and the next one checks
+that vanished, shrank, was replaced or could not be read while it was sent, which it leaves
+out or pads so the body stays a tar the data plane reads -- fails the attempt, and the next one checks
 again. The uploader retries on its usual schedule, and on its termination path makes a
 second attempt at once, since the file agent drains on the same signal; a delivery that
 stays short is a failed Job.

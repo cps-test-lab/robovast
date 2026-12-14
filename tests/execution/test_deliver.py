@@ -157,7 +157,7 @@ def test_a_held_file_that_shrank_after_the_check_fails_the_delivery(tmp_path):
     buf.seek(0)
     with tarfile.open(fileobj=buf, mode="r:") as tar:
         assert tar.getnames() == ["."]
-    assert len(failures) == 1 and "a.bin shrank" in failures[0]
+    assert len(failures) == 1 and "a.bin" in failures[0]
 
 
 def test_a_second_name_of_a_hard_linked_file_lands_as_a_regular_file(tmp_path):
@@ -175,6 +175,35 @@ def test_a_second_name_of_a_hard_linked_file_lands_as_a_regular_file(tmp_path):
     assert failures == [] and result.refused == []
     assert (tmp_path / "dest" / "b.txt").read_text() == "same"
     assert (tmp_path / "dest" / "a.txt").read_text() == "same"
+
+
+def test_a_file_replaced_or_rewritten_after_the_check_fails_the_delivery(tmp_path):
+    """Decided as held or as a tail on the bytes the walk found: a file replaced since, or
+    rewritten at its own size, is not sent as if it were that file -- the delivery fails and
+    the next attempt asks again. One that only grew sends what it gained."""
+    for name in ("held.txt", "tail.log", "same.txt", "grown.txt"):
+        (tmp_path / name).write_bytes(b"a" * 120)
+    entries = {e.name: e for e in deliver.walk(str(tmp_path), ".", [])}
+    for name in ("held.txt", "tail.log"):
+        (tmp_path / "new").write_bytes(b"b" * 120)
+        os.replace(tmp_path / "new", tmp_path / name)
+    with open(tmp_path / "same.txt", "r+b") as fh:
+        fh.write(b"c" * 120)
+    os.utime(tmp_path / "same.txt", ns=(0, entries["./same.txt"].st.st_mtime_ns + 10**9))
+    with open(tmp_path / "grown.txt", "ab") as fh:
+        fh.write(b"d" * 30)
+    planned = [(entries["./held.txt"], deliver.HELD, 0), (entries["./tail.log"], deliver.TAIL, 60),
+               (entries["./same.txt"], deliver.HELD, 0), (entries["./grown.txt"], deliver.HELD, 0)]
+    failures = []
+    buf = io.BytesIO()
+    deliver.write_tar(planned, buf, failures)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r:") as tar:
+        members = {m.name: m for m in tar.getmembers()}
+        assert list(members) == ["./grown.txt"]
+        assert tar.extractfile(members["./grown.txt"]).read() == b"d" * 30
+    assert sorted(f.split("/")[-1].split(" ")[0] for f in failures) == [
+        "held.txt", "same.txt", "tail.log"]
 
 
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):

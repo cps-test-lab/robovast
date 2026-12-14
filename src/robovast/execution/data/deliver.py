@@ -42,8 +42,10 @@ the controller image it builds on. It asks before it sends:
    sends the right tail or the file whole.
 
 The tar is always one the data plane reads, whatever happens to the tree while it is sent:
-a file that shrinks is padded to the size its header announced, a path that vanished or
-cannot be read is left out, and the archive is finished. Each of those is a failure in the
+a file that shrinks or cannot be read once its header is written is padded to the size the
+header announced; a path that vanished or cannot be read, and a file held or sent from an
+offset that was replaced or rewritten at its own size since its bytes were compared, is
+left out; and the archive is finished. Each of those is a failure in the
 sender's status, so a body the data plane takes whole is not taken for a complete delivery,
 and a cut-off one is never refused as a malformed upload.
 
@@ -273,6 +275,23 @@ def write_tar(plan, out, failures: "list[str]") -> None:
                 failures.append(f"cannot send {entry.path}: {exc.strerror or exc}")
 
 
+def _same_file(walked: os.stat_result, now: os.stat_result, kind) -> bool:
+    """Whether the file opened to be sent is the one the decision was made on.
+
+    A file sent whole is sent as it is now, so any regular file will do. One held or sent
+    from an offset was decided on its walked bytes: it must be the same file, and one whose
+    modification time moved must have grown -- a file rewritten at its own size, or
+    replaced, would land as bytes the pod never held.
+    """
+    if not stat.S_ISREG(now.st_mode):
+        return False
+    if kind == WHOLE:
+        return True
+    if (now.st_dev, now.st_ino) != (walked.st_dev, walked.st_ino):
+        return False
+    return now.st_mtime_ns == walked.st_mtime_ns or now.st_size > walked.st_size
+
+
 def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
     st = entry.st
     info = tarfile.TarInfo(entry.name)
@@ -286,8 +305,13 @@ def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
         info.linkname = os.readlink(entry.path)
         tar.addfile(info)
     elif stat.S_ISREG(st.st_mode):
-        with open(entry.path, "rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
+        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as fh:
+            now = os.fstat(fd)
+            if not _same_file(entry.st, now, kind):
+                failures.append(f"{entry.path} was replaced or rewritten before it was sent")
+                return
+            size = now.st_size
             if kind == HELD:
                 if size < entry.st.st_size:
                     failures.append(f"{entry.path} shrank before it was sent")
