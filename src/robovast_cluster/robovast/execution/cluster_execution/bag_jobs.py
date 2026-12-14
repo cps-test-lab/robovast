@@ -71,8 +71,9 @@ BAG_RUNS_PER_PART = 10
 #: Where the part is staged and written in the pod.
 WORK_DIR = "/work"
 
-#: What a part asks for when a run of it rebuilds a camera: rendering one on a CPU node takes a
-#: few cores and about 1.6 GB.
+#: What a part asks for when a run of it rebuilds a camera: rendering one on a CPU node takes
+#: several cores and more memory than converting stored outputs. A deployment measures its own
+#: with ``roqsim rebuild --format rosbag`` in its simulator image.
 CPU_WITH_CAMERA = 4.0
 MEMORY_WITH_CAMERA = 2 * 1024 ** 3
 #: And when it rebuilds no camera: the stored outputs are converted, nothing is drawn.

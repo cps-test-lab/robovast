@@ -303,3 +303,13 @@ def test_the_request_reads_no_recording_and_the_export_finds_the_span(campaign, 
     monkeypatch.setattr(build, "bag_clock", real)
     span_run_bags(plans)
     assert all(p.window is not None for p in plans)
+
+
+def test_the_sizing_states_no_figure_measured_on_one_deployment():
+    """A part's size is a property of what it does; a figure measured on one cluster is no
+    documentation of it (AGENTS.md), so the module's prose carries none."""
+    import inspect
+
+    import robovast.execution.cluster_execution.bag_jobs as bag_jobs
+    figure = re.search(r".*\d+(\.\d+)?\s*(GB|GiB|MB|MiB|CPU s)\b.*", inspect.getsource(bag_jobs))
+    assert figure is None, figure.group(0)
