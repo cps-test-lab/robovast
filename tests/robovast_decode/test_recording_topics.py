@@ -221,16 +221,20 @@ def test_poses_from_the_live_tf_beside_tables_from_the_recording(tmp_path, needs
 REBUILT = Path(__file__).parent / "fixtures" / "bridge_run_rebuilt"
 
 
-def test_a_topic_the_recording_keeps_as_rebuilt_is_its_table_drawn_again(tmp_path,
+def test_a_topic_the_recording_keeps_as_rebuilt_is_its_table_drawn_again(tmp_path, monkeypatch,
                                                                        needs_converter):
     """``/rear/scan`` costs more than a recording stores, so roqsim keeps it as rebuilt: its
     table is drawn again from the recorded state, the rows the bag of every topic gives."""
-    import tempfile
+    from roqsim.recording import Recording
 
-    # Where the recording names its world (make_bridge_run.REBUILT_WORLD): rebuilding loads it.
-    world = Path(tempfile.gettempdir()) / "bridge_run_rebuilt_world"
-    world.mkdir(exist_ok=True)
-    shutil.copy(REBUILT / "s.xml", world / "s.xml")
+    # The world rebuilt from the fixture's copy, here, rather than from where it was recorded.
+    world = tmp_path / "world"
+    world.mkdir()
+    for name in ("w.yaml", "s.xml"):
+        shutil.copy(REBUILT / name, world / name)
+    build_world = Recording.build
+    monkeypatch.setattr(Recording, "build", lambda self, target=None, **kw: build_world(
+        self, target or str(world / "w.yaml"), **kw))
     campaigns = {}
     for name, bag in (("full", "rosbag2_all"), ("live", "rosbag2_live")):
         run = tmp_path / name / "cfg" / "0"

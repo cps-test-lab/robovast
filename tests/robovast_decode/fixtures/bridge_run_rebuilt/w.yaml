@@ -1,0 +1,14 @@
+components:
+- lidar:
+    range_stddev: 0.05
+    rate_hz: 10
+    site: scan
+  name: front
+- lidar:
+    namespace: rear
+    rate_hz: 20
+    rays: 4000
+    site: rear
+  name: rear
+sim:
+  world: s.xml

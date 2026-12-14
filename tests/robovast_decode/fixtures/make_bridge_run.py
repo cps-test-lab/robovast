@@ -191,10 +191,18 @@ def derived_bags() -> None:
 SCENE_REBUILT = SCENE.replace('<site name="scan" pos="0 0 .3"/>',
                               '<site name="scan" pos="0 0 .3"/><site name="rear" pos="0 0 .4"/>')
 
-#: Where ``bridge_run_rebuilt``'s world is loaded from, under the temporary directory: its
-#: recording names it, and rebuilding an output from the recording loads the world from there
-#: (the tests write ``bridge_run_rebuilt/s.xml`` back to it).
+#: Where ``bridge_run_rebuilt``'s world is loaded from when it is recorded, under the temporary
+#: directory; a reader rebuilds it from the fixture's own ``w.yaml`` and ``s.xml``.
 REBUILT_WORLD = "bridge_run_rebuilt_world"
+
+
+#: ``bridge_run_rebuilt``'s world: the lidar of ``bridge_run`` and one behind it.
+REBUILT_WORLD_YAML = {
+    "sim": {"world": "s.xml"},
+    "components": [{"lidar": {"site": "scan", "range_stddev": 0.05, "rate_hz": 10},
+                    "name": "front"},
+                   {"lidar": {"site": "rear", "rays": 4000, "rate_hz": 20, "namespace": "rear"},
+                    "name": "rear"}]}
 
 
 def rebuilt_run() -> None:
@@ -202,7 +210,7 @@ def rebuilt_run() -> None:
     recording stores (``/rear/scan``, 4000 rays at 20 Hz), so its recording keeps it as
     rebuilt -- drawn again from the recorded state -- beside the stored odometry and scan.
     ``rosbag2_all/`` is the bag of every topic, ``rosbag2_live/`` its ``/tf`` and ``/clock``,
-    ``s.xml`` the scene, which a reader that rebuilds the lidar loads."""
+    ``w.yaml`` and ``s.xml`` the world, which a reader that rebuilds the lidar loads."""
     here = HERE.parent / "bridge_run_rebuilt"
     shutil.rmtree(here, ignore_errors=True)
     here.mkdir(parents=True)
@@ -212,12 +220,8 @@ def rebuilt_run() -> None:
     (work / "s.xml").write_text(SCENE_REBUILT)
     (here / "s.xml").write_text(SCENE_REBUILT)
     world = work / "w.yaml"
-    world.write_text(yaml.safe_dump({
-        "sim": {"world": "s.xml"},
-        "components": [{"lidar": {"site": "scan", "range_stddev": 0.05, "rate_hz": 10},
-                        "name": "front"},
-                       {"lidar": {"site": "rear", "rays": 4000, "rate_hz": 20,
-                                  "namespace": "rear"}, "name": "rear"}]}))
+    world.write_text(yaml.safe_dump(REBUILT_WORLD_YAML))
+    (here / "w.yaml").write_text(yaml.safe_dump(REBUILT_WORLD_YAML))
     engine = Engine(load_config(str(world)))
     engine.plugins.append(Wheels({}, name="wheels"))
     engine.plugins.append(Ros2Bridge({"frame_prefix": ""}, name="ros2_bridge"))
