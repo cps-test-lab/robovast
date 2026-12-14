@@ -179,3 +179,18 @@ def test_a_static_transform_waiting_at_the_head_does_not_keep_the_rest_from_bein
     assert unlinked and unlinked[0][0] == 0
     assert all(entry[0] == 0 or entry[0] >= horizon for entry in unlinked)
     assert len(unlinked) < 1500
+
+
+def test_a_static_transform_stamped_ahead_does_not_drop_the_waiting_ones():
+    """A ``/tf_static`` transform stamped well after the odometry seen so far arrives while the
+    odometry still waits for ``map -> odom``: the waiting transforms keep their rows."""
+    handler = TfPoses(frames="all", require=["base_link"])
+    for log_time, topic, msg in _odometry([1.0, 1.5, 2.0]):
+        handler.message(topic, msg, "tf2_msgs/msg/TFMessage", log_time)
+    handler.message("/tf_static", _msg(_tf("base_link", "laser", 60 * S, x=0.2)),
+                    "tf2_msgs/msg/TFMessage", int(2.0 * S))
+    for log_time, topic, msg in _localiser([0.5, 2.5]):
+        handler.message(topic, msg, "tf2_msgs/msg/TFMessage", log_time)
+    handler.end({"/tf": "tf2_msgs/msg/TFMessage"})
+    rows = handler.flush()["poses"].to_pylist()
+    assert sorted(r["stamp"] for r in rows if r["frame"] == "base_link") == [1.0, 1.5, 2.0]

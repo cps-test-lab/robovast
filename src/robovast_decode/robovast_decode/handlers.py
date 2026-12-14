@@ -248,7 +248,10 @@ class TfPoses(Handler):
                 self._edges.add(edge)
                 new_edge = True
             sampled[child] = max(sampled.get(child, stamp), stamp)
-            self._newest = max(self._newest, stamp)
+            if not static:
+                # A static transform's stamp is no time the buffer's caches have reached: it
+                # must not move the horizon the waiting transforms are dropped behind.
+                self._newest = max(self._newest, stamp)
             if self._all:
                 self._counts.setdefault(child, 0)
             elif child not in self._counts:
