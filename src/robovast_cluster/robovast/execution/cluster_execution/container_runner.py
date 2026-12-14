@@ -771,8 +771,12 @@ class ClusterContainerRunner:
         self._sender_dir = root / SENDER_DIR
         self._sender_dir.mkdir(exist_ok=True)
         from importlib.resources import files  # pylint: disable=import-outside-toplevel
+        # Through a temp name and a rename: another runner of the pod may be fetching it.
+        staged = tempfile.NamedTemporaryFile(dir=self._sender_dir, delete=False)
+        staged.close()
         shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
-                     self._sender_dir / DELIVER_SCRIPT)
+                     staged.name)
+        os.replace(staged.name, self._sender_dir / DELIVER_SCRIPT)
         self._exposed: dict = {}
         #: ``reprovision(spec) -> pod name``: make this spec's container again, for a
         #: :meth:`run` that found the one it was handed gone. Whoever owns the pod's
