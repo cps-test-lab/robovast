@@ -1836,7 +1836,8 @@ class OutputsIngested(BaseModel):
     #: sends each of them whole next time.
     resync: list[str] = Field(default_factory=list)
     #: Whole files that arrived and were already held byte for byte, so nothing of them
-    #: was written; and the bytes received for members that were not written.
+    #: was written; and the bytes received of whole members that were not written -- all of
+    #: a held one, the agreeing start of one extended in place.
     held_files: int = 0
     held_bytes: int = 0
 
