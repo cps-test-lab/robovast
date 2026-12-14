@@ -118,7 +118,7 @@ def _run(tmp_path, policies, *, writable=True, timeout=3):
               .replace("/sys/", f"{sys_root}/").replace(APPLIED_MARKER, str(marker)))
     try:
         done = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
-                              timeout=timeout)
+                              timeout=timeout, check=False)
         return done.returncode, done.stdout + done.stderr, marker.exists()
     except subprocess.TimeoutExpired as running:
         out = (running.stdout or b"").decode() + (running.stderr or b"").decode()
@@ -146,7 +146,7 @@ def test_a_node_whose_policies_refuse_the_value_exits_non_zero(tmp_path):
 
 
 def test_a_node_whose_policies_take_the_value_is_ready_and_set_everywhere(tmp_path):
-    code, out, ready = _run(tmp_path, policies=2)
+    code, _, ready = _run(tmp_path, policies=2)
     assert code is None and ready, "Ready once it set the clock, and still re-asserting"
     files = sorted((tmp_path / "sys").rglob("scaling_governor"))
     assert [f.read_text().strip() for f in files] == [PERFORMANCE, PERFORMANCE]
