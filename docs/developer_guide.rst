@@ -293,7 +293,8 @@ five wheels before anything is uploaded: it verifies the lock against the manife
 both frontend bundles (``make frontend``) and stages them (``make ui-stage``), stamps the
 version, rewrites the root's path dependencies to ``==<version>``
 (``tools/pin_released_siblings.py`` — a path dependency reaches the metadata as a direct
-reference, which the index refuses), and then opens every wheel to confirm it carries no
+reference, which the index refuses) and ``robovast-sim-roqsim``'s constraint on
+``robovast-decode`` likewise (``--constraints``: it needs what that release carries), and then opens every wheel to confirm it carries no
 such reference and does carry its package data (``robovast/_ui/index.html``,
 ``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
 this repository fails there, at no cost. The publish jobs then upload the artifacts in

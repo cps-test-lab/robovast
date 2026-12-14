@@ -101,7 +101,10 @@ jobs:
           done
 
       - name: Require the released siblings, not the paths they are developed at
-        run: python tools/pin_released_siblings.py "${{ steps.version.outputs.version }}"
+        run: |
+          python tools/pin_released_siblings.py "${{ steps.version.outputs.version }}"
+          (cd src/robovast_sim_roqsim && python ../../tools/pin_released_siblings.py \
+            --constraints "${{ steps.version.outputs.version }}")
 
       - name: Build the wheels
         run: |

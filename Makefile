@@ -438,6 +438,7 @@ publish-test: ui-stage
 			trap 'mv pyproject.toml.rehearsal pyproject.toml' EXIT && \
 			poetry version "$$stamp" >/dev/null && \
 			{ test "$$dist" != robovast || python3 tools/pin_released_siblings.py "$$stamp"; } && \
+			{ test "$$dist" != robovast-sim-roqsim || python3 ../../tools/pin_released_siblings.py --constraints "$$stamp"; } && \
 			poetry build && \
 			poetry publish --repository testpypi $(if $(DRY_RUN),--dry-run,) ); \
 	done
