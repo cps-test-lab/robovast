@@ -34,11 +34,18 @@ the controller image it builds on. It asks before it sends:
    **whole**.
 3. The tar on stdout: every directory and symlink (a header each), the rest of each prefix,
    and each whole file.
-4. With ``--check-reply``, the data plane's answer to the ``PUT``, read from stdin: a
-   delivery is done only when the answer is one and names no ``resync`` -- a range the
-   data plane did not take, because its copy moved between the check and the ``PUT``.
-   Anything else fails, so the delivery is made again, checked again, and sends the right
-   tail or the file whole.
+4. With ``--check-reply``, the data plane's answer to the ``PUT``, read from stdin, and the
+   sender's own status, read from the file it wrote (``--status``): a delivery is done
+   only when the sender sent all it planned and the answer is one and names no ``resync``
+   -- a range the data plane did not take, because its copy moved between the check and
+   the ``PUT``. Anything else fails, so the delivery is made again, checked again, and
+   sends the right tail or the file whole.
+
+The tar is always one the data plane reads, whatever happens to the tree while it is sent:
+a file that shrinks is padded to the size its header announced, a path that vanished or
+cannot be read is left out, and the archive is finished. Each of those is a failure in the
+sender's status, so a body the data plane takes whole is not taken for a complete delivery,
+and a cut-off one is never refused as a malformed upload.
 
 A file the answer does not name is sent whole, and so is every file when the check cannot
 be made -- the request failed, or the answer is not one -- which is said on stderr. What
@@ -96,11 +103,16 @@ class Entry:
         return stat.S_ISREG(self.st.st_mode)
 
 
-def walk(src: str, prefix: str) -> "list[Entry]":
+def walk(src: str, prefix: str, failures: "list[str]") -> "list[Entry]":
     """Every path under *src*, named ``<prefix>/<rel>``, parents before children; *src*
-    itself first, as ``./`` for the prefix ``.``."""
+    itself first, as ``./`` for the prefix ``.``. A directory that cannot be listed, and a
+    path that cannot be looked at, is added to *failures*: what is in it would be missing."""
     entries = [Entry("./" if prefix == "." else prefix, src, os.lstat(src))]
-    for dirpath, dirnames, filenames in os.walk(src):
+
+    def unreadable(error: OSError) -> None:
+        failures.append(f"cannot list {error.filename}: {error.strerror}")
+
+    for dirpath, dirnames, filenames in os.walk(src, onerror=unreadable):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, src)
         for name in sorted(dirnames) + sorted(filenames):
@@ -109,6 +121,9 @@ def walk(src: str, prefix: str) -> "list[Entry]":
             try:
                 st = os.lstat(path)
             except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failures.append(f"cannot look at {path}: {exc.strerror}")
                 continue
             entries.append(Entry(f"{prefix}/{rel}", path, st))
     return entries
@@ -202,53 +217,84 @@ def decide(entry: Entry, answer: "tuple[int, str] | None") -> "tuple[str, int]":
 
 
 class _Window:
-    """*size* bytes of an open file from where it stands, as a file-like for ``addfile``."""
+    """*size* bytes of an open file from where it stands, as a file-like for ``addfile``.
 
-    def __init__(self, fh, size: int):
+    A file that ends early -- shrunk or rewritten while it is sent -- is padded with zeros to
+    the size its header announced, so the tar stays one the data plane reads, and the
+    shortfall is added to *failures*: what landed is not the file, and the delivery fails.
+    """
+
+    def __init__(self, fh, size: int, name: str, failures: "list[str]"):
         self._fh = fh
         self._left = size
+        self._name = name
+        self._failures = failures
+        self._short = False
 
     def read(self, size: int = -1) -> bytes:
         if self._left <= 0:
             return b""
         n = self._left if size is None or size < 0 else min(size, self._left)
-        data = self._fh.read(n)
+        data = b"" if self._short else self._fh.read(n)
         if not data:
-            raise OSError(f"{self._fh.name} shrank while it was sent")
+            if not self._short:
+                self._short = True
+                self._failures.append(f"{self._name} shrank while it was sent")
+            data = bytes(n)
         self._left -= len(data)
         return data
 
 
-def write_tar(plan, out) -> None:
-    """Write *plan* -- ``(entry, kind, offset)`` -- as a PAX tar to the binary file *out*."""
+def write_tar(plan, out, failures: "list[str]") -> None:
+    """Write *plan* -- ``(entry, kind, offset)`` -- as a PAX tar to the binary file *out*.
+
+    The archive is always finished, so the data plane reads what it carries and never takes
+    it for a malformed upload. A path that cannot be sent -- gone since the walk, unreadable,
+    a link that cannot be read -- is left out and added to *failures*, and so is a file cut
+    short while it was read (:class:`_Window`): the delivery is then not complete, and the
+    reply check fails it (:func:`check_reply`), so it is made again.
+    """
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
         for entry, kind, offset in plan:
-            st = entry.st
-            info = tarfile.TarInfo(entry.name)
-            info.mode = stat.S_IMODE(st.st_mode)
-            info.mtime = int(st.st_mtime)
-            if stat.S_ISDIR(st.st_mode):
-                info.type = tarfile.DIRTYPE
-                tar.addfile(info)
-            elif stat.S_ISLNK(st.st_mode):
-                info.type = tarfile.SYMTYPE
-                info.linkname = os.readlink(entry.path)
-                tar.addfile(info)
-            elif stat.S_ISREG(st.st_mode):
-                if kind == HELD:
-                    continue
-                with open(entry.path, "rb") as fh:
-                    size = os.fstat(fh.fileno()).st_size
-                    if kind == TAIL:
-                        info.pax_headers = {OFFSET_HEADER: str(offset)}
-                        fh.seek(offset)
-                        size -= offset
-                    info.size = size
-                    tar.addfile(info, _Window(fh, size))
-            elif stat.S_ISFIFO(st.st_mode):
-                info.type = tarfile.FIFOTYPE
-                tar.addfile(info)
-            # A socket or a device is nothing a delivery carries.
+            try:
+                _add(tar, entry, kind, offset, failures)
+            except OSError as exc:
+                failures.append(f"cannot send {entry.path}: {exc.strerror or exc}")
+
+
+def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
+    st = entry.st
+    info = tarfile.TarInfo(entry.name)
+    info.mode = stat.S_IMODE(st.st_mode)
+    info.mtime = int(st.st_mtime)
+    if stat.S_ISDIR(st.st_mode):
+        info.type = tarfile.DIRTYPE
+        tar.addfile(info)
+    elif stat.S_ISLNK(st.st_mode):
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(entry.path)
+        tar.addfile(info)
+    elif stat.S_ISREG(st.st_mode):
+        with open(entry.path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if kind == HELD:
+                if size <= entry.st.st_size:
+                    return
+                # Held as it was at the check, and grown since: what it gained goes.
+                kind, offset = TAIL, entry.st.st_size
+            if kind == TAIL:
+                if size < offset:
+                    failures.append(f"{entry.path} shrank before it was sent")
+                    return
+                info.pax_headers = {OFFSET_HEADER: str(offset)}
+                fh.seek(offset)
+                size -= offset
+            info.size = size
+            tar.addfile(info, _Window(fh, size, entry.path, failures))
+    elif stat.S_ISFIFO(st.st_mode):
+        info.type = tarfile.FIFOTYPE
+        tar.addfile(info)
+    # A socket or a device is nothing a delivery carries.
 
 
 def plan(entries, reply_or_error) -> "tuple[list, dict]":
@@ -283,14 +329,26 @@ def summary(counts: dict) -> str:
             f"{tail[0]} extended ({tail[1]} bytes sent), {whole[0]} whole ({whole[1]} bytes sent)")
 
 
-def check_reply(text: str) -> int:
-    """``0`` when *text* is the data plane's answer to a ``PUT`` naming no resync, else ``1``.
+#: What the sender writes to its status file once it has sent everything it planned.
+SENT = "sent"
 
-    A resync is a range the data plane did not append, because its copy no longer ends
-    where the check found it: the file is short there, and only another delivery repairs
-    it. An answer that is not one -- empty, because the ``PUT`` failed, or not JSON -- is a
-    delivery not known to have landed. Both fail, saying why.
+
+def check_reply(text: str, status: str = SENT) -> int:
+    """``0`` when the sender sent all it planned (*status*) and *text* is the data plane's
+    answer to its ``PUT`` naming no resync; else ``1``.
+
+    The sender's *status* comes first: a tar it finished without a file it meant to send --
+    one that vanished, shrank or could not be read -- is a body the data plane takes
+    whole, and only this check can fail the delivery for it, in a shell with ``pipefail``
+    or without. A resync is a range the data plane did not append, because its copy no
+    longer ends where the check found it: the file is short there, and only another
+    delivery repairs it. An answer that is not one -- empty, because the ``PUT`` failed, or
+    not JSON -- is a delivery not known to have landed. Each fails, saying why.
     """
+    if status.strip() != SENT:
+        log(f"ERROR: the sender did not send all of the tree: {status.strip() or 'it stopped'}; "
+            f"delivering again")
+        return 1
     try:
         reply = json.loads(text)
     except ValueError:
@@ -314,19 +372,71 @@ def check_reply(text: str) -> int:
 def main(argv=None) -> int:
     if argv is None:
         argv = sys.argv[1:]
-    if argv == ["--check-reply"]:
-        return check_reply(sys.stdin.read())
+    if argv[:1] == ["--check-reply"]:
+        # The answer first: it arrives only once the sender's body has ended, which is after
+        # the sender wrote its status.
+        reply = sys.stdin.read()
+        status = ""
+        if argv[1:2] == ["--status"] and len(argv) == 3:
+            try:
+                with open(argv[2], encoding="utf-8") as fh:
+                    status = fh.read()
+            except OSError:
+                pass
+        return check_reply(reply, status)
     parser = argparse.ArgumentParser(
         description="Write a tar of what the data plane does not hold of a tree to stdout.")
     parser.add_argument("src", help="the tree to deliver")
     parser.add_argument("route", help="the data-plane route after the data prefix")
     parser.add_argument("--keep-name", action="store_true",
                         help="name the members <basename of src>/..., not ./...")
+    parser.add_argument("--status", default="",
+                        help="where to write whether all of the tree was sent, for "
+                             "--check-reply to read")
     args = parser.parse_args(argv)
 
+    failures: "list[str]" = []
+    try:
+        members, counts = _plan_tree(args, failures)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        failures.append(f"cannot deliver {args.src}: {exc}")
+        members, counts = [], None
+    write_tar(members, _Unclosed(sys.stdout.buffer), failures)
+    if counts is not None:
+        log(summary(counts))
+    for failure in failures:
+        log(f"ERROR: {failure}")
+    # Before the body ends: the answer to the PUT, which the reply check waits for before
+    # it reads this, comes only once the data plane has read the whole body.
+    if args.status:
+        with open(args.status, "w", encoding="utf-8") as fh:
+            fh.write(SENT if not failures else "; ".join(failures[:5]))
+    sys.stdout.buffer.close()
+    return 1 if failures else 0
+
+
+class _Unclosed:
+    """*out* for ``tarfile``'s stream mode, which closes what it writes to: flushed, kept
+    open, so the body ends only once the sender has said whether it sent everything."""
+
+    def __init__(self, out):
+        self._out = out
+
+    def write(self, data) -> int:
+        return self._out.write(data)
+
+    def flush(self) -> None:
+        self._out.flush()
+
+    def close(self) -> None:
+        self._out.flush()
+
+
+def _plan_tree(args, failures: "list[str]"):
+    """Walk the tree, ask the data plane, and decide what to send: ``(members, counts)``."""
     src = os.path.abspath(args.src)
     prefix = os.path.basename(os.path.normpath(src)) if args.keep_name else "."
-    entries = walk(src, prefix)
+    entries = walk(src, prefix, failures)
     sizes = {check_name(e.name): e.st.st_size for e in entries if e.regular}
     try:
         if not sizes:
@@ -337,11 +447,7 @@ def main(argv=None) -> int:
             reply = ask(data_url, args.route, token, sizes)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         reply = exc
-    members, counts = plan(entries, reply)
-    write_tar(members, sys.stdout.buffer)
-    sys.stdout.buffer.flush()
-    log(summary(counts))
-    return 0
+    return plan(entries, reply)
 
 
 if __name__ == "__main__":

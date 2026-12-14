@@ -1442,11 +1442,14 @@ retried after a failed attempt all end with the campaign's copy equal to the pod
 check that cannot be made sends the file whole; it costs bytes, never a file. A failed
 request or a malformed answer sends every file whole and says so in the uploader's log; a
 copy the data plane cannot read is left out of its answer and named in the service's log.
-The sender also reads the data plane's answer to its ``PUT``: an answer naming a ``resync``
--- a tail the data plane did not take, because its copy moved between the check and the
-``PUT`` -- or no answer at all fails the attempt, and the next one checks again. The uploader
-retries on its usual schedule, and on its termination path makes a second attempt at once,
-since the file agent drains on the same signal; a delivery that stays short is a failed Job.
+The sender also reads the data plane's answer to its ``PUT``, and its own status: an answer
+naming a ``resync`` -- a tail the data plane did not take, because its copy moved between the
+check and the ``PUT`` -- no answer at all, or a file the sender could not send whole -- one
+that vanished, shrank or could not be read while it was sent, which it leaves out or pads so
+the body stays a tar the data plane reads -- fails the attempt, and the next one checks
+again. The uploader retries on its usual schedule, and on its termination path makes a
+second attempt at once, since the file agent drains on the same signal; a delivery that
+stays short is a failed Job.
 
 The data plane compares every whole member with its copy as the member streams in, before
 it writes anything, so the same rule serves every whole member, whether its sender asked

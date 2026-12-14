@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -27,10 +28,10 @@ from pathlib import Path
 import pytest
 
 from robovast.common.execution import DELIVER_SCRIPT
-from robovast.execution.cluster_execution import pod_upload
+from robovast.execution.cluster_execution import pod_access, pod_upload
 from robovast.execution.cluster_execution.pod_upload import uploader_script
 from robovast.execution.data import file_agent
-from robovast.service.data_app import SERVICE_OWNED, DataPlane
+from robovast.service.data_app import SERVICE_OWNED, DataPlane, _is_unreadable_upload
 
 CAMPAIGN = "camp-2026-01-01-000000"
 TOKEN = "t0ken"
@@ -45,9 +46,10 @@ pytestmark = [
 class _Chunked:
     """The body of a chunked request as a binary reader, cut after *cut* bytes when set."""
 
-    def __init__(self, rfile, cut=None, on_first_byte=None):
+    def __init__(self, rfile, cut=None, on_first_byte=None, after=1):
         self._rfile = rfile
         self._on_first_byte = on_first_byte
+        self._after = after
         self._left = 0
         self._eof = False
         self._cut = cut
@@ -69,11 +71,11 @@ class _Chunked:
             if self._cut is not None:
                 want = min(want, self._cut - self.count)
             data = self._rfile.read(want)
-            if data and self._on_first_byte is not None:
-                self._on_first_byte()
-                self._on_first_byte = None
             out += data
             self.count += len(data)
+            if self._on_first_byte is not None and self.count >= self._after:
+                self._on_first_byte()
+                self._on_first_byte = None
             self._left -= len(data)
             if self._left == 0:
                 self._rfile.readline()
@@ -100,6 +102,11 @@ class Plane:
         #: after its check: what moves the campaign's copy between the check and the
         #: delivery, as the file agent's drain does.
         self.before_first_put = None
+        #: How many bytes of that body are read before it is called.
+        self.before_first_put_after = 1
+        #: Called once, when the first check arrives: after the sender walked its tree and
+        #: before it writes anything of it.
+        self.on_check = None
         plane = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -129,6 +136,9 @@ class Plane:
                 plane.sent["POST"] += length
                 if self._route() is None:
                     return self._reply(403, {"detail": "no"})
+                if plane.on_check is not None:
+                    plane.on_check()
+                    plane.on_check = None
                 if plane.answer_override is not None:
                     return self._reply(200, plane.answer_override)
                 held = getattr(plane.plane, "campaign_outputs_held", None)
@@ -147,14 +157,22 @@ class Plane:
                     return self._reply(plane.refuse_puts, {"detail": "refused"})
                 cut = plane.cut_first_put_at if plane.puts == 1 else None
                 hook = plane.before_first_put if plane.puts == 1 else None
-                reader = _Chunked(self.rfile, cut, hook)
+                reader = _Chunked(self.rfile, cut, hook, plane.before_first_put_after)
                 before = _wchar()
                 try:
                     result = plane.plane.ingest_campaign_outputs(CAMPAIGN, reader)
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     plane.sent["PUT"] += reader.count
                     plane.written += _wchar() - before
-                    return self._reply(503, {"detail": str(exc)})
+                    if cut is not None:
+                        # The connection dropped mid-body: no answer at all.
+                        self.close_connection = True
+                        self.wfile.flush()
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return None
+                    # What the data plane's route answers (``data_app._ingest``).
+                    status = 400 if _is_unreadable_upload(exc) else 500
+                    return self._reply(status, {"detail": str(exc)})
                 plane.written += _wchar() - before
                 plane.sent["PUT"] += reader.count
                 return self._reply(200, result.model_dump())
@@ -456,6 +474,55 @@ def test_a_copy_that_moved_on_the_termination_path_is_delivered_again(pod):
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 0, out
     assert "delivered on termination" in out
+    _complete(pod)
+
+
+def test_a_file_that_shrinks_while_it_is_sent_is_delivered_again(pod):
+    """The body stays a tar the data plane reads -- never a cut-off one it refuses with a 4xx
+    -- and the attempt fails, so the next one checks again and the copy ends complete."""
+    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MiB))
+    pod.plane.before_first_put = lambda: os.truncate(path, MiB)
+    pod.plane.before_first_put_after = 2 * MiB  # the sender is well inside the file
+    rc, out, _ = pod.run_end(attempts=2)
+    assert rc == 0, out
+    assert pod.plane.puts == 2, out
+    _complete(pod)
+
+
+def test_a_file_that_shrinks_on_the_termination_path_is_delivered_again(pod):
+    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MiB))
+    pod.plane.before_first_put = lambda: os.truncate(path, MiB)
+    pod.plane.before_first_put_after = 2 * MiB
+    proc = pod.start_uploader(wait_for=["simulation"])
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 0, out
+    _complete(pod)
+
+
+def test_a_file_that_vanishes_before_it_is_sent_fails_a_pipe_without_pipefail(pod):
+    """The aux transfer and a table part run the delivery in a shell without pipefail: the
+    sender's failure must still be the pipe's."""
+    gone = pod.write("cfg/0/a.txt", b"a")
+    pod.write("cfg/0/b.txt", b"b")
+    pod.plane.on_check = gone.unlink
+    command = pod_access.deliver_command(["python3", str(pod.config / DELIVER_SCRIPT)],
+                                         str(pod.out), f"/campaigns/{CAMPAIGN}/outputs")
+    proc = subprocess.run(["sh", "-c", command], env=pod.env(), capture_output=True,
+                          text=True, timeout=60, check=False)
+    assert proc.returncode != 0, proc.stderr
+    assert pod.plane.puts == 1 and "a.txt" in proc.stderr, proc.stderr
+
+
+def test_a_held_file_that_grew_after_the_check_sends_what_it_gained(pod):
+    """On the termination path a file may still grow: what it gained after the check is sent
+    rather than left out with the part that was held."""
+    path = pod.write(BAG, os.urandom(MiB))
+    pod.ship(final=True)
+    pod.plane.on_check = lambda: path.open("ab").write(os.urandom(1000))
+    rc, out, _ = pod.run_end()
+    assert rc == 0, out
     _complete(pod)
 
 

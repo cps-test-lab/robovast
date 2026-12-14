@@ -236,9 +236,13 @@ def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: boo
     sends every file whole and says so on stderr.
 
     The data plane's answer goes back into the sender (``--check-reply``), last in the
-    pipe: a delivery whose answer names a resync -- a range the data plane did not take,
-    because its copy moved since the check -- or that brought no answer at all fails, in a
-    shell with ``pipefail`` or without it, and the caller's next attempt checks again.
+    pipe, with the sender's own status beside it in a file: the delivery fails, in a shell
+    with ``pipefail`` or without it, when the sender did not send all it planned -- a file
+    that vanished, shrank or could not be read, which it leaves out or pads so the tar
+    stays one the data plane reads, never a 4xx -- when the answer names a resync -- a
+    range the data plane did not take, because its copy moved since the check -- or when
+    there was no answer at all. The caller's next attempt checks again. The pipe runs in a
+    subshell of its own, which removes the status file and exits with the pipe's status.
 
     The plain form lands *src*'s contents at the slot's root. With *keep_name* the
     members start with *src*'s own basename, so the tree lands under that name inside
@@ -248,6 +252,8 @@ def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: boo
     url = f"${DATA_URL_ENV}{route}"
     start = " ".join(shlex.quote(a) for a in sender)
     args = [shlex.quote(src), shlex.quote(route)] + (["--keep-name"] if keep_name else [])
-    return (f'{start} {" ".join(args)}'
+    return (f'( status=$(mktemp) || exit 1; '
+            f'{start} {" ".join(args)} --status "$status"'
             f' | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"'
-            f' | {start} --check-reply')
+            f' | {start} --check-reply --status "$status"; '
+            f'rc=$?; rm -f "$status"; exit "$rc" )')

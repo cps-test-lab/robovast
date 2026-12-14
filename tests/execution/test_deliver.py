@@ -54,10 +54,14 @@ def test_the_command_runs_the_shipped_file():
     """The sender reaches a pod as a file, as the file agent does; the command only names it."""
     command = pod_access.deliver_command(["python3", "/config/deliver.py"], "/w/out",
                                          "/campaigns/c/outputs")
-    sender, _curl, check = command.split(" | ")
+    opening, sender = command.split("; ", 2)[:2]
+    assert opening == "( status=$(mktemp) || exit 1"
+    sender, _curl, check = command.split("; ")[1].split(" | ")
     assert shlex.split(sender) == ["python3", "/config/deliver.py", "/w/out",
-                                   "/campaigns/c/outputs"]
-    assert shlex.split(check) == ["python3", "/config/deliver.py", "--check-reply"]
+                                   "/campaigns/c/outputs", "--status", "$status"]
+    assert shlex.split(check) == ["python3", "/config/deliver.py", "--check-reply",
+                                  "--status", "$status"]
+    assert command.endswith('rc=$?; rm -f "$status"; exit "$rc" )')
     assert "import " not in command
 
 
@@ -75,6 +79,43 @@ def test_the_script_is_shipped_with_the_campaign_and_reserved_at_the_config_moun
     assert staged.read_bytes() == Path(deliver.__file__).read_bytes()
 
 
+def test_a_sender_that_did_not_send_all_it_planned_fails_the_delivery(capsys):
+    """Its tar is one the data plane takes, so the answer looks fine; the status says not."""
+    reply = '{"files": 1, "resync": [], "refused": []}'
+    assert deliver.check_reply(reply, "cfg/0/a.txt shrank while it was sent") == 1
+    assert deliver.check_reply(reply, "") == 1  # it stopped before it could say
+    assert "did not send all of the tree" in capsys.readouterr().err
+
+
+def test_a_file_that_shrinks_is_padded_so_the_tar_stays_whole(tmp_path):
+    """A header announced 100 bytes and the file holds 10: the member is filled to 100, so
+    the tar stays aligned, and the shortfall is a failure."""
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"x" * 10)
+    failures = []
+    with open(path, "rb") as fh:
+        window = deliver._Window(fh, 100, str(path), failures)  # pylint: disable=protected-access
+        data = b""
+        while chunk := window.read(30):
+            data += chunk
+    assert data == b"x" * 10 + bytes(90)
+    assert failures == [f"{path} shrank while it was sent"]
+
+
+def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
+    (tmp_path / "a.txt").write_text("a")
+    (tmp_path / "b.txt").write_text("b")
+    entries = deliver.walk(str(tmp_path), ".", [])
+    (tmp_path / "a.txt").unlink()
+    failures = []
+    buf = io.BytesIO()
+    deliver.write_tar([(e, "whole" if e.regular else None, 0) for e in entries], buf, failures)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r:") as tar:  # not stream mode: needs the end
+        assert tar.getnames() == [".", "./b.txt"]
+    assert len(failures) == 1 and "a.txt" in failures[0]
+
+
 @pytest.mark.parametrize("reply, rc", [
     ('{"files": 1, "resync": [], "refused": []}', 0),
     ('{"files": 0, "resync": ["cfg/0/x.mcap"], "refused": []}', 1),
@@ -90,8 +131,8 @@ def test_a_delivery_is_done_only_when_its_answer_names_no_resync(reply, rc, caps
 
 def test_the_uploader_runs_the_sender_its_inputs_brought():
     script = pod_upload.uploader_script("c-1", [])
-    assert f'python3 "${{CONFIG_DIR}}/{execution.DELIVER_SCRIPT}" . /campaigns/c-1/outputs |' \
-        in script
+    assert (f'python3 "${{CONFIG_DIR}}/{execution.DELIVER_SCRIPT}" . /campaigns/c-1/outputs '
+            f'--status "$status" |') in script
     assert 'CONFIG_DIR="${ROBOVAST_CONFIG_DIR:-/config}"' in script
 
 
@@ -128,7 +169,7 @@ def _entries(tmp_path, files_):
     for rel, data in files_.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_bytes(data)
-    return deliver.walk(str(tmp_path), ".")
+    return deliver.walk(str(tmp_path), ".", [])
 
 
 def _kinds(planned):
@@ -159,12 +200,12 @@ def test_a_check_that_could_not_be_made_sends_every_file_whole(tmp_path, capsys)
 def test_the_tar_carries_directories_links_tails_and_wholes(tmp_path):
     entries = _entries(tmp_path, {"d/grown.mcap": b"abcdef", "d/held.mcap": b"abc"})
     os.symlink("d", tmp_path / "latest")
-    entries = deliver.walk(str(tmp_path), ".")
+    entries = deliver.walk(str(tmp_path), ".", [])
     reply = {"files": [{"path": "d/grown.mcap", "size": 3, "sha256": _sha(b"abc")},
                        {"path": "d/held.mcap", "size": 3, "sha256": _sha(b"abc")}]}
     planned, _ = deliver.plan(entries, reply)
     buf = io.BytesIO()
-    deliver.write_tar(planned, buf)
+    deliver.write_tar(planned, buf, [])
     buf.seek(0)
     with tarfile.open(fileobj=buf, mode="r|") as tar:
         members = {m.name: (m.type, m.pax_headers.get(deliver.OFFSET_HEADER),
@@ -182,7 +223,7 @@ def test_keep_name_names_the_members_after_the_tree(tmp_path):
     tree = tmp_path / "robovast_aux_x"
     (tree / "out").mkdir(parents=True)
     (tree / "out" / "world.yaml").write_text("w")
-    names = [e.name for e in deliver.walk(str(tree), "robovast_aux_x")]
+    names = [e.name for e in deliver.walk(str(tree), "robovast_aux_x", [])]
     assert names == ["robovast_aux_x", "robovast_aux_x/out", "robovast_aux_x/out/world.yaml"]
     assert deliver.check_name("robovast_aux_x/out/world.yaml") == "robovast_aux_x/out/world.yaml"
     assert deliver.check_name("./out/world.yaml") == "out/world.yaml"
@@ -192,12 +233,12 @@ def test_the_script_runs_as_the_pod_runs_it_and_says_what_it_did(tmp_path):
     (tmp_path / "out").mkdir()
     (tmp_path / "out" / "test.xml").write_text("<x/>")
     script = str(files("robovast.execution.data").joinpath("deliver.py"))
-    command = pod_access.deliver_command(["python3", script], str(tmp_path / "out"),
-                                         "/campaigns/c/outputs")
-    sender = command.split(" | ")[0]
-    proc = subprocess.run(["sh", "-c", sender], capture_output=True, check=True,
+    status = tmp_path / "status"
+    proc = subprocess.run(["python3", script, str(tmp_path / "out"), "/campaigns/c/outputs",
+                           "--status", str(status)], capture_output=True, check=True,
                           env={**os.environ, "ROBOVAST_DATA_URL": "http://127.0.0.1:9/data",
                                "ROBOVAST_TOKEN": "t"})
+    assert status.read_text() == deliver.SENT
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r|") as tar:
         assert [m.name for m in tar] == [".", "./test.xml"]
     err = proc.stderr.decode()

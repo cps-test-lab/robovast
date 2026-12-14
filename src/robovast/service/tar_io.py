@@ -218,7 +218,7 @@ def _digest(target: Path, size: int) -> "tuple[int, str] | None":
     """``(length, sha256)`` of the copy at *target*, or ``None`` when a sender of *size*
     bytes cannot build on it."""
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -386,7 +386,7 @@ def _extend_copy(target: Path, source, offset: int, size: int, mode: int) -> str
     """:func:`_append_range` for a file replaced, not grown: the copy's *offset* bytes and
     the range, under :data:`INCOMING_SUFFIX`, renamed into place."""
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
         fd = None
     try:
@@ -431,7 +431,7 @@ def _place_whole(target: Path, source, size: int, mode: int, rel: str) -> int:
       :data:`INCOMING_SUFFIX` and renamed, its agreeing prefix taken from the copy.
     """
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError:
         fd = None  # nothing to compare with -- or nothing readable: written whole
     if fd is None:
@@ -456,7 +456,7 @@ def _place_whole(target: Path, source, size: int, mode: int, rel: str) -> int:
         if not pending and agreed == size:
             return 0
         if (not pending and agreed == length and grows(rel)
-                and _append_rest(target, source, length, size - length, mode)):
+                and _append_rest(target, source, st, size - length)):
             return size - length
         _write_atomic(target, source, mode, head=(fd, agreed), pending=pending)
         return size
@@ -464,12 +464,19 @@ def _place_whole(target: Path, source, size: int, mode: int, rel: str) -> int:
         os.close(fd)
 
 
-def _append_rest(target: Path, source, length: int, size: int, mode: int) -> bool:
-    """Append *size* bytes of *source* to *target* if it still ends at *length*."""
-    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(target, flags, (mode or 0o644) | 0o600)
+def _append_rest(target: Path, source, compared: os.stat_result, size: int) -> bool:
+    """Append *size* bytes of *source* to *target* if it is still the file that was
+    compared (*compared*: same device and inode) and still ends where it did."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
-        if os.fstat(fd).st_size != length:
+        fd = os.open(target, flags)
+    except OSError:
+        return False  # gone, or no longer a file to append to: written whole instead
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (compared.st_dev, compared.st_ino):
+            return False  # replaced since the comparison: what was compared is not this
+        if st.st_size != compared.st_size:
             return False  # another writer moved the end since the comparison
         _copy_to_fd(source, fd, size)
     finally:

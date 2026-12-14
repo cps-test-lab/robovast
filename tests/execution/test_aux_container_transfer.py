@@ -191,7 +191,8 @@ def test_copy_out_delivers_the_workspace_under_its_own_name(monkeypatch, staged)
     assert container == TRANSFER_CONTAINER
     script = cmd[2]
     sender = os.path.join(os.path.dirname(runner.workspace), SENDER_DIR, DELIVER_SCRIPT)
-    assert f"python3 {sender} {runner.workspace} /staged/{aux_slot('pod-x')} --keep-name |" \
+    assert (f"python3 {sender} {runner.workspace} /staged/{aux_slot('pod-x')} --keep-name "
+            f'--status "$status" |') \
         in script
     assert f'-X PUT -T - -H "Content-Type: application/x-tar" "${DATA_URL_ENV}/staged/{aux_slot("pod-x")}"' in script
 

@@ -352,6 +352,33 @@ def test_a_tail_cut_off_leaves_a_file_that_does_not_grow_as_it_was(tmp_path):
     assert (tmp_path / "test.xml").read_bytes() == b"<x/>"
 
 
+def test_a_fifo_in_the_tree_does_not_block_a_comparison_or_a_check(tmp_path):
+    """Opening a FIFO for reading waits for a writer: the data plane must not."""
+    os.mkfifo(tmp_path / "pipe.log")
+    assert tar_io.held(tmp_path, [{"path": "pipe.log", "size": 3}]) == []
+    tar_io.extract_stream(_ranges([("pipe.log", b"abc", None)]), tmp_path)
+    assert (tmp_path / "pipe.log").read_bytes() == b"abc"
+
+
+def test_a_growing_file_replaced_during_the_comparison_is_not_appended_to(tmp_path, monkeypatch):
+    """The rest goes in place only onto the file that was compared."""
+    (tmp_path / "rosbag2").mkdir()
+    bag = tmp_path / "rosbag2" / "b.mcap"
+    bag.write_bytes(b"a" * 10)
+    real_pread = os.pread
+
+    def replace_then_read(fd, n, off):
+        data = real_pread(fd, n, off)
+        if (tmp_path / "rosbag2" / "b.mcap").stat().st_ino == os.fstat(fd).st_ino:
+            other = tmp_path / "rosbag2" / "other"
+            other.write_bytes(b"z" * 10)
+            os.replace(other, bag)  # another writer put a new file under the name
+        return data
+    monkeypatch.setattr(tar_io.os, "pread", replace_then_read)
+    tar_io.extract_stream(_ranges([("rosbag2/b.mcap", b"a" * 10 + b"b" * 5, None)]), tmp_path)
+    assert bag.read_bytes() == b"a" * 10 + b"b" * 5
+
+
 def test_a_symlink_already_there_is_not_made_again(tmp_path):
     os.symlink("target", tmp_path / "link")
     inode = os.lstat(tmp_path / "link").st_ino
