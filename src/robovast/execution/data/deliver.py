@@ -44,8 +44,8 @@ the controller image it builds on. It asks before it sends:
 The tar is always one the data plane reads, whatever happens to the tree while it is sent:
 a file that shrinks or cannot be read once its header is written is padded to the size the
 header announced; a path that vanished or cannot be read, and a file held or sent from an
-offset that was replaced or rewritten at its own size since its bytes were compared, is
-left out; and the archive is finished. Each of those is a failure in the
+offset that was replaced or rewritten since its bytes were compared (they are read again
+when its modification time moved), is left out; and the archive is finished. Each of those is a failure in the
 sender's status, so a body the data plane takes whole is not taken for a complete delivery,
 and a cut-off one is never refused as a malformed upload.
 
@@ -93,12 +93,14 @@ def log(message: str) -> None:
 class Entry:
     """One path of the tree: its name in the tar, where it is, and what ``lstat`` said."""
 
-    __slots__ = ("name", "path", "st")
+    __slots__ = ("name", "path", "st", "compared")
 
     def __init__(self, name: str, path: str, st: os.stat_result):
         self.name = name
         self.path = path
         self.st = st
+        #: The SHA-256 of the bytes :func:`decide` found the target to hold, when it did.
+        self.compared: "str | None" = None
 
     @property
     def regular(self) -> bool:
@@ -213,6 +215,7 @@ def decide(entry: Entry, answer: "tuple[int, str] | None") -> "tuple[str, int]":
         return WHOLE, 0
     if mine != digest:
         return WHOLE, 0
+    entry.compared = digest
     if length == entry.st.st_size:
         return HELD, 0
     return TAIL, length
@@ -275,21 +278,36 @@ def write_tar(plan, out, failures: "list[str]") -> None:
                 failures.append(f"cannot send {entry.path}: {exc.strerror or exc}")
 
 
-def _same_file(walked: os.stat_result, now: os.stat_result, kind) -> bool:
-    """Whether the file opened to be sent is the one the decision was made on.
+def _same_file(entry: Entry, fd: int, now: os.stat_result, kind, offset: int) -> bool:
+    """Whether the file opened on *fd* to be sent is the one the decision was made on.
 
     A file sent whole is sent as it is now, so any regular file will do. One held or sent
-    from an offset was decided on its walked bytes: it must be the same file, and one whose
-    modification time moved must have grown -- a file rewritten at its own size, or
-    replaced, would land as bytes the pod never held.
+    from an offset was decided on the bytes the target holds of it: it must be the same
+    file, and when its modification time moved, those bytes are read again from *fd* and
+    must still be the ones compared -- a file replaced, or rewritten at any size, would
+    otherwise land as bytes the pod never held.
     """
     if not stat.S_ISREG(now.st_mode):
         return False
     if kind == WHOLE:
         return True
+    walked = entry.st
     if (now.st_dev, now.st_ino) != (walked.st_dev, walked.st_ino):
         return False
-    return now.st_mtime_ns == walked.st_mtime_ns or now.st_size > walked.st_size
+    if now.st_mtime_ns == walked.st_mtime_ns:
+        return True
+    length = walked.st_size if kind == HELD else offset
+    if entry.compared is None or now.st_size < length:
+        return False
+    hasher = hashlib.sha256()
+    done = 0
+    while done < length:
+        chunk = os.pread(fd, min(_CHUNK, length - done), done)
+        if not chunk:
+            return False
+        hasher.update(chunk)
+        done += len(chunk)
+    return hasher.hexdigest() == entry.compared
 
 
 def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
@@ -308,7 +326,7 @@ def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
         fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as fh:
             now = os.fstat(fd)
-            if not _same_file(entry.st, now, kind):
+            if not _same_file(entry, fd, now, kind, offset):
                 failures.append(f"{entry.path} was replaced or rewritten before it was sent")
                 return
             size = now.st_size

@@ -178,22 +178,33 @@ def test_a_second_name_of_a_hard_linked_file_lands_as_a_regular_file(tmp_path):
 
 
 def test_a_file_replaced_or_rewritten_after_the_check_fails_the_delivery(tmp_path):
-    """Decided as held or as a tail on the bytes the walk found: a file replaced since, or
-    rewritten at its own size, is not sent as if it were that file -- the delivery fails and
-    the next attempt asks again. One that only grew sends what it gained."""
-    for name in ("held.txt", "tail.log", "same.txt", "grown.txt"):
+    """Decided as held or as a tail on the bytes the target holds: a file replaced since,
+    or rewritten at its own size or larger, is not sent as if it were that file -- the
+    delivery fails and the next attempt asks again. One that only grew sends what it
+    gained."""
+    names = ("held.txt", "tail.log", "same.txt", "larger.json", "grown.txt")
+    for name in names:
         (tmp_path / name).write_bytes(b"a" * 120)
     entries = {e.name: e for e in deliver.walk(str(tmp_path), ".", [])}
+    offsets = {"tail.log": 60}
+    planned = []
+    for name in names:
+        entry = entries[f"./{name}"]
+        offset = offsets.get(name, 0)
+        entry.compared = hashlib.sha256(b"a" * (offset or 120)).hexdigest()
+        planned.append((entry, deliver.TAIL if offset else deliver.HELD, offset))
+    later = entries["./held.txt"].st.st_mtime_ns + 10**9
     for name in ("held.txt", "tail.log"):
         (tmp_path / "new").write_bytes(b"b" * 120)
         os.replace(tmp_path / "new", tmp_path / name)
     with open(tmp_path / "same.txt", "r+b") as fh:
         fh.write(b"c" * 120)
-    os.utime(tmp_path / "same.txt", ns=(0, entries["./same.txt"].st.st_mtime_ns + 10**9))
+    with open(tmp_path / "larger.json", "wb") as fh:
+        fh.write(b"e" * 150)
     with open(tmp_path / "grown.txt", "ab") as fh:
         fh.write(b"d" * 30)
-    planned = [(entries["./held.txt"], deliver.HELD, 0), (entries["./tail.log"], deliver.TAIL, 60),
-               (entries["./same.txt"], deliver.HELD, 0), (entries["./grown.txt"], deliver.HELD, 0)]
+    for name in ("same.txt", "larger.json", "grown.txt"):
+        os.utime(tmp_path / name, ns=(later, later))
     failures = []
     buf = io.BytesIO()
     deliver.write_tar(planned, buf, failures)
@@ -203,7 +214,7 @@ def test_a_file_replaced_or_rewritten_after_the_check_fails_the_delivery(tmp_pat
         assert list(members) == ["./grown.txt"]
         assert tar.extractfile(members["./grown.txt"]).read() == b"d" * 30
     assert sorted(f.split("/")[-1].split(" ")[0] for f in failures) == [
-        "held.txt", "same.txt", "tail.log"]
+        "held.txt", "larger.json", "same.txt", "tail.log"]
 
 
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
