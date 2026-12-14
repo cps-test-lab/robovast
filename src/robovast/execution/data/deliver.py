@@ -54,7 +54,8 @@ be made -- the request failed, or the answer is not one -- which is said on stde
 the target holds is never assumed: the cost of a failed check is bytes, never a file.
 
 A tree of more than :data:`CHECK_LIMIT` paths is not checked: it is sent whole as it is
-walked, so the sender's memory stays bounded however many paths a pod wrote.
+walked, so the sender's memory is bounded by the tree's largest directory, not by how
+many paths a pod wrote.
 
 Standard library only, as it runs on the sidecar image; importable without side effects.
 """
@@ -111,11 +112,6 @@ class Entry:
     @property
     def regular(self) -> bool:
         return stat.S_ISREG(self.st.st_mode)
-
-
-def walk(src: str, prefix: str, failures: "list[str]") -> "list[Entry]":
-    """Every path under *src*, as :func:`iter_walk` yields them."""
-    return list(iter_walk(src, prefix, failures))
 
 
 def iter_walk(src: str, prefix: str, failures: "list[str]"):
@@ -298,6 +294,9 @@ def write_tar(plan, out, failures: "list[str]") -> None:
                 _add(tar, entry, kind, offset, failures)
             except OSError as exc:
                 failures.append(f"cannot send {entry.path}: {exc.strerror or exc}")
+            # ``tarfile`` keeps every member it wrote, stream mode included; nothing here
+            # reads them back, and the tree may be any size.
+            tar.members.clear()
 
 
 def _same_file(entry: Entry, fd: int, now: os.stat_result, kind, offset: int) -> bool:
