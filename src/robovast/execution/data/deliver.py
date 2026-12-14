@@ -138,6 +138,22 @@ def check_name(name: str) -> str:
     return name[2:] if name.startswith("./") else name
 
 
+def _asked(path, sizes: "dict[str, int]") -> bool:
+    """Whether *path* is a path the check asked about."""
+    return isinstance(path, str) and path in sizes
+
+
+def _held_size(size, asked: int) -> bool:
+    """Whether *size* is a byte count no larger than the *asked* one."""
+    return isinstance(size, int) and not isinstance(size, bool) and 0 <= size <= asked
+
+
+def _is_sha256(digest) -> bool:
+    """Whether *digest* is a SHA-256 in lowercase hex."""
+    return (isinstance(digest, str) and len(digest) == _SHA256_HEX
+            and all(c in "0123456789abcdef" for c in digest))
+
+
 def answers(reply, sizes: "dict[str, int]") -> "dict[str, tuple[int, str]]":
     """The usable entries of the data plane's *reply*: ``{path: (size, sha256)}``.
 
@@ -153,11 +169,7 @@ def answers(reply, sizes: "dict[str, int]") -> "dict[str, tuple[int, str]]":
         if not isinstance(item, dict):
             continue
         path, size, digest = item.get("path"), item.get("size"), item.get("sha256")
-        if (not isinstance(path, str) or path not in sizes
-                or not isinstance(size, int) or isinstance(size, bool)
-                or not 0 <= size <= sizes[path]
-                or not isinstance(digest, str) or len(digest) != _SHA256_HEX
-                or any(c not in "0123456789abcdef" for c in digest)):
+        if not (_asked(path, sizes) and _held_size(size, sizes[path]) and _is_sha256(digest)):
             continue
         if path in seen:
             usable.pop(path, None)  # said twice: neither is believed

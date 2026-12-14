@@ -35,7 +35,7 @@ from robovast.service.data_app import SERVICE_OWNED, DataPlane, _is_unreadable_u
 
 CAMPAIGN = "camp-2026-01-01-000000"
 TOKEN = "t0ken"
-MiB = 1 << 20
+MIB = 1 << 20
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc/thread-self/io is Linux"),
@@ -130,15 +130,15 @@ class Plane:
                 prefix = f"/data/campaigns/{CAMPAIGN}/outputs"
                 return "campaign" if self.path == prefix else None
 
-            def do_POST(self):  # noqa: N802
+            def do_POST(self):  # noqa: N802  # pylint: disable=invalid-name
                 length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(length)
                 plane.sent["POST"] += length
                 if self._route() is None:
                     return self._reply(403, {"detail": "no"})
-                if plane.on_check is not None:
-                    plane.on_check()
-                    plane.on_check = None
+                hook, plane.on_check = plane.on_check, None
+                if hook is not None:
+                    hook()
                 if plane.answer_override is not None:
                     return self._reply(200, plane.answer_override)
                 held = getattr(plane.plane, "campaign_outputs_held", None)
@@ -149,7 +149,7 @@ class Plane:
                 answer = held(CAMPAIGN, HeldQuery.model_validate_json(body))
                 return self._reply(200, answer.model_dump())
 
-            def do_PUT(self):  # noqa: N802
+            def do_PUT(self):  # noqa: N802  # pylint: disable=invalid-name
                 plane.puts += 1
                 if self._route() is None:
                     return self._reply(403, {"detail": "no"})
@@ -305,10 +305,10 @@ XML = "cfg/0/test.xml"
 
 def _a_run(pod: Pod, bag_mib: int = 4):
     """A run whose bag grows while it runs, a log, and a result file the agent never ships."""
-    pod.write(BAG, os.urandom(bag_mib * MiB))
+    pod.write(BAG, os.urandom(bag_mib * MIB))
     pod.write(LOG, b"started\n")
     pod.ship()
-    pod.write(BAG, os.urandom(bag_mib * MiB), "ab")
+    pod.write(BAG, os.urandom(bag_mib * MIB), "ab")
     pod.write(LOG, b"running\n" * 1000, "ab")
     pod.write(XML, b"<testsuite tests='1'/>\n" * 100)
 
@@ -334,11 +334,11 @@ def test_a_bag_the_agent_fell_behind_on_sends_and_writes_only_its_tail(pod):
     """What the bag gained after the agent's last delivery is the only part of it sent."""
     _a_run(pod)
     pod.ship(final=True)
-    pod.write(BAG, os.urandom(2 * MiB), "ab")
+    pod.write(BAG, os.urandom(2 * MIB), "ab")
     rc, out, written = pod.run_end()
     assert rc == 0, out
     _complete(pod)
-    unheld = 2 * MiB + (pod.out / XML).stat().st_size
+    unheld = 2 * MIB + (pod.out / XML).stat().st_size
     assert pod.plane.sent["PUT"] < unheld + 64 * 1024, out
     assert written < unheld + 64 * 1024, out
     assert "1 extended" in out, out
@@ -367,7 +367,7 @@ def test_a_file_rewritten_in_place_after_its_last_range_arrives(pod):
 
 
 def test_a_truncated_file_arrives_and_a_reader_of_the_old_one_keeps_it(pod):
-    path = pod.write(BAG, os.urandom(MiB))
+    path = pod.write(BAG, os.urandom(MIB))
     pod.ship(final=True)
     held_open = open(pod.plane.campaign / BAG, "rb")  # pylint: disable=consider-using-with
     try:
@@ -376,7 +376,7 @@ def test_a_truncated_file_arrives_and_a_reader_of_the_old_one_keeps_it(pod):
         rc, out, _ = pod.run_end()
         assert rc == 0, out
         _complete(pod)
-        assert len(held_open.read()) == MiB  # never shorter for whoever had it
+        assert len(held_open.read()) == MIB  # never shorter for whoever had it
     finally:
         held_open.close()
 
@@ -404,12 +404,12 @@ def test_a_resync_arrives(pod):
 
 def test_an_agent_restart_arrives(pod):
     """An agent that lost its state starts over; the run end does not read that state."""
-    pod.write(BAG, os.urandom(MiB))
+    pod.write(BAG, os.urandom(MIB))
     pod.ship()
     (pod.ipc / file_agent.STATE_FILE).unlink()
-    pod.write(BAG, os.urandom(MiB), "ab")
+    pod.write(BAG, os.urandom(MIB), "ab")
     pod.ship(pod.new_agent())
-    pod.write(BAG, os.urandom(MiB), "ab")
+    pod.write(BAG, os.urandom(MIB), "ab")
     rc, out, _ = pod.run_end()
     assert rc == 0, out
     _complete(pod)
@@ -417,11 +417,11 @@ def test_an_agent_restart_arrives(pod):
 
 def test_a_run_end_retried_after_a_cut_off_attempt_arrives(pod):
     """The first attempt stops halfway through its body; the second re-checks and completes."""
-    pod.write(BAG, os.urandom(MiB))
+    pod.write(BAG, os.urandom(MIB))
     pod.ship()
-    pod.write(BAG, os.urandom(2 * MiB), "ab")
-    pod.write(XML, os.urandom(MiB))
-    pod.plane.cut_first_put_at = MiB
+    pod.write(BAG, os.urandom(2 * MIB), "ab")
+    pod.write(XML, os.urandom(MIB))
+    pod.plane.cut_first_put_at = MIB
     rc, out, _ = pod.run_end(attempts=2)
     assert rc == 0, out
     assert pod.plane.puts == 2, out
@@ -445,15 +445,15 @@ def test_the_termination_path_sends_only_what_the_campaign_does_not_hold(pod):
 def _a_copy_that_moves_before_the_put(pod: Pod):
     """The agent delivered half the bag; between the uploader's check and its PUT the copy
     gains a quarter more, so the tail the check asked for no longer continues it."""
-    bag = os.urandom(4 * MiB)
-    pod.write(BAG, bag[:2 * MiB])
+    bag = os.urandom(4 * MIB)
+    pod.write(BAG, bag[:2 * MIB])
     pod.ship(final=True)
-    pod.write(BAG, bag[2 * MiB:], "ab")
+    pod.write(BAG, bag[2 * MIB:], "ab")
     copy = pod.plane.campaign / BAG
 
     def the_agent_drains():
         with open(copy, "ab") as fh:
-            fh.write(bag[2 * MiB:3 * MiB])
+            fh.write(bag[2 * MIB:3 * MIB])
     pod.plane.before_first_put = the_agent_drains
 
 
@@ -480,9 +480,9 @@ def test_a_copy_that_moved_on_the_termination_path_is_delivered_again(pod):
 def test_a_file_that_shrinks_while_it_is_sent_is_delivered_again(pod):
     """The body stays a tar the data plane reads -- never a cut-off one it refuses with a 4xx
     -- and the attempt fails, so the next one checks again and the copy ends complete."""
-    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MiB))
-    pod.plane.before_first_put = lambda: os.truncate(path, MiB)
-    pod.plane.before_first_put_after = 2 * MiB  # the sender is well inside the file
+    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MIB))
+    pod.plane.before_first_put = lambda: os.truncate(path, MIB)
+    pod.plane.before_first_put_after = 2 * MIB  # the sender is well inside the file
     rc, out, _ = pod.run_end(attempts=2)
     assert rc == 0, out
     assert pod.plane.puts == 2, out
@@ -490,9 +490,9 @@ def test_a_file_that_shrinks_while_it_is_sent_is_delivered_again(pod):
 
 
 def test_a_file_that_shrinks_on_the_termination_path_is_delivered_again(pod):
-    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MiB))
-    pod.plane.before_first_put = lambda: os.truncate(path, MiB)
-    pod.plane.before_first_put_after = 2 * MiB
+    path = pod.write("cfg/0/scenario.bin", os.urandom(16 * MIB))
+    pod.plane.before_first_put = lambda: os.truncate(path, MIB)
+    pod.plane.before_first_put_after = 2 * MIB
     proc = pod.start_uploader(wait_for=["simulation"])
     time.sleep(0.5)
     proc.send_signal(signal.SIGTERM)
@@ -518,7 +518,7 @@ def test_a_file_that_vanishes_before_it_is_sent_fails_a_pipe_without_pipefail(po
 def test_a_held_file_that_grew_after_the_check_sends_what_it_gained(pod):
     """On the termination path a file may still grow: what it gained after the check is sent
     rather than left out with the part that was held."""
-    path = pod.write(BAG, os.urandom(MiB))
+    path = pod.write(BAG, os.urandom(MIB))
     pod.ship(final=True)
     pod.plane.on_check = lambda: path.open("ab").write(os.urandom(1000))
     rc, out, _ = pod.run_end()
@@ -603,14 +603,14 @@ def test_a_file_left_untouched_raises_no_event_and_one_written_does(pod):
 
 
 def test_a_growing_file_grows_in_place_for_its_reader(pod):
-    pod.write(BAG, os.urandom(MiB))
+    pod.write(BAG, os.urandom(MIB))
     pod.ship(final=True)
     before = (pod.plane.campaign / BAG).stat()
-    pod.write(BAG, os.urandom(MiB), "ab")
+    pod.write(BAG, os.urandom(MIB), "ab")
     rc, out, _ = pod.run_end()
     assert rc == 0, out
     after = (pod.plane.campaign / BAG).stat()
-    assert after.st_ino == before.st_ino and after.st_size == 2 * MiB
+    assert after.st_ino == before.st_ino and after.st_size == 2 * MIB
     _complete(pod)
 
 
