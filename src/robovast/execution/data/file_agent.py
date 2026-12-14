@@ -18,12 +18,12 @@
 """The file agent of a cluster scenario pod: ships the growth of the run's files while it runs.
 
 A pod's ``/out`` is complete in the campaign once the run is over and the uploader
-(``pod_upload``) has delivered what the campaign does not hold of it. This script makes the run's log files, line-format files (CSV, JSONL) and
-bags visible in the campaign directory **as they grow**: it watches ``/out`` with inotify,
-coalesces what changed for one second, and delivers the new bytes of each grown file to the
-data plane as a byte range -- a tar member carrying the pax header ``ROBOVAST.offset``,
-which the data plane appends when its copy of the file ends at that offset
-(``robovast.service.tar_io.extract_stream``).
+(``pod_upload``) has delivered what the campaign does not hold of it. This script makes the
+run's log files, line-format files (CSV, JSONL) and bags visible in the campaign directory
+**as they grow**: it watches ``/out`` with inotify, coalesces what changed for one second,
+and delivers the new bytes of each grown file to the data plane as a byte range -- a tar
+member carrying the pax header ``ROBOVAST.offset``, which the data plane appends when its
+copy of the file ends at that offset (``robovast.service.tar_io.extract_stream``).
 
 * **What it ships** (:func:`shipped_as`): line files -- ``*.log`` under a ``logs/``
   directory, ``*.csv`` and ``*.jsonl`` -- as complete lines; the bags' ``*.mcap`` under

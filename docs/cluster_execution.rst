@@ -1439,8 +1439,9 @@ bytes and sends:
 It is decided from the campaign's copy, never from what a sender remembers sending, so a
 restarted agent, a resync, a file rewritten or truncated after its last range, and a delivery
 retried after a failed attempt all end with the campaign's copy equal to the pod's tree. A
-check that cannot be made -- the request fails, the answer is malformed, a copy cannot be
-read -- sends the file whole and says so in the uploader's log; it costs bytes, never a file.
+check that cannot be made sends the file whole; it costs bytes, never a file. A failed
+request or a malformed answer sends every file whole and says so in the uploader's log; a
+copy the data plane cannot read is left out of its answer and named in the service's log.
 The sender also reads the data plane's answer to its ``PUT``: an answer naming a ``resync``
 -- a tail the data plane did not take, because its copy moved between the check and the
 ``PUT`` -- or no answer at all fails the attempt, and the next one checks again. The uploader

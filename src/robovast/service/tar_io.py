@@ -187,10 +187,11 @@ def held(dest_root, files, *, deny=()) -> "list[dict]":
     One ``{"path", "size", "sha256"}`` per file whose copy here is a regular file no
     longer than the sender's (*size*): ``size`` is the copy's, and ``sha256`` the digest of
     its bytes, read from the copy now. The sender compares it with as many of its own
-    bytes, and sends nothing of a file held whole and only the rest of one held in part. Every other path is left out of the answer, and a
-    sender sends a file left out whole: no copy, a longer one, another kind of file, a
-    path a delivery may not write (the same refusals as :func:`extract_stream`), and a
-    copy that could not be read. A failed read is never an answer.
+    bytes, and sends nothing of a file held whole and only the rest of one held in part.
+    Every other path is left out of the answer, and a sender sends a file left out whole:
+    no copy, a longer one, another kind of file, a path a delivery may not write (the same
+    refusals as :func:`extract_stream`), and a copy that could not be read. A failed read
+    is never an answer.
     """
     root = Path(dest_root).resolve()
     denied, denied_dirs = _deny_sets(deny)

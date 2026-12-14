@@ -228,8 +228,8 @@ def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: boo
     *sender* is the command that starts :mod:`robovast.execution.data.deliver` in the pod:
     ``python3 <file>`` where the pod receives it as a file -- with a scenario pod's inputs,
     in an aux pod's slot -- and ``python3 -m robovast.execution.data.deliver`` on an image
-    that has robovast installed. It asks the route which of the tree's files the target already holds, and
-    writes a tar of the rest -- every directory and symlink, the missing tail of a file
+    that has robovast installed. It asks the route which of the tree's files the target
+    already holds, and writes a tar of the rest -- every directory and symlink, the missing tail of a file
     held in part, every other file whole -- which ``curl -T -`` reads as a chunked body.
     Nothing is written a second time on the pod. Re-run for a retry, because a streamed
     body cannot be replayed; the caller decides how often. A check that cannot be made
