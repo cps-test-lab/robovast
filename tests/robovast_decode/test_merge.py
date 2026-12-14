@@ -69,7 +69,8 @@ def _tf_cdr(pairs) -> bytes:
 
 
 def _write_bag(bag: Path, messages, split_name=None) -> Path:
-    """A one-file rosbag2 bag of ``(log_time, topic, type, cdr)`` messages."""
+    """A one-file rosbag2 bag of ``(log_time, topic, type, cdr)`` messages, or
+    ``(log_time, topic, type, cdr, publish_time)``."""
     from mcap.writer import Writer
     from rosbags.typesys import Stores, get_typestore
     store = get_typestore(Stores.ROS2_JAZZY)
@@ -79,12 +80,13 @@ def _write_bag(bag: Path, messages, split_name=None) -> Path:
         writer = Writer(fh)
         writer.start(profile="ros2", library="test")
         channels = {}
-        for log_time, topic, mtype, data in messages:
+        for log_time, topic, mtype, data, *publish in messages:
             if topic not in channels:
                 text = store.generate_msgdef(mtype)[0]
                 sid = writer.register_schema(mtype, "ros2msg", text.encode())
                 channels[topic] = writer.register_channel(topic, "cdr", sid, {})
-            writer.add_message(channels[topic], log_time, data, log_time)
+            writer.add_message(channels[topic], log_time, data,
+                               publish[0] if publish else log_time)
         writer.finish()
     return bag
 
@@ -208,3 +210,22 @@ def test_a_wall_time_live_bag_without_the_runs_recording_is_refused_by_name(tmp_
     err = capsys.readouterr().err
     assert "wall time" in err and "--recording" in err
     assert not any(out.glob("*.mcap"))
+
+
+def test_each_message_keeps_its_publish_time(tmp_path):
+    """A live recorder logs a message when it receives it and keeps when it was sent: the
+    merged bag keeps the sending time, not the log time in its place."""
+    u32 = "std_msgs/msg/UInt32"
+    live = _write_bag(tmp_path / "live", [(50, "/stack", u32, b"\0\1\0\0" + struct.pack("<I", 1),
+                                           42)])
+    rebuilt = _write_bag(tmp_path / "rebuilt",
+                         [(40, "/sim", u32, b"\0\1\0\0" + struct.pack("<I", 2))])
+    merge_bags(str(live), str(rebuilt), str(tmp_path / "merged"))
+    published = {}
+    for path in segments(str(tmp_path / "merged")):
+        tail = McapTail(path)
+        for record in tail.read():
+            if isinstance(record, Message):
+                published[tail.channels[record.channel_id].topic] = (record.log_time,
+                                                                     record.publish_time)
+    assert published == {"/stack": (50, 42), "/sim": (40, 40)}

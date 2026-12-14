@@ -54,8 +54,8 @@ BAG_VERSION = 9
 
 
 def _messages(bag_dir: str, order: int, to_bag=None) -> Iterator[tuple]:
-    """``(log_time, order, topic, schema, channel, data)`` of every message, file by file; with
-    *to_bag*, each log time mapped through it."""
+    """``(log_time, order, topic, schema, channel, data, publish_time)`` of every message, file
+    by file; with *to_bag*, each log and publish time mapped through it."""
     for path in segments(bag_dir):
         tail = McapTail(path)
         for record in tail.read():
@@ -65,8 +65,11 @@ def _messages(bag_dir: str, order: int, to_bag=None) -> Iterator[tuple]:
             if channel is None:
                 continue
             schema = tail.schemas.get(channel.schema_id)
-            log_time = to_bag(record.log_time) if to_bag is not None else record.log_time
-            yield (log_time, order, channel.topic, schema, channel, bytes(record.data))
+            log_time, publish_time = record.log_time, record.publish_time
+            if to_bag is not None:
+                log_time, publish_time = to_bag(log_time), to_bag(publish_time)
+            yield (log_time, order, channel.topic, schema, channel, bytes(record.data),
+                   publish_time)
 
 
 def _bag_info(bag_dir: str) -> dict:
@@ -110,7 +113,7 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
     catalog = TypeCatalog()
     rebuilt_topics: Dict[str, Tuple] = {}
     bridge_tf: set = set()
-    for _, _, topic, schema, channel, data in _messages(rebuilt_dir, 0):
+    for _, _, topic, schema, channel, data, _ in _messages(rebuilt_dir, 0):
         rebuilt_topics.setdefault(topic, (schema, channel))
         if schema is not None and schema.name == _TF:
             if not catalog.knows(_TF):
@@ -118,7 +121,7 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
             bridge_tf |= _pairs(catalog, data)
 
     def keep(item) -> bool:
-        _, _, topic, schema, _, data = item
+        _, _, topic, schema, _, data, _ = item
         if schema is not None and schema.name == _TF and topic in rebuilt_topics:
             return not _pairs(catalog, data) <= bridge_tf
         return topic not in rebuilt_topics
@@ -135,7 +138,7 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
         schema_ids: Dict[str, int] = {}
         channel_ids: Dict[str, int] = {}
         live = (i for i in _messages(live_dir, 1) if keep(i))
-        for log_time, _, topic, schema, channel, data in heapq.merge(
+        for log_time, _, topic, schema, channel, data, publish_time in heapq.merge(
                 _messages(rebuilt_dir, 0, to_bag), live, key=lambda i: (i[0], i[1])):
             if topic not in channel_ids:
                 key = schema.name if schema is not None else ""
@@ -147,7 +150,9 @@ def merge_bags(live_dir: str, rebuilt_dir: str, out_dir: str,
                     topic, channel.message_encoding, schema_ids[key], dict(channel.metadata))
                 types[topic] = schema.name if schema is not None else channel.message_encoding
                 qos[topic] = channel.metadata.get("offered_qos_profiles", "")
-            writer.add_message(channel_ids[topic], log_time, data, log_time)
+            # Each message keeps its own publish time: the live recorder's, or the rebuilt one's
+            # on the live bag's clock; it is not its log time.
+            writer.add_message(channel_ids[topic], log_time, data, publish_time)
             counts[topic] = counts.get(topic, 0) + 1
             bounds = [min(bounds[0], log_time), max(bounds[1], log_time)] if bounds else [
                 log_time, log_time]
