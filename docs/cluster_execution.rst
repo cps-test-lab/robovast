@@ -1442,7 +1442,7 @@ retried after a failed attempt all end with the campaign's copy equal to the pod
 check that cannot be made sends the file whole; it costs bytes, never a file. A failed
 request or a malformed answer sends every file whole and says so in the uploader's log; a
 copy the data plane cannot read is left out of its answer and named in the service's log.
-A tree of more than 50,000 files is not checked: it is sent whole as it is walked, so the
+A tree of more than 50,000 paths is not checked: it is sent whole as it is walked, so the
 sender's memory stays bounded.
 The sender also reads the data plane's answer to its ``PUT``, and its own status: an answer
 naming a ``resync`` -- a tail the data plane did not take, because its copy moved between the

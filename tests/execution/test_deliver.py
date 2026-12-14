@@ -316,7 +316,7 @@ def test_a_check_that_could_not_be_made_sends_every_file_whole(tmp_path, capsys)
 def test_a_tree_larger_than_the_check_limit_is_sent_whole_unchecked(tmp_path, monkeypatch,
                                                                      capsys):
     _entries(tmp_path, {"a.mcap": b"abc", "d/b.mcap": b"de", "d/c.xml": b"f"})
-    monkeypatch.setattr(deliver, "CHECK_LIMIT", 2)
+    monkeypatch.setattr(deliver, "CHECK_LIMIT", 4)  # 5 paths: ., a, d, d/b, d/c
 
     def no_check(*_args, **_kwargs):
         raise AssertionError("a tree over the limit is not checked")
@@ -328,7 +328,29 @@ def test_a_tree_larger_than_the_check_limit_is_sent_whole_unchecked(tmp_path, mo
     assert _kinds(planned) == {"./a.mcap": ("whole", 0), "./d/b.mcap": ("whole", 0),
                                "./d/c.xml": ("whole", 0)}
     assert counts == {"held": [0, 0], "tail": [0, 0], "whole": [3, 6]}
-    assert "more than 2 files" in capsys.readouterr().err
+    assert "more than 4 paths" in capsys.readouterr().err
+
+
+def test_a_walk_that_breaks_past_the_check_limit_ends_the_tar_and_fails(tmp_path,
+                                                                        monkeypatch):
+    _entries(tmp_path, {"a.mcap": b"abc", "b.mcap": b"de"})
+    monkeypatch.setattr(deliver, "CHECK_LIMIT", 1)
+    walked = deliver.iter_walk
+
+    def breaking(*args):
+        yield from walked(*args)
+        raise RuntimeError("walk broke")
+
+    monkeypatch.setattr(deliver, "iter_walk", breaking)
+    failures = []
+    args = argparse.Namespace(src=str(tmp_path), keep_name=False, route="/x")
+    planned, _ = deliver._plan_tree(args, failures)  # pylint: disable=protected-access
+    buf = io.BytesIO()
+    deliver.write_tar(planned, buf, failures)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r:") as tar:
+        assert sorted(tar.getnames()) == [".", "./a.mcap", "./b.mcap"]
+    assert failures == ["cannot walk the rest of the tree: walk broke"]
 
 
 def test_the_tar_carries_directories_links_tails_and_wholes(tmp_path):
