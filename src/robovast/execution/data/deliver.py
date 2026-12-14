@@ -54,8 +54,8 @@ be made -- the request failed, or the answer is not one -- which is said on stde
 the target holds is never assumed: the cost of a failed check is bytes, never a file.
 
 A tree of more than :data:`CHECK_LIMIT` paths is not checked: it is sent whole as it is
-walked, so the sender's memory is bounded by the tree's largest directory, not by how
-many paths a pod wrote.
+walked, so the sender's memory is bounded by :data:`CHECK_LIMIT` and the tree's largest
+directories, not by how many paths a pod wrote.
 
 Standard library only, as it runs on the sidecar image; importable without side effects.
 """
