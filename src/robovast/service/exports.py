@@ -336,10 +336,12 @@ def select_runs(campaign_dir, runs: Optional[List[str]]):
 
 def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
     """The selected runs whose whole bag needs a part written from the simulator's recording:
-    a live bag, a recording, and a ``recording.config`` naming what the live bag left out."""
+    a live bag, a recording, and a ``recording.config`` naming what the live bag left out.
+
+    Called while the request is answered, so it reads no recording: the span each part is cut
+    to is found as the export runs (:func:`span_run_bags`)."""
     from robovast_decode.build import (  # pylint: disable=import-outside-toplevel
-        roqsim_recording, run_clock, scenario_recording)
-    from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
+        roqsim_recording, scenario_recording)
     from robovast_decode.recording_topics import \
         left_out  # pylint: disable=import-outside-toplevel
     plans = []
@@ -348,15 +350,23 @@ def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
         given = left_out(campaign_dir, run.config_name)
         if not (live and recording and given):
             continue
-        window, problem = None, ""
-        try:
-            clock = run_clock(run, recording)
-            window = clock.window if clock is not None else None
-        except HandlerError as exc:
-            problem = f"the span to write is not known: {exc}"
         plans.append(RunBag(run.key, run.config_name, Path(live), Path(recording),
-                            sorted(given), given, window, problem))
+                            sorted(given), given, None))
     return plans
+
+
+def span_run_bags(plans: List[RunBag]) -> None:
+    """Set each plan's ``window``, the live bag's span on the simulator's clock, or its
+    ``problem`` when the span is not known. A bag recorded on wall time is mapped through the
+    recording's clock, which reads the recording: done as the export runs, not in the
+    request."""
+    from robovast_decode.build import bag_clock  # pylint: disable=import-outside-toplevel
+    from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
+    for plan in plans:
+        try:
+            plan.window = bag_clock(str(plan.live), str(plan.recording)).window
+        except HandlerError as exc:
+            plan.problem = f"the span to write is not known: {exc}"
 
 
 @dataclass
@@ -482,6 +492,7 @@ def write_whole_bags(campaign_dir, request: ExportRequest, plans: List[RunBag],
         if on_bags:
             on_bags(progress)
 
+    span_run_bags(plans)
     report({plan.run_key: {"failed": plan.problem} for plan in plans if plan.problem})
     plans = [plan for plan in plans if not plan.problem]
     results = bag_writer(plans, out_dir, report) if plans else {}
@@ -735,4 +746,4 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
 __all__ = ["ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "WHOLE_BAGS", "ExportStore", "RunBag",
            "build_export", "campaign_bags", "export_dir", "export_file", "export_file_name",
            "iter_file", "plan_run_bags", "plan_tables", "read_status",
-           "rewrite_sqlite3", "select_runs", "write_tables", "write_whole_bags"]
+           "rewrite_sqlite3", "select_runs", "span_run_bags", "write_tables", "write_whole_bags"]

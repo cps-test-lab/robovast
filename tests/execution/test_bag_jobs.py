@@ -29,7 +29,7 @@ from robovast.execution.cluster_execution.bag_jobs import (BAG_RUNS_PER_PART, ME
                                                             MEMORY_WITHOUT_CAMERA, BagPods,
                                                             cluster_bag_writer, finish,
                                                             read_result)
-from robovast.service.exports import plan_run_bags
+from robovast.service.exports import plan_run_bags, span_run_bags
 from tests.robovast_data.conftest import nav_campaign
 
 FIXTURE = Path(__file__).parents[1] / "robovast_decode" / "fixtures" / "bridge_run"
@@ -132,6 +132,13 @@ def campaign(tmp_path):
     return root
 
 
+def _plans(campaign):
+    """The runs' plans as the export has them: planned in the request, spanned as it runs."""
+    plans = plan_run_bags(campaign, None)
+    span_run_bags(plans)
+    return plans
+
+
 def _pods(campaign, cluster, monkeypatch):
     import robovast.execution.cluster_execution.shrinking_jobs as sj
     monkeypatch.setattr(sj, "oom_killed_job_forensics",
@@ -151,7 +158,7 @@ def test_each_run_gets_its_whole_bag_written_in_its_simulator_image(campaign, tm
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
     told = {}
     results = _pods(campaign, cluster, monkeypatch).run(
-        plan_run_bags(campaign, None), out, told.update)
+        _plans(campaign), out, told.update)
     assert set(results) == set(told) == {f"cfg-a/{r}" for r in range(3)}
     for key, result in results.items():
         assert not result["failed"], result
@@ -173,7 +180,7 @@ def test_each_run_gets_its_whole_bag_written_in_its_simulator_image(campaign, tm
 def test_a_run_the_simulator_cannot_write_fails_alone(campaign, tmp_path, monkeypatch):
     cluster = _Cluster(campaign, tmp_path, refuse={"cfg-a/1"})
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
-    results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
+    results = _pods(campaign, cluster, monkeypatch).run(_plans(campaign), out,
                                                         lambda update: None)
     assert "exit 2" in results["cfg-a/1"]["failed"] and results["cfg-a/1"]["bag"] is None
     assert "refused by the stand-in" in results["cfg-a/1"]["failed"]
@@ -188,7 +195,7 @@ def test_a_rebuild_the_kernel_kills_for_memory_is_said_to_have_run_out_of_it(
     result says it ran out of memory, and the others are written."""
     cluster = _Cluster(campaign, tmp_path, killed={"cfg-a/2"})
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
-    results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
+    results = _pods(campaign, cluster, monkeypatch).run(_plans(campaign), out,
                                                         lambda update: None)
     assert "ran out of memory" in results["cfg-a/2"]["failed"]
     assert results["cfg-a/0"]["bag"] and results["cfg-a/1"]["bag"]
@@ -201,7 +208,7 @@ def test_a_part_whose_job_is_killed_fails_its_runs_and_is_not_tried_smaller(
     cluster = _Cluster(campaign, tmp_path, oom=lambda name: True)
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
     told = {}
-    results = _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
+    results = _pods(campaign, cluster, monkeypatch).run(_plans(campaign), out,
                                                         told.update)
     assert set(results) == set(told) == {f"cfg-a/{r}" for r in range(3)}
     assert all("ran out of memory" in r["failed"] and "bags live" in r["failed"]
@@ -216,7 +223,7 @@ def test_a_part_without_a_camera_asks_for_less(campaign, tmp_path, monkeypatch):
         "left_out": [{"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}]}}))
     cluster = _Cluster(campaign, tmp_path)
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
-    _pods(campaign, cluster, monkeypatch).run(plan_run_bags(campaign, None), out,
+    _pods(campaign, cluster, monkeypatch).run(_plans(campaign), out,
                                               lambda update: None)
     spec = cluster.manifests[0]["spec"]["template"]["spec"]
     assert spec["initContainers"][1]["resources"]["limits"]["memory"] == \
@@ -273,7 +280,26 @@ def test_a_part_whose_job_fails_fails_only_its_own_runs(campaign, tmp_path, monk
     holder["pods"].create_job = create_slow
     out = campaign / ".cache" / "exports" / "0123456789ab" / "scratch" / "bags-whole"
     told = {}
-    results = holder["pods"].run(plan_run_bags(campaign, None), out, told.update)
+    results = holder["pods"].run(_plans(campaign), out, told.update)
     assert said in results["cfg-a/1"]["failed"] and "bags live" in results["cfg-a/1"]["failed"]
     assert results["cfg-a/0"]["bag"] and results["cfg-a/2"]["bag"]
     assert set(told) == {f"cfg-a/{r}" for r in range(3)} and len(cluster.manifests) == 3
+
+
+def test_the_request_reads_no_recording_and_the_export_finds_the_span(campaign, monkeypatch):
+    """Planning answers the request: it names the runs from their records alone. The span each
+    part is cut to, which reads a wall-time run's whole recording for its clock, is found as
+    the export runs."""
+    import robovast_decode.build as build
+
+    def reads(*_args, **_kwargs):
+        raise AssertionError("a recording was read while planning")
+    real = build.bag_clock
+    monkeypatch.setattr(build, "bag_clock", reads)
+    monkeypatch.setattr(build, "recording_clock", reads)
+    plans = plan_run_bags(campaign, None)
+    assert [p.run_key for p in plans] == [f"cfg-a/{r}" for r in range(3)]
+    assert all(p.window is None and not p.problem for p in plans)
+    monkeypatch.setattr(build, "bag_clock", real)
+    span_run_bags(plans)
+    assert all(p.window is not None for p in plans)
