@@ -16,8 +16,11 @@ import subprocess
 import tarfile
 import time
 
+from importlib.resources import files
+
 import pytest
 
+from robovast.common.execution import DELIVER_SCRIPT
 from robovast.execution.cluster_execution import pod_upload
 from robovast.execution.cluster_execution.pod_upload import uploader_script
 
@@ -45,8 +48,9 @@ def _shell() -> list:
 
 
 #: A ``curl`` that follows a plan: one word per call, in order, and the last word for every
-#: call after the plan runs out. ``ok`` succeeds; ``refused`` fails as a connection curl
-#: could not make; ``http<status>`` is what ``-f`` does with that response. Every call
+#: call after the plan runs out. ``ok`` succeeds with the data plane's answer; ``resync``
+#: succeeds with an answer naming a range the data plane did not take; ``refused`` fails as a
+#: connection curl could not make; ``http<status>`` is what ``-f`` does with that response. Every call
 #: consumes its body into ``body.<n>`` so ``tar`` never sees a closed pipe.
 _FAKE_CURL = r'''#!/bin/sh
 set -u
@@ -59,7 +63,8 @@ set -- $CURL_PLAN
 i=1
 while [ "$i" -lt "$n" ] && [ "$#" -gt 1 ]; do shift; i=$((i + 1)); done
 case "$1" in
-    ok) exit 0 ;;
+    ok) echo '{"files": 1, "bytes": 1, "refused": [], "resync": [], "held_files": 0}'; exit 0 ;;
+    resync) echo '{"files": 0, "bytes": 0, "refused": [], "resync": ["cfg/0/x.log"]}'; exit 0 ;;
     refused) echo "curl: (7) Failed to connect" >&2; exit 7 ;;
     http*) echo "curl: (22) The requested URL returned error: ${1#http}" >&2; exit 22 ;;
     *) echo "fake curl: unknown plan word $1" >&2; exit 99 ;;
@@ -73,10 +78,14 @@ class _Pod:
     def __init__(self, tmp_path, plan: str):
         self.ipc = tmp_path / "ipc"
         self.out = tmp_path / "out"
+        self.config = tmp_path / "config"
         self.record = tmp_path / "curl"
         bin_dir = tmp_path / "bin"
-        for d in (self.ipc, self.out, self.record, bin_dir):
+        for d in (self.ipc, self.out, self.config, self.record, bin_dir):
             d.mkdir()
+        # What the pod's fetch of its inputs lands from the campaign's _transient/.
+        shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
+                     self.config / DELIVER_SCRIPT)
         fake = bin_dir / "curl"
         fake.write_text(_FAKE_CURL)
         fake.chmod(0o755)
@@ -87,10 +96,13 @@ class _Pod:
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CURL_RECORD": str(self.record),
             "CURL_PLAN": plan,
-            "ROBOVAST_DATA_URL": "http://robovast.example.com/data",
+            # Nothing listens there: the sender's check is refused at once and every
+            # file goes whole, which is what these tests read the bodies for.
+            "ROBOVAST_DATA_URL": "http://127.0.0.1:9/data",
             "ROBOVAST_TOKEN": "t",
             pod_upload.IPC_DIR_ENV: str(self.ipc),
             pod_upload.OUT_DIR_ENV: str(self.out),
+            pod_upload.CONFIG_DIR_ENV: str(self.config),
         }
 
     def start(self, script: str) -> subprocess.Popen:
@@ -191,6 +203,27 @@ def test_a_failed_delivery_reruns_the_whole_pipeline(tmp_path):
     assert out.count("attempt ") == 3
 
 
+def test_an_answer_naming_a_resync_is_delivered_again(tmp_path):
+    """The data plane's copy moved between the check and the PUT: that file is short, and
+    only another delivery -- checked again -- makes it whole."""
+    pod = _Pod(tmp_path, "resync ok")
+    proc = pod.start(uploader_script("c-1", [], grace_s=1, attempts=3, backoff_s=0))
+    pod.mark("main")
+    rc, out = _finish(proc)
+    assert rc == 0, out
+    assert pod.calls() == 2
+    assert "copy moved during the delivery of cfg/0/x.log" in out
+
+
+def test_an_answer_that_keeps_naming_a_resync_is_a_failed_container(tmp_path):
+    pod = _Pod(tmp_path, "resync")
+    proc = pod.start(uploader_script("c-1", [], grace_s=1, attempts=2, backoff_s=0))
+    pod.mark("main")
+    rc, out = _finish(proc)
+    assert rc != 0, out
+    assert pod.calls() == 2
+
+
 def test_running_out_of_attempts_is_a_failed_container(tmp_path):
     """A lost result must be a failed Job, never a Completed one with nothing in it."""
     pod = _Pod(tmp_path, "refused")
@@ -272,6 +305,31 @@ def test_a_term_during_the_retry_sleep_ends_the_attempts(tmp_path):
     assert rc == 0, out
     assert pod.calls() == 2
     assert "delivered on termination" in out
+
+
+def test_a_resync_on_termination_is_delivered_again_at_once(tmp_path):
+    """The file agent drains on the same TERM, so the campaign's copy can move between the
+    check and the PUT: the termination path delivers a second time rather than end short."""
+    pod = _Pod(tmp_path, "resync ok")
+    proc = pod.start(uploader_script("c-1", ["simulation"], grace_s=60,
+                                     attempts=1, backoff_s=0))
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    rc, out = _finish(proc)
+    assert rc == 0, out
+    assert pod.calls() == 2
+    assert "delivered on termination" in out
+
+
+def test_a_termination_delivery_that_stays_short_is_a_failed_container(tmp_path):
+    pod = _Pod(tmp_path, "resync")
+    proc = pod.start(uploader_script("c-1", ["simulation"], grace_s=60,
+                                     attempts=1, backoff_s=0))
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    rc, out = _finish(proc)
+    assert rc != 0, out
+    assert pod.calls() == 2
 
 
 # -- the command itself -----------------------------------------------------------------
