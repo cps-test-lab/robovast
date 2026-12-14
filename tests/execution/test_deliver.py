@@ -8,6 +8,7 @@ was asked; everything else is sent whole. The whole pipeline against a served da
 in ``test_deliver_once.py``.
 """
 
+import argparse
 import ast
 import hashlib
 import io
@@ -124,7 +125,7 @@ def test_a_file_that_cannot_be_read_once_sent_is_padded_and_the_tar_lands(tmp_pa
 
     (tmp_path / "a.bin").write_bytes(b"x" * 100)
     (tmp_path / "b.txt").write_text("b")
-    entries = deliver.walk(str(tmp_path), ".", [])
+    entries = _walk(str(tmp_path), ".", [])
     real_window = deliver._Window  # pylint: disable=protected-access
 
     def failing_window(fh, size, name, fails):
@@ -148,7 +149,7 @@ def test_a_held_file_that_shrank_after_the_check_fails_the_delivery(tmp_path):
     """Held at the check, shorter when it is sent: the campaign's copy is no longer the
     pod's, so the delivery fails and the next attempt asks again."""
     (tmp_path / "a.bin").write_bytes(b"x" * 1000)
-    entries = deliver.walk(str(tmp_path), ".", [])
+    entries = _walk(str(tmp_path), ".", [])
     (tmp_path / "a.bin").write_bytes(b"x" * 10)
     failures = []
     buf = io.BytesIO()
@@ -165,7 +166,7 @@ def test_a_second_name_of_a_hard_linked_file_lands_as_a_regular_file(tmp_path):
     src.mkdir()
     (src / "a.txt").write_text("same")
     os.link(src / "a.txt", src / "b.txt")
-    entries = deliver.walk(str(src), ".", [])
+    entries = _walk(str(src), ".", [])
     failures = []
     buf = io.BytesIO()
     deliver.write_tar([(e, deliver.WHOLE if e.regular else None, 0) for e in entries], buf,
@@ -185,7 +186,7 @@ def test_a_file_replaced_or_rewritten_after_the_check_fails_the_delivery(tmp_pat
     names = ("held.txt", "tail.log", "same.txt", "larger.json", "grown.txt")
     for name in names:
         (tmp_path / name).write_bytes(b"a" * 120)
-    entries = {e.name: e for e in deliver.walk(str(tmp_path), ".", [])}
+    entries = {e.name: e for e in _walk(str(tmp_path), ".", [])}
     offsets = {"tail.log": 60}
     planned = []
     for name in names:
@@ -220,7 +221,7 @@ def test_a_file_replaced_or_rewritten_after_the_check_fails_the_delivery(tmp_pat
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")
-    entries = deliver.walk(str(tmp_path), ".", [])
+    entries = _walk(str(tmp_path), ".", [])
     (tmp_path / "a.txt").unlink()
     failures = []
     buf = io.BytesIO()
@@ -280,11 +281,15 @@ def test_a_reply_that_is_not_an_answer_raises(reply):
         deliver.answers(reply, _SIZES)
 
 
+def _walk(src, prefix, failures):
+    return list(deliver.iter_walk(src, prefix, failures))
+
+
 def _entries(tmp_path, files_):
     for rel, data in files_.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_bytes(data)
-    return deliver.walk(str(tmp_path), ".", [])
+    return _walk(str(tmp_path), ".", [])
 
 
 def _kinds(planned):
@@ -312,10 +317,65 @@ def test_a_check_that_could_not_be_made_sends_every_file_whole(tmp_path, capsys)
     assert "WARNING: the check could not be made" in capsys.readouterr().err
 
 
+def test_a_tree_larger_than_the_check_limit_is_sent_whole_unchecked(tmp_path, monkeypatch,
+                                                                     capsys):
+    _entries(tmp_path, {"a.mcap": b"abc", "d/b.mcap": b"de", "d/c.xml": b"f"})
+    monkeypatch.setattr(deliver, "CHECK_LIMIT", 4)  # 5 paths: ., a, d, d/b, d/c
+
+    def no_check(*_args, **_kwargs):
+        raise AssertionError("a tree over the limit is not checked")
+
+    monkeypatch.setattr(deliver, "ask", no_check)
+    args = argparse.Namespace(src=str(tmp_path), keep_name=False, route="/x")
+    planned, counts = deliver._plan_tree(args, [])  # pylint: disable=protected-access
+    assert counts == {"held": [0, 0], "tail": [0, 0], "whole": [0, 0]}  # filled as sent
+    assert _kinds(planned) == {"./a.mcap": ("whole", 0), "./d/b.mcap": ("whole", 0),
+                               "./d/c.xml": ("whole", 0)}
+    assert counts == {"held": [0, 0], "tail": [0, 0], "whole": [3, 6]}
+    assert "more than 4 paths" in capsys.readouterr().err
+
+
+def test_a_walk_that_breaks_past_the_check_limit_ends_the_tar_and_fails(tmp_path,
+                                                                        monkeypatch):
+    _entries(tmp_path, {"a.mcap": b"abc", "b.mcap": b"de"})
+    monkeypatch.setattr(deliver, "CHECK_LIMIT", 1)
+    walked = deliver.iter_walk
+
+    def breaking(*args):
+        yield from walked(*args)
+        raise RuntimeError("walk broke")
+
+    monkeypatch.setattr(deliver, "iter_walk", breaking)
+    failures = []
+    args = argparse.Namespace(src=str(tmp_path), keep_name=False, route="/x")
+    planned, _ = deliver._plan_tree(args, failures)  # pylint: disable=protected-access
+    buf = io.BytesIO()
+    deliver.write_tar(planned, buf, failures)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r:") as tar:
+        assert sorted(tar.getnames()) == [".", "./a.mcap", "./b.mcap"]
+    assert failures == ["cannot walk the rest of the tree: walk broke"]
+
+
+def test_the_tar_keeps_no_member_it_has_written(tmp_path, monkeypatch):
+    entries = _entries(tmp_path, {"a.mcap": b"abc", "d/b.mcap": b"de"})
+    held = []
+    addfile = tarfile.TarFile.addfile
+
+    def counting(self, *args, **kwargs):
+        held.append(len(self.members))
+        return addfile(self, *args, **kwargs)
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", counting)
+    deliver.write_tar([(e, deliver.WHOLE if e.regular else None, 0) for e in entries],
+                      io.BytesIO(), [])
+    assert len(held) == len(entries) and set(held) == {0}
+
+
 def test_the_tar_carries_directories_links_tails_and_wholes(tmp_path):
     entries = _entries(tmp_path, {"d/grown.mcap": b"abcdef", "d/held.mcap": b"abc"})
     os.symlink("d", tmp_path / "latest")
-    entries = deliver.walk(str(tmp_path), ".", [])
+    entries = _walk(str(tmp_path), ".", [])
     reply = {"files": [{"path": "d/grown.mcap", "size": 3, "sha256": _sha(b"abc")},
                        {"path": "d/held.mcap", "size": 3, "sha256": _sha(b"abc")}]}
     planned, _ = deliver.plan(entries, reply)
@@ -338,7 +398,7 @@ def test_keep_name_names_the_members_after_the_tree(tmp_path):
     tree = tmp_path / "robovast_aux_x"
     (tree / "out").mkdir(parents=True)
     (tree / "out" / "world.yaml").write_text("w")
-    names = [e.name for e in deliver.walk(str(tree), "robovast_aux_x", [])]
+    names = [e.name for e in _walk(str(tree), "robovast_aux_x", [])]
     assert names == ["robovast_aux_x", "robovast_aux_x/out", "robovast_aux_x/out/world.yaml"]
     assert deliver.check_name("robovast_aux_x/out/world.yaml") == "robovast_aux_x/out/world.yaml"
     assert deliver.check_name("./out/world.yaml") == "out/world.yaml"

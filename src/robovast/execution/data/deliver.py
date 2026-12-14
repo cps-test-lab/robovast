@@ -53,6 +53,10 @@ A file the answer does not name is sent whole, and so is every file when the che
 be made -- the request failed, or the answer is not one -- which is said on stderr. What
 the target holds is never assumed: the cost of a failed check is bytes, never a file.
 
+A tree of more than :data:`CHECK_LIMIT` paths is not checked: it is sent whole as it is
+walked, so the sender's memory is bounded by :data:`CHECK_LIMIT` and the tree's largest
+directories, not by how many paths a pod wrote.
+
 Standard library only, as it runs on the sidecar image; importable without side effects.
 """
 
@@ -77,6 +81,9 @@ OFFSET_HEADER = "ROBOVAST.offset"
 
 #: Seconds the check may take: the data plane reads each copy it answers for.
 CHECK_TIMEOUT_S = 3600.0
+#: The most paths a tree may have to be checked. The check needs every path in memory at
+#: once; a larger tree is streamed whole, as it is walked.
+CHECK_LIMIT = 50_000
 
 _CHUNK = 1024 * 1024
 _SHA256_HEX = 64
@@ -107,11 +114,11 @@ class Entry:
         return stat.S_ISREG(self.st.st_mode)
 
 
-def walk(src: str, prefix: str, failures: "list[str]") -> "list[Entry]":
+def iter_walk(src: str, prefix: str, failures: "list[str]"):
     """Every path under *src*, named ``<prefix>/<rel>``, parents before children; *src*
     itself first, as ``./`` for the prefix ``.``. A directory that cannot be listed, and a
     path that cannot be looked at, is added to *failures*: what is in it would be missing."""
-    entries = [Entry("./" if prefix == "." else prefix, src, os.lstat(src))]
+    yield Entry("./" if prefix == "." else prefix, src, os.lstat(src))
 
     def unreadable(error: OSError) -> None:
         failures.append(f"cannot list {error.filename}: {error.strerror}")
@@ -129,8 +136,7 @@ def walk(src: str, prefix: str, failures: "list[str]") -> "list[Entry]":
             except OSError as exc:
                 failures.append(f"cannot look at {path}: {exc.strerror}")
                 continue
-            entries.append(Entry(f"{prefix}/{rel}", path, st))
-    return entries
+            yield Entry(f"{prefix}/{rel}", path, st)
 
 
 def check_name(name: str) -> str:
@@ -288,6 +294,9 @@ def write_tar(plan, out, failures: "list[str]") -> None:
                 _add(tar, entry, kind, offset, failures)
             except OSError as exc:
                 failures.append(f"cannot send {entry.path}: {exc.strerror or exc}")
+            # ``tarfile`` keeps every member it wrote, stream mode included; nothing here
+            # reads them back, and the tree may be any size.
+            tar.members.clear()
 
 
 def _same_file(entry: Entry, fd: int, now: os.stat_result, kind, offset: int) -> bool:
@@ -500,11 +509,44 @@ class _Unclosed:
         self._out.flush()
 
 
+def _unchecked(walked: list, walking, counts: dict, failures: "list[str]"):
+    """The paths *walked* so far and the rest of *walking*, planned whole as they come and
+    counted into *counts* as they are. *walked* is emptied as it is sent, so no more than
+    it is ever held; a walk that breaks ends the plan and is added to *failures*."""
+    def entries():
+        walked.reverse()
+        while walked:
+            yield walked.pop()
+        yield from walking
+
+    try:
+        for entry in entries():
+            if not entry.regular:
+                yield entry, None, 0
+                continue
+            counts[WHOLE][0] += 1
+            counts[WHOLE][1] += entry.st.st_size
+            yield entry, WHOLE, 0
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        failures.append(f"cannot walk the rest of the tree: {exc}")
+
+
 def _plan_tree(args, failures: "list[str]"):
-    """Walk the tree, ask the data plane, and decide what to send: ``(members, counts)``."""
+    """Walk the tree, ask the data plane, and decide what to send: ``(members, counts)``.
+
+    A tree of more than :data:`CHECK_LIMIT` paths is not asked about: its members
+    are every path whole, yielded as the walk goes on, and *counts* fill as they are sent.
+    """
     src = os.path.abspath(args.src)
     prefix = os.path.basename(os.path.normpath(src)) if args.keep_name else "."
-    entries = walk(src, prefix, failures)
+    walking = iter_walk(src, prefix, failures)
+    entries = []
+    for entry in walking:
+        entries.append(entry)
+        if len(entries) > CHECK_LIMIT:
+            log(f"WARNING: more than {CHECK_LIMIT} paths; sending every file whole, unchecked")
+            counts = {HELD: [0, 0], TAIL: [0, 0], WHOLE: [0, 0]}
+            return _unchecked(entries, walking, counts, failures), counts
     sizes = {check_name(e.name): e.st.st_size for e in entries if e.regular}
     try:
         if not sizes:
