@@ -144,6 +144,22 @@ def test_a_file_that_cannot_be_read_once_sent_is_padded_and_the_tar_lands(tmp_pa
     assert len(failures) == 1 and "a.bin" in failures[0]
 
 
+def test_a_held_file_that_shrank_after_the_check_fails_the_delivery(tmp_path):
+    """Held at the check, shorter when it is sent: the campaign's copy is no longer the
+    pod's, so the delivery fails and the next attempt asks again."""
+    (tmp_path / "a.bin").write_bytes(b"x" * 1000)
+    entries = deliver.walk(str(tmp_path), ".", [])
+    (tmp_path / "a.bin").write_bytes(b"x" * 10)
+    failures = []
+    buf = io.BytesIO()
+    deliver.write_tar([(e, deliver.HELD if e.regular else None, 0) for e in entries], buf,
+                      failures)
+    buf.seek(0)
+    with tarfile.open(fileobj=buf, mode="r:") as tar:
+        assert tar.getnames() == ["."]
+    assert len(failures) == 1 and "a.bin shrank" in failures[0]
+
+
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")

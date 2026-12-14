@@ -289,7 +289,10 @@ def _add(tar, entry: Entry, kind, offset: int, failures: "list[str]") -> None:
         with open(entry.path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             if kind == HELD:
-                if size <= entry.st.st_size:
+                if size < entry.st.st_size:
+                    failures.append(f"{entry.path} shrank before it was sent")
+                    return
+                if size == entry.st.st_size:
                     return
                 # Held as it was at the check, and grown since: what it gained goes.
                 kind, offset = TAIL, entry.st.st_size
