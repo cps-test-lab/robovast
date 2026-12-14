@@ -8,6 +8,7 @@ was asked; everything else is sent whole. The whole pipeline against a served da
 in ``test_deliver_once.py``.
 """
 
+import argparse
 import ast
 import hashlib
 import io
@@ -310,6 +311,24 @@ def test_a_check_that_could_not_be_made_sends_every_file_whole(tmp_path, capsys)
     planned, _ = deliver.plan(entries, ConnectionRefusedError("refused"))
     assert _kinds(planned) == {"./a.mcap": ("whole", 0)}
     assert "WARNING: the check could not be made" in capsys.readouterr().err
+
+
+def test_a_tree_larger_than_the_check_limit_is_sent_whole_unchecked(tmp_path, monkeypatch,
+                                                                     capsys):
+    _entries(tmp_path, {"a.mcap": b"abc", "d/b.mcap": b"de", "d/c.xml": b"f"})
+    monkeypatch.setattr(deliver, "CHECK_LIMIT", 2)
+
+    def no_check(*_args, **_kwargs):
+        raise AssertionError("a tree over the limit is not checked")
+
+    monkeypatch.setattr(deliver, "ask", no_check)
+    args = argparse.Namespace(src=str(tmp_path), keep_name=False, route="/x")
+    planned, counts = deliver._plan_tree(args, [])  # pylint: disable=protected-access
+    assert counts == {"held": [0, 0], "tail": [0, 0], "whole": [0, 0]}  # filled as sent
+    assert _kinds(planned) == {"./a.mcap": ("whole", 0), "./d/b.mcap": ("whole", 0),
+                               "./d/c.xml": ("whole", 0)}
+    assert counts == {"held": [0, 0], "tail": [0, 0], "whole": [3, 6]}
+    assert "more than 2 files" in capsys.readouterr().err
 
 
 def test_the_tar_carries_directories_links_tails_and_wholes(tmp_path):
