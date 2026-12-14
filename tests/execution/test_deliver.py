@@ -160,6 +160,23 @@ def test_a_held_file_that_shrank_after_the_check_fails_the_delivery(tmp_path):
     assert len(failures) == 1 and "a.bin shrank" in failures[0]
 
 
+def test_a_second_name_of_a_hard_linked_file_lands_as_a_regular_file(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("same")
+    os.link(src / "a.txt", src / "b.txt")
+    entries = deliver.walk(str(src), ".", [])
+    failures = []
+    buf = io.BytesIO()
+    deliver.write_tar([(e, deliver.WHOLE if e.regular else None, 0) for e in entries], buf,
+                      failures)
+    buf.seek(0)
+    result = tar_io.extract_stream(buf, tmp_path / "dest")
+    assert failures == [] and result.refused == []
+    assert (tmp_path / "dest" / "b.txt").read_text() == "same"
+    assert (tmp_path / "dest" / "a.txt").read_text() == "same"
+
+
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")
