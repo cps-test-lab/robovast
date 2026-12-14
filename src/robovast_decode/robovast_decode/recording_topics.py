@@ -47,8 +47,11 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Tuple
+
+from mcap.exceptions import McapError
 
 from .decode import BagReport, TopicStats, segments
 from .definitions import TypeCatalog
@@ -67,6 +70,11 @@ RECORDING_CONFIG = "recording.config"
 _TRANSPORTS = "roqsim.transports"
 _ENDPOINTS = "roqsim.endpoints"
 _OUTPUTS = "outputs/"
+#: What reading a recording that is cut short or damaged raises: the file (OSError), its mcap
+#: framing (McapError, struct.error), its records (ValueError, KeyError), and roqsim reading it
+#: (its RecordingError, a RuntimeError).
+_UNREADABLE = (OSError, ValueError, KeyError, RuntimeError, McapError, struct.error)
+
 #: How a recording keeps an output whose topic is read from it: as given, or drawn again.
 _KEPT = ("stored", "rebuilt")
 
@@ -147,7 +155,10 @@ def _read_metadata(path: str, mtime_ns: int, size: int) -> Tuple[dict, frozenset
             for record in reader.iter_metadata():
                 if record.name in (_TRANSPORTS, _ENDPOINTS):
                     docs[record.name] = json.loads(record.metadata.get("json") or "{}")
-    except Exception:  # noqa: BLE001 - an unfinished or unreadable file lists nothing
+    except _UNREADABLE:
+        # Unfinished or unreadable, it lists nothing here: the topics the live bag left out to
+        # it are still planned from recording.config, and their tables fail by name where the
+        # recording is read (decode_recording).
         return {}, frozenset()
     return docs, frozenset(outputs)
 
@@ -268,7 +279,7 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
                         handler.message(m.topic, msg, m.type, to_bag(m.log_time))
                     except Exception as exc:  # noqa: BLE001
                         fail(handler, f"{type(exc).__name__}: {exc}")
-    except Exception as exc:  # noqa: BLE001 - the recording or its bridge record is unreadable
+    except _UNREADABLE as exc:      # the recording, or its bridge record, cannot be read
         for handler in list(active):
             fail(handler, f"HandlerError: {os.path.basename(path)}: {exc}")
         return report

@@ -269,3 +269,20 @@ def test_a_recording_never_closed_fails_the_tables_the_live_bag_left_out_to_it(t
     report = build(str(live))
     for table in SIMULATOR_TABLES:
         assert "was not closed" in report.failed[table]["cfg/0"]
+
+
+def test_a_damaged_recording_fails_its_tables_by_name(tmp_path, needs_converter):
+    """The recording ends as a finished one does, but nothing before its footer can be read:
+    the build does not stop, and the tables of the topics the live bag left out to it fail,
+    each naming the file and why."""
+    live = _campaign(tmp_path / "live", "rosbag2_live")
+    recording = live / "cfg" / "0" / "roqsim_bag" / "roqsim.mcap"
+    data = bytearray(recording.read_bytes())
+    footer = len(data) - 8 - 29                      # the footer record and the closing magic
+    data[8:footer] = b"\xff" * (footer - 8)          # all between the magic and the footer
+    recording.write_bytes(bytes(data))
+    (live / "cfg" / "_config").mkdir(parents=True)
+    (live / "cfg" / "_config" / "recording.config").write_text(yaml.safe_dump({"ros2": {
+        "left_out": [{"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}]}}))
+    report = build(str(live), tables=["rosbag2_odom"])
+    assert "roqsim.mcap" in report.failed["rosbag2_odom"]["cfg/0"]

@@ -62,7 +62,8 @@ from .authored import RaggedFile, read_rows, run_files, to_arrow, with_yaw
 from .decode import (SIDECAR_NAME, BagReport, channel_type, decode_bag, segments,
                      undecodable_tables)
 from .derived import DERIVED, INPUTS, JobRun, derive_job
-from .framing import Channel, McapTail, Message, has_footer, summary_channels
+from .framing import (Channel, McapFormatError, McapTail, Message, has_footer,
+                      summary_channels)
 from .ground_truth import GROUND_TRUTH
 from .handlers import HandlerError, Videos
 from .layout import YAML_LOADER, job_links, run_dirs
@@ -231,9 +232,14 @@ def recorded_topics(bag_dir: str) -> Dict[str, str]:
                 topics.setdefault(channel.topic, channel_type(channel, schemas))
             continue
         tail = McapTail(path)
-        for record in tail.read():
-            if isinstance(record, Channel):
-                topics.setdefault(record.topic, channel_type(record, tail.schemas))
+        try:
+            for record in tail.read():
+                if isinstance(record, Channel):
+                    topics.setdefault(record.topic, channel_type(record, tail.schemas))
+        except McapFormatError:
+            # Damaged past here: its topics up to the damage are planned, and reading them
+            # fails their tables by name (decode_bag).
+            continue
     return topics
 
 
