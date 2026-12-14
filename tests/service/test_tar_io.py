@@ -11,6 +11,7 @@ is read by name, and a truncated ``test.xml`` under its real name is a wrong ver
 import io
 import os
 import tarfile
+import threading
 
 import pytest
 
@@ -180,6 +181,48 @@ def test_offset_zero_creates_a_missing_file(tmp_path):
     out = tar_io.extract_stream(_ranges([("a/b/data.csv", b"x,y\n", 0)]), tmp_path)
     assert (tmp_path / "a" / "b" / "data.csv").read_bytes() == b"x,y\n"
     assert out.files == 1 and out.resync == []
+
+
+class _Paused:
+    """A stream that stops at byte *at* until *go* is set, setting *reached* there."""
+
+    def __init__(self, data: bytes, at: int):
+        self._data = io.BytesIO(data)
+        self._at = at
+        self.reached = threading.Event()
+        self.go = threading.Event()
+
+    def read(self, size: int = -1) -> bytes:
+        pos = self._data.tell()
+        if pos >= self._at and not self.go.is_set():
+            self.reached.set()
+            self.go.wait(10)
+        if pos < self._at and (size < 0 or pos + size > self._at):
+            size = self._at - pos
+        return self._data.read(size)
+
+
+def test_two_senders_of_one_range_append_it_once(tmp_path):
+    (tmp_path / "rosbag2").mkdir()
+    bag = tmp_path / "rosbag2" / "b.mcap"
+    bag.write_bytes(b"a" * 1000)
+    tail = b"b" * (1 << 20)
+    data = _ranges([("rosbag2/b.mcap", tail, 1000)]).getvalue()
+    first = _Paused(data, data.index(tail) + (1 << 19))  # halfway through the range
+    outs = {}
+    sender = threading.Thread(target=lambda: outs.update(first=tar_io.extract_stream(
+        first, tmp_path)))
+    sender.start()
+    assert first.reached.wait(10)
+    second = threading.Thread(target=lambda: outs.update(second=tar_io.extract_stream(
+        io.BytesIO(data), tmp_path)))
+    second.start()
+    second.join(0.3)  # long enough to find the file half-appended, were it not locked
+    first.go.set()
+    sender.join(10)
+    second.join(10)
+    assert bag.read_bytes() == b"a" * 1000 + tail
+    assert (outs["first"].resync, outs["second"].resync) == ([], [])
 
 
 def test_a_range_already_present_is_a_no_op(tmp_path):

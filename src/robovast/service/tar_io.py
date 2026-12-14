@@ -57,6 +57,7 @@ tree has.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
 import os
@@ -349,10 +350,11 @@ def _append_range(target: Path, source, offset: int, size: int, mode: int,
     written. A directory at the path wins, as it does for a whole file.
 
     *in_place* -- a file that :func:`grows` -- is one open in append mode, with the size
-    checked on the open descriptor: a concurrent reader sees the file grow, never a
-    replaced or truncated one, and no range copies the whole file. Any other file is
-    extended as a copy under :data:`INCOMING_SUFFIX`, renamed into place once the range is
-    in it, so it is never found under its name holding part of the range.
+    checked on the open descriptor under an exclusive lock held until the range is
+    written: a concurrent reader sees the file grow, never a replaced or truncated one, no
+    range copies the whole file, and two senders of one range append it once. Any other
+    file is extended as a copy under :data:`INCOMING_SUFFIX`, renamed into place once the
+    range is in it, so it is never found under its name holding part of the range.
     """
     try:
         st = os.lstat(target)
@@ -365,8 +367,8 @@ def _append_range(target: Path, source, offset: int, size: int, mode: int,
             return _RESYNC  # a symlink or a special file: the whole file replaces it
         if st.st_size >= offset + size:
             return _PRESENT
-        if st.st_size != offset:
-            return _RESYNC
+        if st.st_size != offset and not in_place:
+            return _RESYNC  # in place, the end is judged under the lock: it may be moving
     elif offset != 0:
         return _RESYNC
     if not in_place:
@@ -374,7 +376,11 @@ def _append_range(target: Path, source, offset: int, size: int, mode: int,
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(target, flags, (mode or 0o644) | 0o600)
     try:
-        if os.fstat(fd).st_size != offset:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        length = os.fstat(fd).st_size
+        if length >= offset + size:
+            return _PRESENT  # another sender appended the range while this one waited
+        if length != offset:
             return _RESYNC  # another writer moved the end between the check and the open
         _copy_to_fd(source, fd, size)
     finally:
@@ -390,6 +396,8 @@ def _extend_copy(target: Path, source, offset: int, size: int, mode: int) -> str
     except FileNotFoundError:
         fd = None
     try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)  # one sender of the range at a time
         if fd is not None and os.fstat(fd).st_size != offset:
             return _RESYNC
         if fd is None and offset != 0:
@@ -466,13 +474,15 @@ def _place_whole(target: Path, source, size: int, mode: int, rel: str) -> int:
 
 def _append_rest(target: Path, source, compared: os.stat_result, size: int) -> bool:
     """Append *size* bytes of *source* to *target* if it is still the file that was
-    compared (*compared*: same device and inode) and still ends where it did."""
+    compared (*compared*: same device and inode) and still ends where it did, checked and
+    written under the exclusive lock :func:`_append_range` takes."""
     flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
         fd = os.open(target, flags)
     except OSError:
         return False  # gone, or no longer a file to append to: written whole instead
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) != (compared.st_dev, compared.st_ino):
             return False  # replaced since the comparison: what was compared is not this
