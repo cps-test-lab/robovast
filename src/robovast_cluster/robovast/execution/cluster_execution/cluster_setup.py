@@ -400,12 +400,11 @@ def setup_server(config_name=None, list_configs=False, force=False,
     # finding that out after a node was labelled and directories made leaves both behind.
     # The selector is the constant label, so it is known before the node is.
     from . import store_pod  # pylint: disable=import-outside-toplevel
-    from .node_placement import \
-        DATA_NODE_LABEL as _DATA_LABEL  # pylint: disable=import-outside-toplevel
-    from .node_placement import label_selector  # pylint: disable=import-outside-toplevel
+    from .node_placement import (  # pylint: disable=import-outside-toplevel
+        DATA_NODE_LABEL, label_selector)
     wanted_store_selector = dict(control_node_labels or {})
     if _data_node_tenants(dict(service_kwargs or {})):
-        wanted_store_selector.update(label_selector(_DATA_LABEL))
+        wanted_store_selector.update(label_selector(DATA_NODE_LABEL))
     store_pod.refuse_a_pod_on_the_wrong_node(namespace, wanted_store_selector)
 
     # The aliases are checked here, before the first thing setup changes, because a refused
@@ -427,7 +426,7 @@ def setup_server(config_name=None, list_configs=False, force=False,
     # Decided before setup changes anything, and without labelling yet: the storage on the
     # chosen nodes is checked first, and the label is recorded once the check has passed.
     from .node_placement import (  # pylint: disable=import-outside-toplevel
-        BUILD_NODE_LABEL, DATA_NODE_LABEL, labeled_nodes, resolve_placement)
+        BUILD_NODE_LABEL, labeled_nodes, resolve_placement)
     from .node_placement import CAMPAIGN_NODE_TOLERATIONS  # pylint: disable=import-outside-toplevel
 
     core = client.CoreV1Api()
