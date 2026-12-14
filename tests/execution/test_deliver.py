@@ -102,6 +102,48 @@ def test_a_file_that_shrinks_is_padded_so_the_tar_stays_whole(tmp_path):
     assert failures == [f"{path} shrank while it was sent"]
 
 
+def test_a_file_that_cannot_be_read_once_sent_is_padded_and_the_tar_lands(tmp_path,
+                                                                       monkeypatch):
+    """A read that fails after the member's header is written: the member is filled to its
+    size, so the data plane still reads the tar -- a retried attempt, never a refused one --
+    and the failure is recorded."""
+
+    class _Failing(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell() >= 10:
+                raise OSError(5, "Input/output error")
+            return super().read(min(size, 10) if size and size > 0 else 10)
+
+    failures = []
+    window = deliver._Window(_Failing(b"x" * 100), 100, "a.bin", failures)  # pylint: disable=protected-access
+    data = b""
+    while chunk := window.read(30):
+        data += chunk
+    assert data == b"x" * 10 + bytes(90)
+    assert failures == ["cannot read a.bin while it was sent: Input/output error"]
+
+    (tmp_path / "a.bin").write_bytes(b"x" * 100)
+    (tmp_path / "b.txt").write_text("b")
+    entries = deliver.walk(str(tmp_path), ".", [])
+    real_window = deliver._Window  # pylint: disable=protected-access
+
+    def failing_window(fh, size, name, fails):
+        if name.endswith("a.bin"):
+            fh = _Failing(fh.read())
+        return real_window(fh, size, name, fails)
+
+    monkeypatch.setattr(deliver, "_Window", failing_window)
+    failures = []
+    buf = io.BytesIO()
+    deliver.write_tar([(e, deliver.WHOLE if e.regular else None, 0) for e in entries], buf,
+                      failures)
+    buf.seek(0)
+    result = tar_io.extract_stream(buf, tmp_path / "dest")
+    assert (tmp_path / "dest" / "b.txt").read_text() == "b"
+    assert result.refused == []
+    assert len(failures) == 1 and "a.bin" in failures[0]
+
+
 def test_a_path_that_vanished_is_left_out_and_the_tar_is_finished(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")

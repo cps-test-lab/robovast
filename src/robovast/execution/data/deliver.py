@@ -219,9 +219,10 @@ def decide(entry: Entry, answer: "tuple[int, str] | None") -> "tuple[str, int]":
 class _Window:
     """*size* bytes of an open file from where it stands, as a file-like for ``addfile``.
 
-    A file that ends early -- shrunk or rewritten while it is sent -- is padded with zeros to
-    the size its header announced, so the tar stays one the data plane reads, and the
-    shortfall is added to *failures*: what landed is not the file, and the delivery fails.
+    A file that ends early -- shrunk or rewritten while it is sent -- or that cannot be read
+    once its header is written is padded with zeros to the size its header announced, so the
+    tar stays one the data plane reads, and the shortfall is added to *failures*: what landed
+    is not the file, and the delivery fails.
     """
 
     def __init__(self, fh, size: int, name: str, failures: "list[str]"):
@@ -235,12 +236,22 @@ class _Window:
         if self._left <= 0:
             return b""
         n = self._left if size is None or size < 0 else min(size, self._left)
-        data = b"" if self._short else self._fh.read(n)
-        if not data:
-            if not self._short:
+        # Every read is filled to *n*: ``tarfile`` takes a short read for a broken member.
+        data = b""
+        while not self._short and len(data) < n:
+            try:
+                chunk = self._fh.read(n - len(data))
+            except OSError as exc:
+                self._short = True
+                self._failures.append(
+                    f"cannot read {self._name} while it was sent: {exc.strerror or exc}")
+                break
+            if not chunk:
                 self._short = True
                 self._failures.append(f"{self._name} shrank while it was sent")
-            data = bytes(n)
+                break
+            data += chunk
+        data += bytes(n - len(data))
         self._left -= len(data)
         return data
 
