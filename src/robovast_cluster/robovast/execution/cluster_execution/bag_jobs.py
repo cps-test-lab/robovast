@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from robovast.results_processing.table_parts import Part, pack_units, write_part
+from robovast.service.exports import AS_RECORDED
 
 from .campaign_job import campaign_job_manifest, pin_campaign_job
 from .cluster_execution import _label_safe_campaign
@@ -93,8 +94,6 @@ BAGS_PRIORITY = 2
 #: report it. The part's script goes on to the next run, so the Job does not end OOM-killed.
 OOM_STATUSES = (137, -9)
 
-#: How a failed run's reason ends: what the user does to have every run's bag as recorded.
-AS_RECORDED = " (an export with bags live ships every run's bag as recorded)"
 
 
 def job_name(campaign_id: str, build: str, level: int, index: int) -> str:

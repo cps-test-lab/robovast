@@ -302,6 +302,9 @@ def write_tables(engine, tables: List[str], fmt: str, out_dir: Path,
 #: Where the bag writer delivers each run's whole bag, under the export's scratch.
 WHOLE_BAGS = "bags-whole"
 
+#: How a failed run's reason ends: what the user does to have every run's bag as recorded.
+AS_RECORDED = " (an export with bags live ships every run's bag as recorded)"
+
 
 @dataclass
 class RunBag:
@@ -337,7 +340,9 @@ def select_runs(campaign_dir, runs: Optional[List[str]]):
 
 def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
     """The selected runs whose whole bag needs a part written from the simulator's recording:
-    a live bag, a recording, and a ``recording.config`` naming what the live bag left out.
+    a live bag and a ``recording.config`` naming what the live bag left out; a run without
+    its recording is planned with its ``problem`` set, so it is named rather than shipped as
+    if whole.
 
     Called while the request is answered, so it reads no recording: the span each part is cut
     to is found as the export runs (:func:`span_run_bags`)."""
@@ -356,7 +361,7 @@ def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
             # recorded, named, rather than as if it were whole.
             plans.append(RunBag(run.key, run.config_name, Path(live), None, sorted(given),
                                 given, None, problem="the run has no simulator recording to "
-                                "write the topics its live bag left out from"))
+                                "write the topics its live bag left out from" + AS_RECORDED))
             continue
         plans.append(RunBag(run.key, run.config_name, Path(live), Path(recording),
                             sorted(given), given, None))
@@ -378,10 +383,10 @@ def span_run_bags(plans: List[RunBag]) -> None:
         try:
             plan.window = bag_clock(str(plan.live), str(plan.recording)).window
         except HandlerError as exc:
-            plan.problem = f"the span to write is not known: {exc}"
+            plan.problem = f"the span to write is not known: {exc}{AS_RECORDED}"
         except UNREADABLE as exc:
             plan.problem = (f"the span to write is not known: the recording cannot be read: "
-                            f"{type(exc).__name__}: {exc}")
+                            f"{type(exc).__name__}: {exc}{AS_RECORDED}")
 
 
 @dataclass
@@ -485,8 +490,6 @@ def write_whole_bags(campaign_dir, request: ExportRequest, plans: List[RunBag],
     """
     if request.bags not in ("mcap", "sqlite3") or not plans:
         return {}, None
-    if bag_writer is None:
-        raise RuntimeError("this export writes whole bags and was started without a writer")
     progress = ExportBags(runs=len(plans), stage="rebuilding")
     if on_bags:
         on_bags(progress)
@@ -510,13 +513,15 @@ def write_whole_bags(campaign_dir, request: ExportRequest, plans: List[RunBag],
     span_run_bags(plans)
     report({plan.run_key: {"failed": plan.problem} for plan in plans if plan.problem})
     plans = [plan for plan in plans if not plan.problem]
+    if plans and bag_writer is None:
+        raise RuntimeError("this export writes whole bags and was started without a writer")
     results = bag_writer(plans, out_dir, report) if plans else {}
     whole = {}
     root = Path(campaign_dir)
     for plan in plans:
         result = dict(results.get(plan.run_key) or {})
         if not result.get("bag") and not result.get("failed"):
-            result["failed"] = "the bag writer gave no bag for this run"
+            result["failed"] = "the bag writer gave no bag for this run" + AS_RECORDED
         report({plan.run_key: result})
         if result.get("bag"):
             whole[os.path.relpath(plan.live, root)] = Path(result["bag"])
@@ -758,7 +763,8 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
     return manifest
 
 
-__all__ = ["ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "WHOLE_BAGS", "ExportStore", "RunBag",
+__all__ = ["AS_RECORDED", "ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "WHOLE_BAGS",
+           "ExportStore", "RunBag",
            "build_export", "campaign_bags", "export_dir", "export_file", "export_file_name",
            "iter_file", "plan_run_bags", "plan_tables", "read_status",
            "rewrite_sqlite3", "select_runs", "span_run_bags", "write_tables", "write_whole_bags"]

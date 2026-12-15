@@ -175,6 +175,16 @@ def test_a_run_without_its_recording_is_named_and_ships_as_recorded(tmp_path, ca
         (campaign / _BAG / "rosbag2_0.mcap").read_bytes()
 
 
+def test_a_service_without_a_writer_ships_runs_that_need_none(tmp_path, campaign):
+    """Where every run that left topics out has no recording, nothing is written: a service
+    without a bag writer ships the live bags, each named, instead of refusing the export."""
+    shutil.rmtree(campaign / "cfg" / "0" / "roqsim_bag")
+    resp, status, _payload = _export(tmp_path, {"bags": "mcap", "records": False},
+                                     cls=NullService)
+    assert resp.status_code == 200
+    assert "no simulator recording" in status["bags"]["failed"]["cfg/0"]
+
+
 def test_a_damaged_recording_fails_its_run_not_the_export(tmp_path, campaign):
     """A wall-time live bag is mapped through the recording's clock; a recording that cannot be
     read fails that run by name, and the export goes on."""

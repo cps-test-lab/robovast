@@ -2105,7 +2105,9 @@ class ServiceBase(RobovastInterface):
                          if request.bags in ("mcap", "sqlite3") else [])
         except KeyError as exc:
             raise ValueError(str(exc).strip("'\"")) from exc
-        bag_writer = self._bag_writer(campaign_id, campaign_dir) if bag_plans else None
+        # A run planned with a problem ships as recorded and needs no writer.
+        writable = [plan for plan in bag_plans if not plan.problem]
+        bag_writer = self._bag_writer(campaign_id, campaign_dir) if writable else None
         self._admit_storage(f"export {campaign_id}")
         logger.info("Exporting %s: %d table(s) as %s, bags %s (%d run(s) written whole), "
                     "records %s", campaign_id, len(tables), request.format, request.bags,
