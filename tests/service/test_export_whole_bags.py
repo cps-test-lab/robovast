@@ -201,7 +201,7 @@ def test_a_damaged_recording_fails_its_run_not_the_export(tmp_path, campaign):
     _resp, status, _payload = _export(tmp_path, {"bags": "mcap", "records": False})
     assert status["error"] == "", status
     assert _Writing.asked == []
-    assert "recording cannot be read" in status["bags"]["failed"]["cfg/0"]
+    assert "roqsim_bag/roqsim.mcap cannot be read" in status["bags"]["failed"]["cfg/0"]
     assert "roqsim.mcap" in status["bags"]["failed"]["cfg/0"]
 
 

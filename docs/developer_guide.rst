@@ -295,8 +295,8 @@ version, rewrites the root's path dependencies to ``==<version>``
 (``tools/pin_released_siblings.py`` — a path dependency reaches the metadata as a direct
 reference, which the index refuses) and ``robovast-sim-roqsim``'s constraint on
 ``robovast-decode`` likewise (``--constraints``: it needs what that release carries), and
-then opens every wheel to confirm it carries no such reference and does carry its package data (``robovast/_ui/index.html``,
-``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
+then opens every wheel to confirm it carries no such reference and does carry its package
+data (``robovast/_ui/index.html``, ``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
 this repository fails there, at no cost. The publish jobs then upload the artifacts in
 dependency order — client and decode, then sim-roqsim and data, then robovast, then nav
 and cluster — with

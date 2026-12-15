@@ -385,8 +385,8 @@ def span_run_bags(plans: List[RunBag]) -> None:
         except HandlerError as exc:
             plan.problem = f"the span to write is not known: {exc}{AS_RECORDED}"
         except UNREADABLE as exc:
-            plan.problem = (f"the span to write is not known: the recording cannot be read: "
-                            f"{type(exc).__name__}: {exc}{AS_RECORDED}")
+            plan.problem = (f"the span to write is not known: {plan.recording.name}/roqsim.mcap "
+                            f"cannot be read: {type(exc).__name__}: {exc}{AS_RECORDED}")
 
 
 @dataclass

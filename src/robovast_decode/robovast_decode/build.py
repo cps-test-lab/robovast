@@ -525,7 +525,8 @@ def _decode_recording_topics(run: Run, bag_dir: str, handlers):
         return report
     except UNREADABLE as exc:       # a wall-time live bag maps through the recording's clock
         report = BagReport(bag_dir)
-        report.failed = {h: f"{type(exc).__name__}: {exc}" for h in handlers}
+        report.failed = {h: f"{os.path.basename(bag_dir)}/roqsim.mcap: {type(exc).__name__}: {exc}"
+                         for h in handlers}
         return report
     return decode_recording(bag_dir, handlers, clock)
 

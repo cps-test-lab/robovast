@@ -95,7 +95,6 @@ BAGS_PRIORITY = 2
 OOM_STATUSES = (137, -9)
 
 
-
 def job_name(campaign_id: str, build: str, level: int, index: int) -> str:
     """A DNS-safe Job name, unique per campaign, build, level and part."""
     digest = hashlib.sha1(campaign_id.encode()).hexdigest()[:10]
