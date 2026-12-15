@@ -333,7 +333,7 @@ def read_result(out_dir: Path, key: str) -> dict:
     """One run's result as the Job delivered it: ``{"bag", "failed", "incomplete"}``."""
     doc_path = Path(out_dir) / f"{key}.json"
     if not doc_path.is_file():
-        return {"failed": "the job delivered no result for this run"}
+        return {"failed": "the job delivered no result for this run" + AS_RECORDED}
     with open(doc_path, encoding="utf-8") as fh:
         doc = json.load(fh)
     bag = Path(out_dir) / key / "rosbag2"
@@ -360,14 +360,14 @@ def finish(sim: str, live: str, whole: str, recording_config: str, recording: st
         if status in OOM_STATUSES:
             raise RuntimeError(
                 f"the simulator ran out of memory writing the run's part (exit {status}: killed "
-                f"at the part's memory limit); its bag ships as recorded{AS_RECORDED}")
+                f"at the part's memory limit); its bag ships as recorded")
         # 4 is a bag with some topics refused only with the record that names them; without one
         # it is the recording failing part-way through, and what was written is no whole part.
         if status not in (0, 4) or (status == 4 and not record) or not os.path.isdir(sim):
             err = Path(sim + ".err").read_text() if Path(sim + ".err").is_file() else ""
             raise RuntimeError(f"the simulator wrote no bag (exit {status}): "
                                f"{err.strip()[-500:] or 'no output'}; its bag ships as "
-                               f"recorded{AS_RECORDED}")
+                               f"recorded")
         refused = record.get("refused") or []
         if refused:
             result["incomplete"] = "; ".join(f"{r.get('topic')}: {r.get('why')}"
@@ -385,7 +385,7 @@ def finish(sim: str, live: str, whole: str, recording_config: str, recording: st
         result["timing"] = record.get("timing")
         result["written"] = True
     except Exception as exc:  # noqa: BLE001 - one run's failure is that run's result
-        result["failed"] = f"{type(exc).__name__}: {exc}"
+        result["failed"] = f"{type(exc).__name__}: {exc}{AS_RECORDED}"
     os.makedirs(os.path.dirname(whole) or ".", exist_ok=True)
     with open(whole + ".json", "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1, sort_keys=True)

@@ -17,6 +17,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from robovast.service.app import build_app
+from robovast.service.exports import AS_RECORDED
 from robovast.service.interface import Routes
 from robovast.service.workspaces import WorkspaceRegistry, WorkspaceStore
 from tests.robovast_data.conftest import nav_campaign
@@ -171,6 +172,7 @@ def test_a_run_without_its_recording_is_named_and_ships_as_recorded(tmp_path, ca
     assert status["error"] == ""
     assert status["bags"]["written"] == 0 and _Writing.asked == []
     assert "no simulator recording" in status["bags"]["failed"]["cfg/0"]
+    assert status["bags"]["failed"]["cfg/0"].endswith(AS_RECORDED)
     assert _read(payload, f"{_CAMPAIGN}/{_BAG}/rosbag2_0.mcap") == \
         (campaign / _BAG / "rosbag2_0.mcap").read_bytes()
 

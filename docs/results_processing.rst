@@ -1575,8 +1575,8 @@ is killed fails only its own runs, and the other Jobs go on; a Job that cannot s
 writing, and the runs not yet written fail, naming why.
 The export's status says how far it is (``bags``: runs, written, the runs that failed and why,
 those that lack a topic and which). A run that cannot be written ships its live bag and is
-named; a service that cannot run the simulator refuses whole bags by name, and ``live`` is what
-it ships. The bag's ``metadata.yaml`` says what its cameras' frames are
+named; a service that cannot run the simulator refuses whole bags by name where a run could
+be written, and ``live`` is what it ships. The bag's ``metadata.yaml`` says what its cameras' frames are
 (``custom_data``: ``robovast.frames.<topic>``): ``run``, drawn on the kind of device the run
 had; ``as_run_would``, the same, of a stream the run drew only while subscribed; ``rerendered``,
 on another kind of device, so the pixels are not the run's; ``unknown``, a recording that does

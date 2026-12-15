@@ -2111,7 +2111,7 @@ class ServiceBase(RobovastInterface):
         self._admit_storage(f"export {campaign_id}")
         logger.info("Exporting %s: %d table(s) as %s, bags %s (%d run(s) written whole), "
                     "records %s", campaign_id, len(tables), request.format, request.bags,
-                    len(bag_plans), request.records)
+                    len(writable), request.records)
         return self._exports.start(campaign_dir, campaign_id, request, tables,
                                    bag_plans=bag_plans, bag_writer=bag_writer)
 

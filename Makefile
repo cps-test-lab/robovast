@@ -417,9 +417,9 @@ publish-client: build-client
 # a path dependency reaches the metadata as a direct reference, which the index refuses.
 #
 # Order follows the dependency edges: client, decode, sim-roqsim and data (pinned by
-# robovast; sim-roqsim and data require decode), then robovast, then nav and cluster (which require it)
-# -- each has to be on the index by the time the next one's install is resolved. It does NOT depend on `build`, which builds at
-# the tree's plain version; every manifest is restored on the way out, including on failure.
+# robovast; sim-roqsim and data require decode), then robovast, then nav and cluster (which
+# require it) -- each has to be on the index by the time the next one's install is resolved.
+# It does NOT depend on `build`, which builds at the tree's plain version; every manifest is restored on the way out, including on failure.
 #
 # DRY_RUN=1 stamps and builds but uploads nothing -- the check for "what would this
 # publish, and do the manifests come back afterwards?" that costs no version.

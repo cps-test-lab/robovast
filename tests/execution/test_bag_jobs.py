@@ -29,7 +29,7 @@ from robovast.execution.cluster_execution.bag_jobs import (BAG_RUNS_PER_PART, ME
                                                             MEMORY_WITHOUT_CAMERA, BagPods,
                                                             cluster_bag_writer, finish,
                                                             read_result)
-from robovast.service.exports import plan_run_bags, span_run_bags
+from robovast.service.exports import AS_RECORDED, plan_run_bags, span_run_bags
 from tests.robovast_data.conftest import nav_campaign
 
 FIXTURE = Path(__file__).parents[1] / "robovast_decode" / "fixtures" / "bridge_run"
@@ -232,7 +232,7 @@ def test_a_part_without_a_camera_asks_for_less(campaign, tmp_path, monkeypatch):
 
 def test_a_run_without_a_result_says_so(tmp_path):
     assert read_result(tmp_path, "cfg/0") == {
-        "failed": "the job delivered no result for this run"}
+        "failed": "the job delivered no result for this run" + AS_RECORDED}
 
 
 def test_a_part_cut_short_by_a_recording_error_is_no_bag_written(tmp_path):
@@ -246,6 +246,7 @@ def test_a_part_cut_short_by_a_recording_error_is_no_bag_written(tmp_path):
                     str(tmp_path / "recording.config"), str(FIXTURE))
     assert not result["written"]
     assert "exit 4" in result["failed"] and "ends inside a chunk" in result["failed"]
+    assert result["failed"].endswith(AS_RECORDED)
     assert not (tmp_path / "whole" / "rosbag2").exists()
 
 
