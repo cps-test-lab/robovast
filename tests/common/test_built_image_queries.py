@@ -40,7 +40,8 @@ scenario nav:
 #: What `roqsim check --json` reports of a world with a camera rendered only on demand.
 CHECK_REPORT = {"ok": True, "problems": [], "world": {"endpoints": [
     {"name": "image", "direction": "out", "namespace": "robot", "topic": "camera/image_raw",
-     "type": "sensor_msgs.msg.Image", "lazy": True, "cost": "render", "rebuildable": True}]}}
+     "type": "sensor_msgs.msg.Image", "lazy": True, "cost": "render", "rebuildable": True,
+     "record": "not_recorded"}]}}
 
 BUILT = {"ref": "registry.example/robovast-builds:simulation-1",
          "identity": "build:simulation@1"}
@@ -129,7 +130,8 @@ def test_a_campaign_asks_its_simulator_in_the_image_it_built(tmp_path, asked, re
     assert any(command[:2] == ["roqsim", "check"] for _image, command in asked)
     # The answer the built image gave is the one frozen into the configuration.
     assert data["configs"][0]["recording"]["ros2"]["left_out"] == [
-        {"topic": "/robot/camera/image_raw", "type": "sensor_msgs/msg/Image"}]
+        {"topic": "/robot/camera/image_raw", "type": "sensor_msgs/msg/Image",
+         "given_as": "on_demand"}]
     # And the image recorded for a replay is the one that answered.
     assert set(data["aux_container_images"].values()) == {BUILT["ref"]}
 

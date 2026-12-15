@@ -87,6 +87,15 @@ class NullService(ServiceBase):
         """No builder: the tables are built in the process that postprocesses."""
         del campaign_id, campaign_dir, state
 
+    def _bag_writer(self, campaign_id, campaign_dir):
+        """No writer: the simulator's part of a bag is written in its image, which runs nowhere
+        here."""
+        del campaign_id, campaign_dir
+        raise UnsupportedOperation("export_campaign of whole bags (bags=mcap or sqlite3) of runs "
+                                   "whose bag left out the simulator's part",
+                                   self.IMPLEMENTATION,
+                                   hint="bags=live ships each run's bag as recorded")
+
     def _aux_runner_context(self, tag: str, project, *, hold: bool = False,
                             should_stop=None, options=None):
         del tag, project, hold, should_stop, options

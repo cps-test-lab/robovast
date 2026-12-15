@@ -40,6 +40,9 @@ A pod carries nothing else that reaches a campaign.
 
 import shlex
 
+#: The sender, run as ``python3 -m`` on an image that has robovast installed.
+DELIVER_MODULE = "robovast.execution.data.deliver"
+
 #: Environment the pod reads its access from.
 DATA_URL_ENV = "ROBOVAST_DATA_URL"
 TOKEN_ENV = "ROBOVAST_TOKEN"

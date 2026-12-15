@@ -62,7 +62,18 @@ class ConnectivityError(TransformError):
 
 
 class ExtrapolationError(TransformError):
-    """The requested time lies outside the data of an edge on the path."""
+    """The requested time lies outside the data of an edge on the path.
+
+    ``past`` is true when it lies before that edge's oldest sample: no later message can answer
+    it, as long as each edge's transforms arrive in stamp order. Otherwise the data that would
+    answer it may still come. ``frame`` is the child frame of that edge: a sample of it is
+    what the lookup waits for.
+    """
+
+    def __init__(self, message: str, past: bool = False, frame: Optional[str] = None):
+        super().__init__(message)
+        self.past = past
+        self.frame = frame
 
 
 # -- tf2's quaternion arithmetic, reproduced exactly ---------------------------------------
@@ -159,7 +170,8 @@ class _TimeCache:
         if len(self.data) == 1:
             if self.stamps[0] == time:
                 return self.data[0]
-            raise ExtrapolationError("only one sample, at another time")
+            raise ExtrapolationError("only one sample, at another time",
+                                     past=time < self.stamps[0])
         if time == self.stamps[-1]:
             return self.data[-1]
         if time == self.stamps[0]:
@@ -167,8 +179,12 @@ class _TimeCache:
         if time > self.stamps[-1]:
             raise ExtrapolationError("requested time is after the newest sample")
         if time < self.stamps[0]:
-            raise ExtrapolationError("requested time is before the oldest sample")
+            raise ExtrapolationError("requested time is before the oldest sample", past=True)
         i = bisect.bisect_right(self.stamps, time) - 1     # newest sample at or before time
+        if self.stamps[i] == time:
+            # A stored stamp is answered with the stored value, not interpolated at ratio zero,
+            # which can differ in the last bit: tf2's findClosest returns the one sample.
+            return self.data[i]
         return _interpolate(self.data[i], self.data[i + 1], time)
 
     def latest(self) -> Tuple[int, Optional[str]]:
@@ -217,6 +233,12 @@ class TransformBuffer:
         self.cache_time = cache_time
         self._frames: Dict[str, object] = {}
         self._known: set = set()
+        #: Whether the last refused :meth:`_gather` was for a time before the edge's oldest data.
+        self._past = False
+
+    def knows(self, frame: str) -> bool:
+        """Whether any transform has named *frame*, as child or as parent."""
+        return _strip(frame) in self._known
 
     def set_transform(self, child: str, parent: str, stamp: int, translation: Vec,
                       rotation: Quat, static: bool = False) -> bool:
@@ -239,7 +261,11 @@ class TransformBuffer:
     def _gather(self, frame: str, time: int) -> Optional[Transform]:
         try:
             return self._frames[frame].get(time)
-        except (ExtrapolationError, UnknownFrameError):
+        except ExtrapolationError as exc:
+            self._past = exc.past
+            return None
+        except UnknownFrameError:
+            self._past = False
             return None
 
     def _latest_common_time(self, target: str, source: str) -> int:
@@ -304,6 +330,7 @@ class TransformBuffer:
         frame = source
         top_parent = frame
         extrapolated = False
+        source_past = False
         while True:
             if frame not in self._frames:
                 top_parent = frame
@@ -312,6 +339,7 @@ class TransformBuffer:
             if tf is None:
                 top_parent = frame
                 extrapolated = True
+                source_past = self._past
                 break
             if frame == target:
                 return _accumulate(source_chain)          # target is a parent of source
@@ -327,7 +355,8 @@ class TransformBuffer:
                 break
             tf = self._gather(frame, time)
             if tf is None:
-                raise ExtrapolationError(f"no {frame} -> parent at {time}")
+                raise ExtrapolationError(f"no {frame} -> parent at {time}", past=self._past,
+                                         frame=frame)
             if frame == source:                               # source is a parent of target
                 vec, quat = _accumulate(target_chain)
                 inv = _qinv(quat)
@@ -338,7 +367,8 @@ class TransformBuffer:
                 raise TransformError("the transform tree has a loop")
         if frame != top_parent:
             if extrapolated:
-                raise ExtrapolationError(f"no {top_parent} -> parent at {time}")
+                raise ExtrapolationError(f"no {top_parent} -> parent at {time}",
+                                         past=source_past, frame=top_parent)
             raise ConnectivityError(f"{source} and {target} are not in one tree")
         return _full_path(source_chain, target_chain)
 

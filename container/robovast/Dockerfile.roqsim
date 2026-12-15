@@ -33,7 +33,7 @@
 # the remote, so a branch default serves the tree from the first build forever (see the caching
 # note below). build.sh and CI resolve their own ref to a sha and pass it, overriding this.
 ARG ROQSIM_REPO=https://github.com/cps-test-lab/roqsim.git
-ARG ROQSIM_REF=e8540c86d26d9d5e3c410d0ee6f3c505f1f930e3
+ARG ROQSIM_REF=5389e03587e34b7ba7a11954becdb4234abe9c54
 
 # Up here with them, and not beside the FROM it feeds: an ARG referenced by a FROM must be
 # declared before the FIRST FROM in the file, or it is out of scope and the base name resolves
@@ -262,6 +262,9 @@ sys.exit(1 if found else 0)'
 # `roqsim[ipc]` for the control socket `roqsim sim` serves by default; without pyzmq it serves none.
 # The requirement is met by the base image's python3-zmq.
 #
+# `roqsim_ros_messages` gives `roqsim rebuild --format rosbag`, the simulator's part of a run's bag
+# written from its recording when one is asked for, which RoboVAST runs in this image.
+#
 # MuJoCo in the range the roqsim packages that depend on it pin. `mujoco` installs both halves
 # of 4.0's split distribution, `mujoco-core` and `mujoco-studio`; the second carries the
 # Filament renderer.
@@ -280,6 +283,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         /opt/roqsim/roqsim_nav \
         /opt/roqsim/roqsim_motion \
         /opt/roqsim/roqsim_walker \
+        /opt/roqsim/roqsim_ros_messages \
         /opt/roqsim/scenario_execution_roqsim
 
 # The learned-policy platforms: quadruped + humanoid, which pull CPU torch (several hundred MB

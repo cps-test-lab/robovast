@@ -44,9 +44,11 @@ import {
   ALWAYS_EXPORTED,
   BAG_LABELS,
   FORMAT_LABELS,
+  bagsLine,
   buildExportRequest,
   exportableTables,
   initialExportState,
+  runBagState,
   selectAllTables,
   toggleTable,
   type ExportBags,
@@ -58,10 +60,13 @@ export function ExportDialog({
   campaignId,
   open,
   onClose,
+  runKey,
 }: {
   campaignId: string
   open: boolean
   onClose: () => void
+  /** One run (`config/run`) whose whole bag is wanted: the run view's "Download bag". */
+  runKey?: string
 }) {
   const describe = useQuery({
     queryKey: ['describe', campaignId],
@@ -72,9 +77,10 @@ export function ExportDialog({
   const [state, setState] = useState<ExportState | null>(null)
   useEffect(() => {
     if (describe.data && state === null) {
-      setState(initialExportState(exportableTables(describe.data.tables)))
+      const tables = exportableTables(describe.data.tables)
+      setState(runKey ? runBagState(tables, runKey) : initialExportState(tables))
     }
-  }, [describe.data, state])
+  }, [describe.data, state, runKey])
 
   const [exportId, setExportId] = useState<string | null>(null)
   const start = useMutation({
@@ -96,12 +102,16 @@ export function ExportDialog({
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Export campaign</DialogTitle>
+      <DialogTitle>{runKey ? `Bag of run ${runKey}` : 'Export campaign'}</DialogTitle>
       <DialogContent dividers>
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
-          One <code>tar.gz</code> for an analysis away from the service: the tables as one
-          file each, the campaign&apos;s records beside them, and its recordings if asked.
-          The service builds it; the download link appears here when it is done.
+          {runKey
+            ? "The run's whole bag: what it recorded live, and the simulator's part written from " +
+              'its recording and merged in. The service writes it on the cluster; the download ' +
+              'link appears here when it is done, and is kept for a day.'
+            : 'One tar.gz for an analysis away from the service: the tables as one file each, ' +
+              "the campaign's records beside them, and its recordings if asked. The service " +
+              'builds it; the download link appears here when it is done.'}
         </Typography>
 
         {exportId === null ? (
@@ -270,12 +280,24 @@ function Progress({
 }) {
   if (failed) return <Alert severity="error" variant="outlined">{failed}</Alert>
   const written = Object.keys(status?.tables ?? {}).length
+  const bags = bagsLine(status?.bags)
+  const notes = [
+    ...Object.entries(status?.bags?.failed ?? {}).map(
+      ([run, why]) => `${run}: shipped as recorded, its whole bag could not be written: ${why}`),
+    ...Object.entries(status?.bags?.incomplete ?? {}).map(([run, what]) => `${run} lacks ${what}`),
+  ]
   if (href) {
     return (
       <Stack spacing={1} alignItems="flex-start">
         <Typography variant="body2">
-          Done: {written} table{written === 1 ? '' : 's'}, {formatBytes(status?.bytes ?? 0)}.
+          Done: {written} table{written === 1 ? '' : 's'}, {formatBytes(status?.bytes ?? 0)}
+          {bags ? `, ${bags}` : ''}.
         </Typography>
+        {notes.length ? (
+          <Alert severity="warning" variant="outlined">
+            {notes.map((n) => <div key={n}>{n}</div>)}
+          </Alert>
+        ) : null}
         <Button
           component="a"
           href={href}
@@ -293,7 +315,7 @@ function Progress({
     <Stack direction="row" spacing={1} alignItems="center">
       <CircularProgress size={16} />
       <Typography variant="body2">
-        Building… {written} table{written === 1 ? '' : 's'} written
+        Building… {written} table{written === 1 ? '' : 's'} written{bags ? `, ${bags}` : ''}
       </Typography>
     </Stack>
   )

@@ -1546,17 +1546,41 @@ What it contains is the request's to decide:
   ``runs`` is always written. Naming none writes every table the records can give; a name
   the campaign's catalog does not have (``describe_campaign_data`` lists it) is refused
   before anything is built. Parquet is the tables as they are; CSV the same rows as text.
-* **Bags** -- ``none`` (the default), ``mcap`` (each run's ``rosbag2/`` and ``roqsim_bag/``
-  and each job's ``logs/rosout_bag/``, as recorded), or ``sqlite3``: every rosbag2 bag
-  rewritten in rosbag2's sqlite3 storage from the mcap records -- the raw CDR bytes,
-  message for message, each topic's definition taken from the recording, its sidecar or the
-  distro's types -- for a ROS 2 install without the mcap plugin. A channel whose definition
-  none of the three carry fails the export, naming the topic and the type, rather than
-  being left out. roqsim's recording is not a rosbag2 and is copied as it is.
+* **Bags** -- ``none`` (the default); ``live``, each run's ``rosbag2/`` and ``roqsim_bag/`` and
+  each job's ``logs/rosout_bag/`` as recorded; ``mcap``, the same with each run's **whole bag**
+  in place of its ``rosbag2/``; or ``sqlite3``: the whole bags rewritten in rosbag2's sqlite3
+  storage from the mcap records -- the raw CDR bytes, message for message, each topic's
+  definition taken from the recording, its sidecar or the distro's types -- for a ROS 2
+  install without the mcap plugin. A channel whose definition none of the three carry fails
+  the export, naming the topic and the type, rather than being left out. roqsim's recording
+  is not a rosbag2 and is copied as it is. ``runs`` (``config/run``, repeatable as ``--run``)
+  narrows the recordings to those runs; the tables and records stay the campaign's. It names
+  at least one run, and with ``bags`` ``none``, which ships no recording, it is refused.
 * **Records** (on by default) -- ``campaign.db``, ``_config/``, ``_execution/``,
   ``_transient/``, the metadata documents and every run's own files: everything the
   archive carries except the recordings and ``.cache``. With them, the export's
   ``<campaign_id>/`` directory is a campaign directory ``robovast-data`` opens.
+
+**Whole bags.** A run whose live bag left out topics the simulator's recording gives
+(:ref:`recording-config`) has its whole bag written as the export builds: the simulator writes
+the part left out from its recording, over the span the live bag covers, and the decoder merges
+it with the live bag -- on the live bag's clock (a bag recorded on wall time has the
+simulator's part put on that clock through the recording's own clock), messages in log-time
+order, the simulator's first at an equal time; on the shared ``/tf`` a live message wholly the
+bridge's gives way to the simulator's; the live bag's split files in order and its message
+definitions kept. On a cluster this runs as Jobs of up to ten runs each, written one after
+another, in the simulator image the campaign's launch recorded and on a CPU node like the runs',
+sized for whether a camera is drawn. A run killed for memory fails alone; a Job that fails or
+is killed fails only its own runs, and the other Jobs go on; a Job that cannot start ends the
+writing, and the runs not yet written fail, naming why.
+The export's status says how far it is (``bags``: runs, written, the runs that failed and why,
+those that lack a topic and which). A run that cannot be written ships its live bag and is
+named; a service that cannot run the simulator refuses whole bags by name where a run could
+be written, and ``live`` is what it ships. The bag's ``metadata.yaml`` says what its cameras' frames are
+(``custom_data``: ``robovast.frames.<topic>``): ``run``, drawn on the kind of device the run
+had; ``as_run_would``, the same, of a stream the run drew only while subscribed; ``rerendered``,
+on another kind of device, so the pixels are not the run's; ``unknown``, a recording that does
+not say what it drew on. The export is kept a day, like any.
 
 The tarball holds ``export.json`` -- the request, the decoder version, the data contract
 (:ref:`data-contract`), the row count and file of every table, the campaign id and when it

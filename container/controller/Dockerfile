@@ -9,8 +9,9 @@
 # service writes, robovast/execution/campaign_archive.py) and `git` (resolving
 # a campaign's VCS-pinned plugins); `tar` ships in the base image.
 #
-# It does NOT contain the ROS runtime: scenario execution and rosbag postprocessing
-# run in the ROS robovast image (job pods / a ROS-enabled container), not here.
+# It does NOT contain the ROS runtime: scenario execution runs in the ROS robovast image (job
+# pods / a ROS-enabled container), not here. It does carry roqsim and roqsim_ros_messages, to read
+# a roqsim run's recording (below).
 #
 # Seven distributions are installed at build time: robovast, its robovast-client,
 # robovast-decode, robovast-data, robovast-nav and robovast-sim-roqsim path dependencies,
@@ -31,6 +32,37 @@
 # serves the **web UI** alongside the REST API on one port — so the SPA is built
 # here (stage below) and pointed at via ROBOVAST_UI_DIST. Without it the in-cluster
 # service comes up API-only and the browser gets a 404 on `/`.
+
+# Where roqsim comes from: the commit container/robovast/Dockerfile.roqsim pins, the same line
+# (tests/service/test_build_pins.py holds the two equal; tools/refresh_source_pins.py moves both).
+# This image reads a roqsim run's recording -- the tables of the simulator's topics come from it
+# through roqsim_ros_messages, the converter the run's bridge published with -- so it carries the
+# roqsim that wrote the recordings it reads.
+ARG ROQSIM_REPO=https://github.com/cps-test-lab/roqsim.git
+ARG ROQSIM_REF=5389e03587e34b7ba7a11954becdb4234abe9c54
+
+# Cloned as container/robovast/Dockerfile.roqsim clones it, for the reasons given there: a commit,
+# not a branch; an optional token as a BuildKit secret; overridable with
+# `--build-context roqsim-src=<checkout>`. Same alpine/git digest -- refresh with
+# make refresh-build-pins.
+FROM alpine/git@sha256:a299a963fbe31628ab481ca42907bcf0691d004f86734c02638abdf513691d42 AS roqsim-clone
+ARG ROQSIM_REPO
+ARG ROQSIM_REF
+RUN --mount=type=secret,id=git_token \
+    url="$ROQSIM_REPO"; \
+    if [ -s /run/secrets/git_token ]; then \
+      url="https://x-access-token:$(cat /run/secrets/git_token)@${ROQSIM_REPO#https://}"; \
+    fi; \
+    if ! { git clone "$url" /src 2>/tmp/clone.err \
+           && git -C /src checkout --quiet "$ROQSIM_REF" 2>>/tmp/clone.err; }; then \
+      sed 's/x-access-token:[^@]*@/x-access-token:***@/g' /tmp/clone.err >&2; \
+      echo "Could not clone $ROQSIM_REPO at '$ROQSIM_REF' (--build-arg ROQSIM_REF=<ref>)." >&2; \
+      exit 1; \
+    fi \
+ && rm -rf /src/.git
+
+FROM scratch AS roqsim-src
+COPY --from=roqsim-clone /src /
 
 # -- web UI (frontend/ui/dist), served by `vast serve` from this image -------
 # Digest-pinned: an untagged or merely tagged FROM resolves to whatever that tag points at
@@ -102,10 +134,8 @@ WORKDIR /opt/robovast
 # image — the client side holds only a tunnel. Without it a campaign has to ship
 # the backend itself in `plugins:`, which is a wheel to build per campaign. It
 # costs nothing to carry: the backend is container specs and strings, its only
-# dependency (pydantic) is already here, and it imports nothing from roqsim —
-# no MuJoCo runtime enters this image. Contrast the nav extra below.
-#
-# Rosbag postprocessing runs in the ROS image, not here.
+# dependency (pydantic) is already here, and it imports nothing from roqsim. roqsim
+# itself is installed further down, for reading recordings. Contrast the nav extra below.
 # Split into two layers so editing robovast/robovast_nav source doesn't force a
 # full reinstall of the (large, slow) third-party dependency set.
 #
@@ -146,6 +176,20 @@ RUN poetry install --only main --extras "qd optuna nav roqsim analysis notebooks
 # below has to be the last line before the instruction, so the reasoning goes here.
 # hadolint ignore=DL3059
 RUN pip install --no-cache-dir ./src/robovast_cluster
+
+# roqsim and roqsim_ros_messages, to read a roqsim run's recording: the tables of the simulator's
+# topics are built from its stored outputs through the converter the run's bridge published with,
+# so their rows are the bridge's messages. Nothing here renders -- a camera is rebuilt in the run's
+# own image -- but `import roqsim` imports MuJoCo, which binds an offscreen GL backend at import;
+# on this CPU-only image roqsim selects osmesa, hence libosmesa6.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libosmesa6 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=roqsim-src / /opt/roqsim
+# hadolint ignore=DL3059
+RUN pip install --no-cache-dir "mujoco>=4.0,<4.1" /opt/roqsim/roqsim /opt/roqsim/roqsim_ros_messages \
+ && python -c "import roqsim_ros_messages.export"
 
 # The built SPA + the env `robovast.service.app._ui_dist()` reads. The in-image
 # path cannot be derived from the source tree (robovast is installed into

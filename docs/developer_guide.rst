@@ -289,15 +289,17 @@ a ``v*`` tag → PyPI
    runs carry the same number.
 
 **What the workflow does, and why in that order.** One ``build`` job makes and checks all
-five wheels before anything is uploaded: it verifies the lock against the manifest, builds
+seven wheels before anything is uploaded: it verifies the lock against the manifest, builds
 both frontend bundles (``make frontend``) and stages them (``make ui-stage``), stamps the
 version, rewrites the root's path dependencies to ``==<version>``
 (``tools/pin_released_siblings.py`` — a path dependency reaches the metadata as a direct
-reference, which the index refuses), and then opens every wheel to confirm it carries no
-such reference and does carry its package data (``robovast/_ui/index.html``,
-``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
+reference, which the index refuses) and ``robovast-sim-roqsim``'s constraint on
+``robovast-decode`` likewise (``--constraints``: it needs what that release carries), and
+then opens every wheel to confirm it carries no such reference and does carry its package
+data (``robovast/_ui/index.html``, ``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
 this repository fails there, at no cost. The publish jobs then upload the artifacts in
-dependency order — client and sim-roqsim, then robovast, then nav and cluster — with
+dependency order — client and decode, then sim-roqsim and data, then robovast, then nav
+and cluster — with
 ``skip-existing`` so that a re-run of the same tag after a transient failure continues past
 the wheels already on the index. A last job installs the set from the index it went to and
 checks the same things in what was installed, so a break that reached the index is named
