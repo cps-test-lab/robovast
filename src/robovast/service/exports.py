@@ -310,7 +310,8 @@ class RunBag:
     run_key: str
     config_name: str
     live: Path
-    recording: Path
+    #: ``None`` when the run has none; its ``problem`` says so.
+    recording: Optional[Path]
     topics: List[str]
     #: ``{topic: stored | rebuilt | on_demand}``, from the run's ``recording.config``.
     given_as: Dict[str, str]
@@ -348,7 +349,14 @@ def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
     for run in select_runs(campaign_dir, runs):
         live, recording = scenario_recording(run), roqsim_recording(run)
         given = left_out(campaign_dir, run.config_name)
-        if not (live and recording and given):
+        if not (live and given):
+            continue
+        if not recording:
+            # The live bag left topics out to a recording the run does not have: it ships as
+            # recorded, named, rather than as if it were whole.
+            plans.append(RunBag(run.key, run.config_name, Path(live), None, sorted(given),
+                                given, None, problem="the run has no simulator recording to "
+                                "write the topics its live bag left out from"))
             continue
         plans.append(RunBag(run.key, run.config_name, Path(live), Path(recording),
                             sorted(given), given, None))
@@ -362,11 +370,18 @@ def span_run_bags(plans: List[RunBag]) -> None:
     request."""
     from robovast_decode.build import bag_clock  # pylint: disable=import-outside-toplevel
     from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
+    from robovast_decode.recording_topics import \
+        UNREADABLE  # pylint: disable=import-outside-toplevel
     for plan in plans:
+        if plan.problem:
+            continue
         try:
             plan.window = bag_clock(str(plan.live), str(plan.recording)).window
         except HandlerError as exc:
             plan.problem = f"the span to write is not known: {exc}"
+        except UNREADABLE as exc:
+            plan.problem = (f"the span to write is not known: the recording cannot be read: "
+                            f"{type(exc).__name__}: {exc}")
 
 
 @dataclass

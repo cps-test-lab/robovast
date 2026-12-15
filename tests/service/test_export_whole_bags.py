@@ -8,6 +8,7 @@ narrows the recordings.
 
 import io
 import shutil
+import struct
 import tarfile
 from pathlib import Path
 
@@ -160,6 +161,36 @@ def test_a_run_whose_span_is_not_known_is_named_and_not_written(tmp_path, campai
     assert status["bags"]["written"] == 0 and _Writing.asked == []
     assert "span to write is not known" in status["bags"]["failed"]["cfg/0"]
     assert "not closed" in status["bags"]["failed"]["cfg/0"]
+
+
+def test_a_run_without_its_recording_is_named_and_ships_as_recorded(tmp_path, campaign):
+    """A live bag that left topics out to a recording the run lacks is not whole: it ships as
+    recorded and is named, not passed off as the run's whole bag."""
+    shutil.rmtree(campaign / "cfg" / "0" / "roqsim_bag")
+    _resp, status, payload = _export(tmp_path, {"bags": "mcap", "records": False})
+    assert status["error"] == ""
+    assert status["bags"]["written"] == 0 and _Writing.asked == []
+    assert "no simulator recording" in status["bags"]["failed"]["cfg/0"]
+    assert _read(payload, f"{_CAMPAIGN}/{_BAG}/rosbag2_0.mcap") == \
+        (campaign / _BAG / "rosbag2_0.mcap").read_bytes()
+
+
+def test_a_damaged_recording_fails_its_run_not_the_export(tmp_path, campaign):
+    """A wall-time live bag is mapped through the recording's clock; a recording that cannot be
+    read fails that run by name, and the export goes on."""
+    live = campaign / _BAG
+    shutil.rmtree(live)
+    shutil.copytree(WHOLE.parent / "rosbag2_live_wall", live)
+    mcap = campaign / "cfg" / "0" / "roqsim_bag" / "roqsim.mcap"
+    data = bytearray(mcap.read_bytes())
+    header_end = 8 + 1 + 8 + struct.unpack_from("<Q", data, 9)[0]
+    struct.pack_into("<Q", data, header_end + 1, 1 << 50)   # a record longer than the file
+    mcap.write_bytes(bytes(data))
+    _resp, status, _payload = _export(tmp_path, {"bags": "mcap", "records": False})
+    assert status["error"] == "", status
+    assert _Writing.asked == []
+    assert "recording cannot be read" in status["bags"]["failed"]["cfg/0"]
+    assert "roqsim.mcap" in status["bags"]["failed"]["cfg/0"]
 
 
 @pytest.mark.parametrize("body, said", [

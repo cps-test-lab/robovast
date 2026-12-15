@@ -73,7 +73,7 @@ _OUTPUTS = "outputs/"
 #: What reading a recording that is cut short or damaged raises: the file (OSError), its mcap
 #: framing (McapError, struct.error), its records (ValueError, KeyError), and roqsim reading it
 #: (its RecordingError, a RuntimeError).
-_UNREADABLE = (OSError, ValueError, KeyError, RuntimeError, McapError, struct.error)
+UNREADABLE = (OSError, ValueError, KeyError, RuntimeError, McapError, struct.error)
 
 #: How a recording keeps an output whose topic is read from it: as given, or drawn again.
 _KEPT = ("stored", "rebuilt")
@@ -155,7 +155,7 @@ def _read_metadata(path: str, mtime_ns: int, size: int) -> Tuple[dict, frozenset
             for record in reader.iter_metadata():
                 if record.name in (_TRANSPORTS, _ENDPOINTS):
                     docs[record.name] = json.loads(record.metadata.get("json") or "{}")
-    except _UNREADABLE:
+    except UNREADABLE:
         # Unfinished or unreadable, it lists nothing here: the topics the live bag left out to
         # it are still planned from recording.config, and their tables fail by name where the
         # recording is read (decode_recording).
@@ -286,7 +286,7 @@ def decode_recording(bag_dir: str, handlers: Iterable[Handler],
                         handler.message(m.topic, msg, m.type, to_bag(m.log_time))
                     except Exception as exc:  # noqa: BLE001
                         fail(handler, f"{type(exc).__name__}: {exc}")
-    except _UNREADABLE as exc:      # the recording, or its bridge record, cannot be read
+    except UNREADABLE as exc:      # the recording, or its bridge record, cannot be read
         for handler in list(active):
             fail(handler, f"HandlerError: {os.path.basename(path)}: {exc}")
         return report
@@ -356,6 +356,6 @@ def _interpolate(pairs: list, x: float) -> float:
     return y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
-__all__ = ["BagClock", "LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "bridge_topics",
-           "promised_topics",
+__all__ = ["BagClock", "LEFT_TO_LIVE", "RECORDING_CONFIG", "ROQSIM_TOPICS", "UNREADABLE",
+           "bridge_topics", "promised_topics",
            "decode_recording", "left_out", "left_out_note"]

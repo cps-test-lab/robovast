@@ -67,7 +67,8 @@ from .framing import (Channel, McapFormatError, McapTail, Message, has_footer,
 from .ground_truth import GROUND_TRUTH
 from .handlers import HandlerError, Videos
 from .layout import YAML_LOADER, job_links, run_dirs
-from .recording_topics import BagClock, bridge_topics, decode_recording, promised_topics
+from .recording_topics import (UNREADABLE, BagClock, bridge_topics, decode_recording,
+                               promised_topics)
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
 from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
@@ -521,6 +522,10 @@ def _decode_recording_topics(run: Run, bag_dir: str, handlers):
     except HandlerError as exc:
         report = BagReport(bag_dir)
         report.failed = {h: f"HandlerError: {exc}" for h in handlers}
+        return report
+    except UNREADABLE as exc:       # a wall-time live bag maps through the recording's clock
+        report = BagReport(bag_dir)
+        report.failed = {h: f"{type(exc).__name__}: {exc}" for h in handlers}
         return report
     return decode_recording(bag_dir, handlers, clock)
 
