@@ -86,9 +86,13 @@ named jobs' own documents (``job=<tag>``, required) taken from the per-job ones,
 cell's own files (``config_file=<config>:<rel>``) landing on top; ``PUT .../outputs`` takes a
 pod's output tree into the campaign, last writer wins, with what the service owns -- the
 campaign's own store and its ``_config/``, ``_transient/`` and ``_execution/`` -- refused
-per member and named in the reply; and
-``GET``/``PUT /data/staged/{slot}`` move the scratch trees the service stages for a build
-or exec pod. Every stream a pod reads is a plain tar, and an upload may be plain or
+per member and named in the reply, and a member the campaign already holds byte for byte
+not written (``held_files``, ``held_bytes``); ``POST .../outputs`` with
+``{"files": [{"path", "size"}]}`` answers, for each file whose copy is no longer than the
+sender's, the copy's ``size`` and ``sha256``, so a pod sends only what the campaign does not
+hold (:doc:`cluster_execution`, *Pods move bytes as tar streams*); and
+``GET``/``POST``/``PUT /data/staged/{slot}`` do the same for the scratch trees the service
+stages for a build or exec pod. Every stream a pod reads is a plain tar, and an upload may be plain or
 gzipped: the reader detects it. These are **control routes, not writes under** ``/results``, so that space
 keeps having no write verb at all. Streamed both ways, never buffered: a download is
 tarred as it is read and an upload is extracted as it arrives, through a bounded queue,

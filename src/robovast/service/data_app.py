@@ -59,7 +59,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from robovast.client.safe_path import UnsafePathError, check_relative, check_segment, safe_join
-from robovast.service.interface import OutputsIngested, Routes
+from robovast.service.interface import Held, HeldQuery, OutputsIngested, Routes
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,12 @@ SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 _SSE_HEARTBEAT = "event: heartbeat\ndata: {}\n\n"
 _SSE_EOF = "event: eof\ndata: {}\n\n"
+
+
+def _ingested(result) -> OutputsIngested:
+    return OutputsIngested(files=result.files, bytes=result.bytes, refused=result.refused,
+                           resync=result.resync, held_files=result.held_files,
+                           held_bytes=result.held_bytes)
 
 
 class DataPlane:
@@ -218,8 +224,14 @@ class DataPlane:
             # sending the file whole; routine after a restart, not a fault.
             logger.info("outputs for %s: resync %d file(s): %s", campaign_id,
                         len(result.resync), ", ".join(result.resync[:5]))
-        return OutputsIngested(files=result.files, bytes=result.bytes,
-                               refused=result.refused, resync=result.resync)
+        return _ingested(result)
+
+    def campaign_outputs_held(self, campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign holds of *query*'s files; the same refusals as a delivery."""
+        from robovast.service import tar_io  # pylint: disable=import-outside-toplevel
+        campaign_dir = self.campaign_dir(campaign_id)
+        return Held(files=tar_io.held(campaign_dir, [f.model_dump() for f in query.files],
+                                      deny=SERVICE_OWNED))
 
     def staged_tar_stream(self, slot: str, path: str = ""):
         from robovast.execution import campaign_archive  # pylint: disable=import-outside-toplevel
@@ -244,8 +256,13 @@ class DataPlane:
         if result.resync:
             logger.info("staged %s: resync %d file(s): %s", slot,
                         len(result.resync), ", ".join(result.resync[:5]))
-        return OutputsIngested(files=result.files, bytes=result.bytes,
-                               refused=result.refused, resync=result.resync)
+        return _ingested(result)
+
+    def staged_held(self, slot: str, query: HeldQuery) -> Held:
+        """What the staged slot holds of *query*'s files."""
+        from robovast.service import tar_io  # pylint: disable=import-outside-toplevel
+        return Held(files=tar_io.held(self.staged_dir(slot),
+                                      [f.model_dump() for f in query.files]))
 
     def discard_staged(self, slot: str) -> bool:
         """Remove the slot's tree; ``False`` when there was none."""
@@ -471,9 +488,9 @@ class FrameTimes(BaseModel):
 
 
 def data_router(source):
-    """The four data routes plus the archive, over *source*.
+    """The data routes, over *source*.
 
-    *source* is whatever answers the five interface methods -- a :class:`DataPlane` in
+    *source* is whatever answers the data plane's interface methods -- a :class:`DataPlane` in
     the standalone process, the control plane's transport when the routes are mounted
     into ``vast serve``'s one app. Both spell the same paths (``Routes``), so a pod, the
     web UI and the CLI reach them at one address whichever process answers.
@@ -634,6 +651,18 @@ def data_router(source):
         return await _ingest(request,
                              lambda reader: source.ingest_campaign_outputs(campaign_id, reader))
 
+    @router.post(Routes.campaign_outputs("{campaign_id}"), response_model=Held)
+    async def campaign_outputs_held(campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign holds of the files a pod is about to deliver.
+
+        Asked before the ``PUT`` on the same path, so a pod sends only what the campaign
+        does not hold. The data plane reads each copy it answers for, so it runs on a
+        worker under the uploads' limiter: it is the same disk.
+        """
+        return await anyio.to_thread.run_sync(
+            lambda: _guard(lambda: source.campaign_outputs_held(campaign_id, query)),
+            limiter=limiter)
+
     @router.get(Routes.staged("{slot:path}"))
     def download_staged(slot: str, path: str = ""):
         """Stream a staged slot, or *path* within it, as a plain tar."""
@@ -645,6 +674,12 @@ def data_router(source):
     async def upload_staged(slot: str, request: Request) -> OutputsIngested:
         """Take a tar into the staged slot *slot*, creating it."""
         return await _ingest(request, lambda reader: source.ingest_staged(slot, reader))
+
+    @router.post(Routes.staged("{slot:path}"), response_model=Held)
+    async def staged_held(slot: str, query: HeldQuery) -> Held:
+        """What the staged slot holds of the files a pod is about to deliver into it."""
+        return await anyio.to_thread.run_sync(
+            lambda: _guard(lambda: source.staged_held(slot, query)), limiter=limiter)
 
     live_limiter = anyio.CapacityLimiter(LIVE_STREAMS)
 

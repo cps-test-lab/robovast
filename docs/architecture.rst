@@ -698,11 +698,13 @@ over HTTP:
      - what a scenario Job extracts into ``/config``: the campaign's ``_config/`` and
        ``_transient/`` flattened, with only the named ``job`` tags' own documents among the
        per-job ones, plus each cell's own declared files on top
+   * - ``POST /data/campaigns/{id}/outputs``
+     - which of a pod's files the campaign already holds: each copy's size and SHA-256
    * - ``PUT /data/campaigns/{id}/outputs``
-     - a pod's whole ``/out``, delivered once, extracted into the campaign
+     - what the campaign does not hold of a pod's ``/out``, extracted into the campaign
    * - ``GET /data/campaigns/{id}/archive``
      - the whole campaign's records, never its ``.cache/`` table cache
-   * - ``GET``/``PUT /data/staged/{slot}``
+   * - ``GET``/``POST``/``PUT /data/staged/{slot}``
      - the scratch trees a build, exec or auxiliary pod is handed and hands back
    * - ``GET /data/campaigns/{id}/live``
      - a run's tables as it records, as server-sent events -- the one route here that is

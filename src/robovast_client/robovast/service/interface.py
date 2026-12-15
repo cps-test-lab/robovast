@@ -1866,6 +1866,40 @@ class OutputsIngested(BaseModel):
     #: Files whose delivered range did not start where the file ends here; the sender
     #: sends each of them whole next time.
     resync: list[str] = Field(default_factory=list)
+    #: Whole files that arrived and were already held byte for byte, so nothing of them
+    #: was written; and the bytes received of whole members that were not written -- all of
+    #: a held one, the agreeing start of one extended in place.
+    held_files: int = 0
+    held_bytes: int = 0
+
+
+class HeldFile(BaseModel):
+    """A file a sender is about to deliver: its path in the tree and its size."""
+
+    path: str
+    size: int = Field(ge=0)
+
+
+class HeldQuery(BaseModel):
+    """What a sender asks before it delivers: which of these the tree already holds."""
+
+    files: list[HeldFile] = Field(default_factory=list)
+
+
+class HeldCopy(BaseModel):
+    """What the tree holds of one asked-about file: its copy's size and SHA-256."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+class Held(BaseModel):
+    """The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+    no longer than the sender's. A file not named is held by no answer, and is sent
+    whole."""
+
+    files: list[HeldCopy] = Field(default_factory=list)
 
 
 class ImportCampaignRequest(BaseModel):
@@ -3757,6 +3791,17 @@ class RobovastInterface(ABC):
         """
 
     @abstractmethod
+    def campaign_outputs_held(self, campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign already holds of the files a pod is about to deliver.
+
+        For each file of *query* whose copy is a regular file no longer than the sender's,
+        the copy's size and the SHA-256 of its bytes, read from the copy now; the sender
+        sends nothing of a file it holds whole and only the rest of one it holds a prefix
+        of. A file it may not write, and one whose copy could not be read, is left out, so
+        it is sent whole. ``KeyError`` for a campaign that is not here.
+        """
+
+    @abstractmethod
     def staged_tar_stream(self, slot: str, path: str = ""):
         """Yield a staged slot -- or *path* within it -- as a ``tar.gz``.
 
@@ -3767,6 +3812,10 @@ class RobovastInterface(ABC):
     @abstractmethod
     def ingest_staged(self, slot: str, stream) -> OutputsIngested:
         """Extract a tar *stream* into the staged slot *slot*, creating it."""
+
+    @abstractmethod
+    def staged_held(self, slot: str, query: HeldQuery) -> Held:
+        """:meth:`campaign_outputs_held` for the staged slot *slot*."""
 
     @abstractmethod
     def export_tar_stream(self, campaign_id: str, export_id: str):

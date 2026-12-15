@@ -90,6 +90,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from robovast.common.errors import CampaignConfigError, ExecTargetGone
+from robovast.common.execution import DELIVER_SCRIPT
 
 from . import pod_access
 
@@ -117,6 +118,12 @@ AUX_LABEL = "app=robovast-aux"
 
 #: The staged slot every aux pod's workspaces live under, on the service's disk.
 AUX_WORKSPACE_PREFIX = "aux-workspaces"
+
+#: The directory of a pod's slot the service stages the delivery's sender in
+#: (:mod:`robovast.execution.data.deliver`), beside the runners' workspaces: an aux pod's
+#: token reaches its slot and nothing else, so the sender reaches the pod as a file through
+#: the slot, as a scenario pod's reaches it through the campaign's inputs.
+SENDER_DIR = ".robovast-deliver"
 
 #: The container from the sidecar image that moves the workspace in and out of the pod.
 #: Every file operation the runner needs -- the fetch, the delivery, filling an exposed
@@ -759,6 +766,17 @@ class ClusterContainerRunner:
         root = aux_workspace_root(stage_dir, pod_name)
         root.mkdir(parents=True, exist_ok=True)
         self.workspace = tempfile.mkdtemp(prefix="robovast_aux_", dir=root)
+        # The sender of the delivery back, staged as a file in the slot beside the
+        # workspaces; the transfer container fetches it before it delivers.
+        self._sender_dir = root / SENDER_DIR
+        self._sender_dir.mkdir(exist_ok=True)
+        from importlib.resources import files  # pylint: disable=import-outside-toplevel
+        # Through a temp name and a rename: another runner of the pod may be fetching it.
+        staged = tempfile.NamedTemporaryFile(dir=self._sender_dir, delete=False)
+        staged.close()
+        shutil.copy2(str(files("robovast.execution.data").joinpath(DELIVER_SCRIPT)),
+                     staged.name)
+        os.replace(staged.name, self._sender_dir / DELIVER_SCRIPT)
         self._exposed: dict = {}
         #: ``reprovision(spec) -> pod name``: make this spec's container again, for a
         #: :meth:`run` that found the one it was handed gone. Whoever owns the pod's
@@ -928,11 +946,20 @@ class ClusterContainerRunner:
 
         Delivered under its own name (see :func:`pod_access.deliver_command`), so it lands
         in the slot exactly where it was fetched from -- this directory -- and beside any
-        other runner's tree in the same pod. A tar extracts over what is there, so a
-        regenerated file of the same size replaces the stale one.
+        other runner's tree in the same pod. The sender asks the slot what it holds first,
+        so what came back unchanged -- an exposed input, a file the command did not touch --
+        is not sent back, and a regenerated file of the same size still replaces the stale
+        one: it is compared by content, not by size.
+
+        The sender is fetched from the slot first (:data:`SENDER_DIR`), with the same fetch
+        the workspace comes in by.
         """
-        self._transfer(pod_access.deliver_command(self.workspace, self._route,
-                                                  keep_name=True))
+        sender_dir = str(self._sender_dir)
+        fetch = pod_access.fetch_command(self._route, sender_dir,
+                                         f"path={quote(SENDER_DIR, safe='')}")
+        deliver = pod_access.deliver_command(["python3", os.path.join(sender_dir, DELIVER_SCRIPT)],
+                                             self.workspace, self._route, keep_name=True)
+        self._transfer(f"{fetch} && {deliver}")
 
     def _place_exposed(self) -> None:
         """Copy each exposed input from the fetched workspace into its declared mount.

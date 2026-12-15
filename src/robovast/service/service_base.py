@@ -69,7 +69,7 @@ from robovast.execution.control_server import (STOP_RUNS,
 from robovast.service.interface import (ActionResult, BinaryFile, CampaignOrigin, CampaignRef,
                                         CampaignDeletion, CampaignTablesCleared,
                                         DeleteCampaignsRequest, ExportRef, ExportStatus,
-                                        DeleteCampaignsResponse, OutputsIngested,
+                                        DeleteCampaignsResponse, Held, HeldQuery, OutputsIngested,
                                         CampaignSummary, OriginKind, ShareListing,
                                         CreateCampaignRequest, CreateUploadRequest,
                                         CreateWorkspaceRequest, EditFileRequest, FileEntry,
@@ -1353,11 +1353,17 @@ class ServiceBase(RobovastInterface):
     def ingest_campaign_outputs(self, campaign_id: str, stream) -> "OutputsIngested":
         return self._data_plane().ingest_campaign_outputs(campaign_id, stream)
 
+    def campaign_outputs_held(self, campaign_id: str, query: "HeldQuery") -> "Held":
+        return self._data_plane().campaign_outputs_held(campaign_id, query)
+
     def staged_tar_stream(self, slot: str, path: str = ""):
         return self._data_plane().staged_tar_stream(slot, path)
 
     def ingest_staged(self, slot: str, stream) -> "OutputsIngested":
         return self._data_plane().ingest_staged(slot, stream)
+
+    def staged_held(self, slot: str, query: "HeldQuery") -> "Held":
+        return self._data_plane().staged_held(slot, query)
 
     def staged_dir(self, slot: str) -> Path:
         """Where this service stages *slot* for a pod to fetch (see ``DataPlane.staged_dir``)."""

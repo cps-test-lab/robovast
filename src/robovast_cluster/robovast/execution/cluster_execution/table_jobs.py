@@ -66,6 +66,9 @@ from .shrinking_jobs import Item, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
 
+#: The sender a part delivers with, run from the controller image the part builds on.
+DELIVER_MODULE = "robovast.execution.data.deliver"
+
 #: The jobgroup label of a table-building Job.
 TABLES_JOBGROUP = "table-build"
 
@@ -177,7 +180,10 @@ class TablePods:
              f"{WORK_DIR}/{self.campaign_id}", "--part", part.name, "--generation", str(level),
              "--workers", str(workers), "--out", f"{WORK_DIR}/out"]
             + [a for t in (tables or []) for a in ("--table", t)]))
-        deliver = deliver_command(f"{WORK_DIR}/out", f"/campaigns/{self.campaign_id}/outputs")
+        # The build container runs the controller image, which carries robovast and so the
+        # sender of the service that made this Job, whatever release composed the campaign.
+        deliver = deliver_command(["python3", "-m", DELIVER_MODULE], f"{WORK_DIR}/out",
+                                  f"/campaigns/{self.campaign_id}/outputs")
         resources = {"requests": {"cpu": str(cpu), "memory": str(memory),
                                   "ephemeral-storage": str(ephemeral)},
                      "limits": {"cpu": str(cpu), "memory": str(memory)}}
