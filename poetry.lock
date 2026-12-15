@@ -4202,6 +4202,9 @@ click = "^8.1"
 pydantic = "^2.12"
 requests = "^2.31"
 
+[package.extras]
+data = ["robovast-data (>=2.2.0,<3.0.0)"]
+
 [package.source]
 type = "directory"
 url = "src/robovast_client"
@@ -4216,6 +4219,7 @@ files = []
 develop = false
 
 [package.dependencies]
+click = "^8.1"
 duckdb = "^1.5"
 pandas = "^2.2"
 pyarrow = ">=17"
@@ -5725,4 +5729,4 @@ test = ["cmaes", "ipykernel", "lxml-html-clean", "nbclient", "nbconvert", "nbfor
 [metadata]
 lock-version = "2.0"
 python-versions = ">=3.12,<3.14"
-content-hash = "f70df46f85f3e962da7d31b987e1c1b49c8387dfd1340d223ce0885ab0359878"
+content-hash = "906b277ebb133e7ff85de09f0a3c075e7eaa27e16b9649d367cb186dfa83876c"
