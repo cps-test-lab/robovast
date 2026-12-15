@@ -72,10 +72,13 @@ BAG_RUNS_PER_PART = 10
 #: Where the part is staged and written in the pod.
 WORK_DIR = "/work"
 
-#: What a part asks for when a run of it rebuilds a camera: rendering one on a CPU node takes
-#: several cores and more memory than converting stored outputs. A deployment measures its own
-#: with ``roqsim rebuild --format rosbag`` in its simulator image.
-CPU_WITH_CAMERA = 4.0
+#: What a part asks for when a run of it rebuilds a camera: one CPU and more memory than
+#: converting stored outputs. A software renderer draws with as many threads as its CPU limit
+#: allows, and spends most of a larger limit on threads waiting for one another, so one CPU
+#: reserves the least per run; the runs of an export are written in parallel parts, so its wall
+#: time is paced by the CPUs free. A deployment measures its own with
+#: ``roqsim rebuild --format rosbag`` in its simulator image.
+CPU_WITH_CAMERA = 1.0
 MEMORY_WITH_CAMERA = 2 * 1024 ** 3
 #: And when it rebuilds no camera: the stored outputs are converted, nothing is drawn.
 CPU_WITHOUT_CAMERA = 1.0
