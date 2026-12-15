@@ -230,7 +230,8 @@ def simulator_part(record: dict, given_as: Dict[str, str]) -> Dict[str, str]:
     * ``unknown`` -- the recording does not say what the run drew on.
 
     ``robovast.frames.renderer`` says what the rebuild drew on, whichever label: its contexts as
-    the rebuild reported them (backend, device and, for a software renderer, its thread count).
+    the rebuild reported them (backend, device and, where the simulator chose it, a software
+    renderer's thread count).
     """
     gl = record.get("gl") or {}
     same = gl.get("same_device")
