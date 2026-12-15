@@ -249,9 +249,9 @@ def export_campaign(campaign_id: str, tables: list | None = None, format: str = 
             the records can give when omitted. ``runs`` is always written.
         format: ``parquet`` (for pandas or DuckDB) or ``csv``.
         bags: ``none``; ``live``, as recorded; ``mcap``, whole bags, the simulator's part
-            written from its recording; ``sqlite3``, that as sqlite3.
+            rebuilt from its recording; ``sqlite3``, that as sqlite3.
         records: Whether the campaign's records ship too.
-        runs: Only these runs' recordings (``config/run``); refused with ``bags`` ``none``.
+        runs: Only these runs' recordings (``config/run``); needs ``bags``.
 
     Returns:
         ``{campaign_id, export_id, status, path, next_step}`` plus ``url`` when this
