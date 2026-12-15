@@ -75,10 +75,9 @@ WORK_DIR = "/work"
 #: What a part asks for when a run of it rebuilds a camera: one CPU and more memory than
 #: converting stored outputs. A software renderer does not draw faster in proportion to the CPUs
 #: it is given, so one CPU reserves the least per run, and the least of all where the simulator
-#: sizes the renderer's threads from its CPU limit. An export's parts start as room appears, so one
-#: whose parts all start at once ends with its slowest part, later than on more CPUs; only one too
-#: large to start whole ends sooner, as more of its parts run at once. A deployment measures its
-#: own with ``roqsim rebuild --format rosbag`` in its simulator image.
+#: sizes the renderer's threads from its CPU limit. Each part takes longer than on more CPUs, so an
+#: export whose parts all start at once ends later; more parts run at once on the same CPUs. A
+#: deployment measures its own with ``roqsim rebuild --format rosbag`` in its simulator image.
 CPU_WITH_CAMERA = 1.0
 MEMORY_WITH_CAMERA = 2 * 1024 ** 3
 #: And when it rebuilds no camera: the stored outputs are converted, nothing is drawn.
