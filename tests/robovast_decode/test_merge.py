@@ -167,16 +167,19 @@ def test_frames_drawn_elsewhere_or_unknowably_say_so(same, label):
     assert ("robovast.frames.devices" in custom) == (same is False)
 
 
-def test_the_bag_says_what_its_frames_were_drawn_on_whichever_label():
+@pytest.mark.parametrize("same, given_as, label", [
+    (True, "rebuilt", "run"), (True, "on_demand", "as_run_would"),
+    (False, "rebuilt", "rerendered"), (None, "rebuilt", "unknown")])
+def test_the_bag_says_what_its_frames_were_drawn_on_whichever_label(same, given_as, label):
     row = {"backend": "osmesa", "device": "llvmpipe", "software": True, "threads": 1}
-    record = {"gl": {"run": [dict(row, threads=None)], "rebuild": [row], "same_device": True},
+    record = {"gl": {"run": [dict(row, threads=None)], "rebuild": [row], "same_device": same},
               "topics": [{"topic": "/cam/image", "source": "rebuilt", "messages": 1}]}
-    custom = simulator_part(record, {"/cam/image": "rebuilt"})
-    assert custom["robovast.frames./cam/image"] == "run"
+    custom = simulator_part(record, {"/cam/image": given_as})
+    assert custom["robovast.frames./cam/image"] == label
     assert json.loads(custom["robovast.frames.renderer"]) == [row]
     # Nothing drawn, nothing to say.
     record["topics"][0]["messages"] = 0
-    assert "robovast.frames.renderer" not in simulator_part(record, {"/cam/image": "rebuilt"})
+    assert "robovast.frames.renderer" not in simulator_part(record, {"/cam/image": given_as})
 
 
 def test_a_merge_never_writes_over_a_bag(tmp_path):
