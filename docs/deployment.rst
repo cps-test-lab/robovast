@@ -353,7 +353,9 @@ cleanup`` keeps the data directories unless ``--delete-data`` asks otherwise. Pl
 
 That volume is a directory on the service pod's node where the cluster provisions nothing
 (rke2, minikube) and a provisioned ``ReadWriteOnce`` claim where it can
-(:ref:`cluster-node-local-storage`). Either way it is **one disk and not a backup**:
+(:ref:`cluster-node-local-storage`). Setup refuses a directory that is not on the node and a
+claim that does not bind, rather than starting on an empty volume somewhere else. Either way it
+is **one disk and not a backup**:
 anything that must survive the machine belongs in an archive (``vast share``, or ``vast
 campaign download``), and keeping the disk itself is the operator's snapshot schedule,
 which RoboVAST neither takes nor manages.
