@@ -223,7 +223,7 @@ def buildkitd_volume(storage_path: str = DEFAULT_BUILDKITD_HOST_PATH,
                 "persistentVolumeClaim": {"claimName": BUILDKITD_NAME}}
     return {"name": _STORE_VOLUME,
             "hostPath": {"path": storage_path or DEFAULT_BUILDKITD_HOST_PATH,
-                         "type": "DirectoryOrCreate"}}
+                         "type": data_paths.host_path_type(storage_path)}}
 
 
 def buildkitd_pvc_manifest(namespace: str, storage_class: str,
@@ -504,9 +504,10 @@ def buildkitd_deployment_manifest(*, namespace: str, storage_path: str = "",
         container["args"] = args
 
     # The store has to be writable by uid 1000 before buildkitd touches it, and nothing else
-    # will make it so. A `DirectoryOrCreate` hostPath is created by the kubelet as root:root
-    # 0755, and `fsGroup` -- the usual answer -- does not apply to hostPath: Kubernetes does
-    # ownership management only for volume types that support it, and that is not one. Without
+    # will make it so. A hostPath directory is created root:root 0755, by the kubelet for a
+    # default path and by setup's node check for any other (`storage_checks`), and `fsGroup`
+    # -- the usual answer -- does not apply to hostPath: Kubernetes does ownership management
+    # only for volume types that support it, and that is not one. Without
     # this the daemon dies at startup with "open .../buildkitd.lock: permission denied", which
     # reads like a bug in the image rather than a property of the mount.
     #

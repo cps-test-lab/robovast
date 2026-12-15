@@ -515,6 +515,26 @@ def test_a_malformed_disk_reserve_fails_the_deploy_not_the_pod(monkeypatch):
         sd.service_manifests(namespace="default", image="x")
 
 
+def test_the_exec_container_cap_is_carried_and_checked_at_deploy(monkeypatch):
+    """Stated even when unset, so deleting the .env line resets the pod; a value the service
+    would refuse fails the deploy on the operator's machine instead."""
+    from robovast.service.container_exec import USER_POOL_MAX_ENV
+
+    def _env():
+        return {e["name"]: e["value"] for e in
+                _pod_spec(sd.service_manifests(namespace="default", image="x"))
+                ["containers"][0]["env"]}
+
+    monkeypatch.delenv(USER_POOL_MAX_ENV, raising=False)
+    assert _env()[USER_POOL_MAX_ENV] == ""
+    monkeypatch.setenv(USER_POOL_MAX_ENV, "10")
+    assert _env()[USER_POOL_MAX_ENV] == "10"
+    for raw in ("0", "²"):
+        monkeypatch.setenv(USER_POOL_MAX_ENV, raw)
+        with pytest.raises(ValueError, match=USER_POOL_MAX_ENV):
+            sd.service_manifests(namespace="default", image="x")
+
+
 def test_the_pod_carries_the_setup_hosts_timezone(monkeypatch):
     # Campaign ids are minted from datetime.now() in this pod, so without TZ every
     # campaign directory is named in UTC (see _host_timezone).

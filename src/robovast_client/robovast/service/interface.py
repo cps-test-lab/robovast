@@ -275,7 +275,10 @@ class ExecRequest(BaseModel):
     #: Omitted always means the bare image; a config is never inferred, not even when
     #: the project has exactly one.
     config_name: str = ""
-    keep_alive: bool = False         # hold the one container open for follow-up calls
+    #: Hold the container open for follow-up calls: the one container of this call's
+    #: source, which only a call naming the same source reaches. Without it the command
+    #: runs in a container of its own and leaves the source's held one alone.
+    keep_alive: bool = False
     #: Which container to run in: ``scenario`` (the default -- where the scenario runs,
     #: and the only container a campaign without a simulator has), ``simulation``,
     #: ``sut``, or an ad-hoc container's name. The names are the same ones a scenario's
@@ -300,10 +303,10 @@ class ExecRequest(BaseModel):
 
 
 class ExecContainerState(BaseModel):
-    """State of the single exec container, as of one call.
+    """State of one exec container, as of one call.
 
     Also embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can
-    attribute the shortfall to its own held container instead of guessing.
+    attribute the shortfall to held containers instead of guessing.
     """
 
     kept: bool = False               # container left running for follow-up calls
@@ -1462,15 +1465,14 @@ class ResourceUsage(BaseModel):
     #: and the meters are one measurement; the same sentence is what a refused call carries.
     #: Names amounts, **never a node or a path**.
     storage_refusal: Optional[str] = None
-    #: The held container-exec container, when one exists. A diagnostic container can
-    #: hold a ROS stack's worth of memory, and a caller told only "the cluster is full"
-    #: has no way to discover that its own container is the reason.
-    exec_container: Optional[ExecContainerState] = None
+    #: The containers ``exec_in_container`` holds for its callers, one per source, keyed by
+    #: slot. A diagnostic container can hold a ROS stack's worth of memory, and a caller
+    #: told only "the cluster is full" has no way to discover that held ones are the reason.
+    exec_containers: dict[str, ExecContainerState] = Field(default_factory=dict)
     #: The service's *query* containers, held for read-only introspection (see
-    #: ``ExecRequest.query``), keyed by slot. Reported for the same reason as the one
-    #: above and never folded into it: they are not the caller's, they are reaped on their
-    #: own schedule, and a service holding three of them while reporting one would read as
-    #: having capacity it does not have.
+    #: ``ExecRequest.query``), keyed by slot. Reported for the same reason as the ones
+    #: above and never folded into them: they are no caller's and are reaped on their own
+    #: schedule.
     query_containers: dict[str, ExecContainerState] = Field(default_factory=dict)
 
 
@@ -1833,6 +1835,40 @@ class OutputsIngested(BaseModel):
     #: Files whose delivered range did not start where the file ends here; the sender
     #: sends each of them whole next time.
     resync: list[str] = Field(default_factory=list)
+    #: Whole files that arrived and were already held byte for byte, so nothing of them
+    #: was written; and the bytes received of whole members that were not written -- all of
+    #: a held one, the agreeing start of one extended in place.
+    held_files: int = 0
+    held_bytes: int = 0
+
+
+class HeldFile(BaseModel):
+    """A file a sender is about to deliver: its path in the tree and its size."""
+
+    path: str
+    size: int = Field(ge=0)
+
+
+class HeldQuery(BaseModel):
+    """What a sender asks before it delivers: which of these the tree already holds."""
+
+    files: list[HeldFile] = Field(default_factory=list)
+
+
+class HeldCopy(BaseModel):
+    """What the tree holds of one asked-about file: its copy's size and SHA-256."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+class Held(BaseModel):
+    """The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+    no longer than the sender's. A file not named is held by no answer, and is sent
+    whole."""
+
+    files: list[HeldCopy] = Field(default_factory=list)
 
 
 class ImportCampaignRequest(BaseModel):
@@ -3724,6 +3760,17 @@ class RobovastInterface(ABC):
         """
 
     @abstractmethod
+    def campaign_outputs_held(self, campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign already holds of the files a pod is about to deliver.
+
+        For each file of *query* whose copy is a regular file no longer than the sender's,
+        the copy's size and the SHA-256 of its bytes, read from the copy now; the sender
+        sends nothing of a file it holds whole and only the rest of one it holds a prefix
+        of. A file it may not write, and one whose copy could not be read, is left out, so
+        it is sent whole. ``KeyError`` for a campaign that is not here.
+        """
+
+    @abstractmethod
     def staged_tar_stream(self, slot: str, path: str = ""):
         """Yield a staged slot -- or *path* within it -- as a ``tar.gz``.
 
@@ -3734,6 +3781,10 @@ class RobovastInterface(ABC):
     @abstractmethod
     def ingest_staged(self, slot: str, stream) -> OutputsIngested:
         """Extract a tar *stream* into the staged slot *slot*, creating it."""
+
+    @abstractmethod
+    def staged_held(self, slot: str, query: HeldQuery) -> Held:
+        """:meth:`campaign_outputs_held` for the staged slot *slot*."""
 
     @abstractmethod
     def export_tar_stream(self, campaign_id: str, export_id: str):
@@ -3895,18 +3946,24 @@ class RobovastInterface(ABC):
         question against a copy, at no cost to the campaign. Reach for the live job when a fault
         does not reproduce here, which is itself the finding.
 
-        At most one exec container exists at a time (see :class:`ExecContainerState`);
-        ``keep_alive=False`` also stops a held one. Raises ``ValueError`` when the
-        request names no source, names both, names an unknown ``config_name``, or asks
-        for an empty command with no config staged.
+        ``keep_alive`` holds one container per source -- the workspace, campaign or image
+        family the request names -- and only a call naming that source reaches it;
+        ``keep_alive=False`` runs in a container of its own and leaves the held one alone.
+        Raises ``ValueError`` when the request names no source, names more than one, names
+        an unknown ``config_name``, or asks for an empty command with no config staged, and
+        :class:`~robovast.common.errors.ExecContainersFull` when callers already have as
+        many exec containers as the service allows.
         """
 
     @abstractmethod
-    def stop_exec_container(self) -> ExecStopResult:
-        """Stop the held exec container, if there is one.
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = "") -> ExecStopResult:
+        """Stop the exec container held for one source, if there is one.
 
-        Idempotent: with nothing held this reports ``stopped=False`` rather than
-        failing. Never touches a campaign's container.
+        Exactly one of *workspace_id*, *campaign_id* or *image_family* names it, as the
+        :class:`ExecRequest` that held it did; ``ValueError`` otherwise. Containers held for
+        other sources are not touched. Idempotent: with nothing held this reports
+        ``stopped=False`` rather than failing. Never touches a campaign's container.
         """
 
     @abstractmethod

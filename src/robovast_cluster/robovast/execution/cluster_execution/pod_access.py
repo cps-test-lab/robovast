@@ -31,13 +31,13 @@ such pod needs to agree on with the service:
   spec would be readable in every one of them; a slot's token is a pod-lifetime value
   in the pod's own env, scoped to a scratch tree that is deleted with it;
 * **the two shell forms** a container uses: ``curl | tar`` to land a stream on a mount,
-  ``tar | curl`` to deliver one. Both stream; neither touches the pod's disk twice;
+  and a delivery of what the data plane does not already hold, piped into ``curl``. Both
+  stream; neither touches the pod's disk twice;
 * **the retry schedule** both follow, which outlasts a service being upgraded.
 
 A pod carries nothing else that reaches a campaign.
 """
 
-import os
 import shlex
 
 #: Environment the pod reads its access from.
@@ -221,24 +221,39 @@ def fetch_command(route: str, dest: str, query: str = "", *,
             .replace("@@BACKOFF_S@@", str(int(backoff_s))))
 
 
-def deliver_command(src: str, route: str, exclude: "tuple[str, ...]" = (),
-                    *, keep_name: bool = False) -> str:
-    """Shell that streams *src* as a plain tar into ``PUT $ROBOVAST_DATA_URL<route>``.
+def deliver_command(sender: "list[str]", src: str, route: str, *, keep_name: bool = False) -> str:
+    """Shell that delivers what the data plane does not hold of *src* to
+    ``PUT $ROBOVAST_DATA_URL<route>``.
 
-    ``tar`` writes to the pipe and ``curl -T -`` reads it as a chunked body: the tree is
-    never written a second time on the pod. Re-run for a retry, because a streamed body
-    cannot be replayed; the caller decides how often.
+    *sender* is the command that starts :mod:`robovast.execution.data.deliver` in the pod:
+    ``python3 <file>`` where the pod receives it as a file -- with a scenario pod's inputs,
+    in an aux pod's slot -- and ``python3 -m robovast.execution.data.deliver`` on an image
+    that has robovast installed. It asks the route which of the tree's files the target
+    already holds, and writes a tar of the rest -- every directory and symlink, the missing tail of a file
+    held in part, every other file whole -- which ``curl -T -`` reads as a chunked body.
+    Nothing is written a second time on the pod. Re-run for a retry, because a streamed
+    body cannot be replayed; the caller decides how often. A check that cannot be made
+    sends every file whole and says so on stderr.
+
+    The data plane's answer goes back into the sender (``--check-reply``), last in the
+    pipe, with the sender's own status beside it in a file: the delivery fails, in a shell
+    with ``pipefail`` or without it, when the sender did not send all it planned -- a file
+    that vanished, shrank, was replaced or could not be read, which it leaves out or pads so
+    the tar stays one the data plane reads, never a 4xx -- when the answer names a resync -- a
+    range the data plane did not take, because its copy moved since the check -- or when
+    there was no answer at all. The caller's next attempt checks again. The pipe runs in a
+    subshell of its own, which removes the status file and exits with the pipe's status.
 
     The plain form lands *src*'s contents at the slot's root. With *keep_name* the
     members start with *src*'s own basename, so the tree lands under that name inside
     the slot: what several trees delivered to one slot need to stay apart, when one pod
     -- and so one token, scoped to one slot -- serves them all.
     """
-    excludes = "".join(f" --exclude={shlex.quote(pattern)}" for pattern in exclude)
     url = f"${DATA_URL_ENV}{route}"
-    if keep_name:
-        parent, name = os.path.split(os.path.normpath(src))
-        tar = f'tar -C {shlex.quote(parent or "/")}{excludes} -cf - {shlex.quote(name)}'
-    else:
-        tar = f'tar -C {shlex.quote(src)}{excludes} -cf - .'
-    return f'{tar} | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"'
+    start = " ".join(shlex.quote(a) for a in sender)
+    args = [shlex.quote(src), shlex.quote(route)] + (["--keep-name"] if keep_name else [])
+    return (f'( status=$(mktemp) || exit 1; '
+            f'{start} {" ".join(args)} --status "$status"'
+            f' | {_CURL} -X PUT -T - -H "Content-Type: application/x-tar" "{url}"'
+            f' | {start} --check-reply --status "$status"; '
+            f'rc=$?; rm -f "$status"; exit "$rc" )')

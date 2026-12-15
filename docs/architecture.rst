@@ -553,11 +553,18 @@ of that output.
 job's container or pod. To inspect a live stack, the caller starts that stack in its own exec
 container.
 
-**One container, so there is no state to manage.** At most one exists at a time, under a
-fixed name (``robovast-exec``). That removes
-session ids, a listing operation, and the leak class: a stray container is found and reaped
-by name at service start. Its cost is reported instead of hidden — ``ResourceUsage`` carries
-``exec_container``, so a cluster with no room can be attributed to the caller's own container.
+**One container per source, so there is no session to manage.** A held container belongs to
+the source the exec names -- a workspace, a campaign or an image family -- and is addressed by
+naming that source again, so no other caller's exec or stop reaches it. The source is the key,
+not the credential: every caller presents the same shared token, a principal's name is
+self-declared and may be absent, while a source is named on every call and is what access
+already turns on. A one-shot runs in a container of its own and touches no held one. Held
+and one-shot containers together are capped (``ROBOVAST_EXEC_CONTAINERS_MAX``, read by
+``user_pool_max`` in ``robovast.service.container_exec``), and a call beyond it is refused with
+``ExecContainersFull`` rather than taking anyone's container. Every exec container carries one
+label, so strays are found and reaped by it at service start. Their cost is reported instead
+of hidden — ``ResourceUsage`` carries ``exec_containers``, so a cluster with no room can be
+attributed to held containers.
 
 Two clocks bound it, and keeping them apart is load-bearing: an **idle** reap that runs
 only while nothing the tool started is alive (otherwise a running scenario would be killed
@@ -691,11 +698,13 @@ over HTTP:
      - what a scenario Job extracts into ``/config``: the campaign's ``_config/`` and
        ``_transient/`` flattened, with only the named ``job`` tags' own documents among the
        per-job ones, plus each cell's own declared files on top
+   * - ``POST /data/campaigns/{id}/outputs``
+     - which of a pod's files the campaign already holds: each copy's size and SHA-256
    * - ``PUT /data/campaigns/{id}/outputs``
-     - a pod's whole ``/out``, delivered once, extracted into the campaign
+     - what the campaign does not hold of a pod's ``/out``, extracted into the campaign
    * - ``GET /data/campaigns/{id}/archive``
      - the whole campaign's records, never its ``.cache/`` table cache
-   * - ``GET``/``PUT /data/staged/{slot}``
+   * - ``GET``/``POST``/``PUT /data/staged/{slot}``
      - the scratch trees a build, exec or auxiliary pod is handed and hands back
    * - ``GET /data/campaigns/{id}/live``
      - a run's tables as it records, as server-sent events -- the one route here that is

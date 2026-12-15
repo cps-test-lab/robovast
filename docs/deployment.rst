@@ -353,7 +353,9 @@ cleanup`` keeps the data directories unless ``--delete-data`` asks otherwise. Pl
 
 That volume is a directory on the service pod's node where the cluster provisions nothing
 (rke2, minikube) and a provisioned ``ReadWriteOnce`` claim where it can
-(:ref:`cluster-node-local-storage`). Either way it is **one disk and not a backup**:
+(:ref:`cluster-node-local-storage`). Setup refuses a directory that is not on the node and a
+claim that does not bind, rather than starting on an empty volume somewhere else. Either way it
+is **one disk and not a backup**:
 anything that must survive the machine belongs in an archive (``vast share``, or ``vast
 campaign download``), and keeping the disk itself is the operator's snapshot schedule,
 which RoboVAST neither takes nor manages.
@@ -463,6 +465,24 @@ and carried the same way:
 .. code-block:: bash
 
    ROBOVAST_TABLE_PART_RUNS=100   # runs a table-building part starts with; halved on OOM
+
+.. _bounding-exec-containers:
+
+Bounding exec containers
+------------------------
+
+The containers callers start with ``exec_in_container`` -- one held per source and one per
+running one-shot -- run on the node reserve the service keeps for its own short-lived work, and
+a held one can carry a whole stack's memory. How many callers may have at once is read and
+carried the same way as the query bounds:
+
+.. code-block:: bash
+
+   ROBOVAST_EXEC_CONTAINERS_MAX=6   # held and one-shot exec containers together
+
+Unset, the cap is 6. An exec that would start one beyond it is refused with
+``ExecContainersFull`` rather than taking anyone's container. The value must be a positive
+integer; anything else is an error naming the variable, not a fallback.
 
 Checking a deployment
 ---------------------

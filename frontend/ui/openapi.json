@@ -1318,7 +1318,7 @@
         "type": "object"
       },
       "ExecContainerState": {
-        "description": "State of the single exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to its own held container instead of guessing.",
+        "description": "State of one exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to held containers instead of guessing.",
         "properties": {
           "config": {
             "default": "",
@@ -1745,6 +1745,84 @@
           "level"
         ],
         "title": "HealthFinding",
+        "type": "object"
+      },
+      "Held": {
+        "description": "The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file\nno longer than the sender's. A file not named is held by no answer, and is sent\nwhole.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldCopy"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "Held",
+        "type": "object"
+      },
+      "HeldCopy": {
+        "description": "What the tree holds of one asked-about file: its copy's size and SHA-256.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "size"
+        ],
+        "title": "HeldCopy",
+        "type": "object"
+      },
+      "HeldFile": {
+        "description": "A file a sender is about to deliver: its path in the tree and its size.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0.0,
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size"
+        ],
+        "title": "HeldFile",
+        "type": "object"
+      },
+      "HeldQuery": {
+        "description": "What a sender asks before it delivers: which of these the tree already holds.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldFile"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "HeldQuery",
         "type": "object"
       },
       "ImageBuildError": {
@@ -2716,6 +2794,16 @@
             "title": "Files",
             "type": "integer"
           },
+          "held_bytes": {
+            "default": 0,
+            "title": "Held Bytes",
+            "type": "integer"
+          },
+          "held_files": {
+            "default": 0,
+            "title": "Held Files",
+            "type": "integer"
+          },
           "refused": {
             "items": {
               "type": "string"
@@ -2734,6 +2822,8 @@
         "required": [
           "bytes",
           "files",
+          "held_bytes",
+          "held_files",
           "refused",
           "resync"
         ],
@@ -3059,15 +3149,12 @@
             ],
             "title": "Disk Unavailable"
           },
-          "exec_container": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ExecContainerState"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "exec_containers": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ExecContainerState"
+            },
+            "title": "Exec Containers",
+            "type": "object"
           },
           "jobs_pending": {
             "default": 0,
@@ -3162,7 +3249,7 @@
           "disk",
           "disk_node",
           "disk_unavailable",
-          "exec_container",
+          "exec_containers",
           "jobs_pending",
           "jobs_running",
           "memory_capacity_bytes",
@@ -9321,6 +9408,57 @@
       }
     },
     "/data/campaigns/{campaign_id}/outputs": {
+      "post": {
+        "description": "What the campaign holds of the files a pod is about to deliver.\n\nAsked before the ``PUT`` on the same path, so a pod sends only what the campaign\ndoes not hold. The data plane reads each copy it answers for, so it runs on a\nworker under the uploads' limiter: it is the same disk.",
+        "operationId": "campaign_outputs_held_data_campaigns__campaign_id__outputs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "campaign_id",
+            "required": true,
+            "schema": {
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Campaign Outputs Held",
+        "tags": [
+          "data"
+        ]
+      },
       "put": {
         "description": "Take a tar of run outputs into the campaign. Streamed, never buffered.\n\nA campaign that is not here is a 404, reached before any member is written: the\nsource resolves the directory before it reads the stream.",
         "operationId": "upload_campaign_outputs_data_campaigns__campaign_id__outputs_put",
@@ -9507,6 +9645,57 @@
           "data"
         ]
       },
+      "post": {
+        "description": "What the staged slot holds of the files a pod is about to deliver into it.",
+        "operationId": "staged_held_data_staged__slot__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "title": "Slot",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Staged Held",
+        "tags": [
+          "data"
+        ]
+      },
       "put": {
         "description": "Take a tar into the staged slot *slot*, creating it.",
         "operationId": "upload_staged_data_staged__slot__put",
@@ -9551,7 +9740,40 @@
     },
     "/exec": {
       "delete": {
+        "description": "Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.",
         "operationId": "stop_exec_container_exec_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "workspace_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "campaign_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "image_family",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Image Family",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9562,6 +9784,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Stop Exec Container",

@@ -1371,6 +1371,10 @@ DEFINITIONS_SCRIPT = "dump_message_definitions.py"
 #: line files and bags while the run runs (:mod:`robovast.execution.data.file_agent`).
 FILE_AGENT_SCRIPT = "file_agent.py"
 
+#: The script every delivery a pod makes runs: it asks the data plane what the target holds
+#: and writes a tar of the rest (:mod:`robovast.execution.data.deliver`).
+DELIVER_SCRIPT = "deliver.py"
+
 #: The rosbag2 storage preset both recorders of a run are started with: ``noChunking``, so
 #: each message reaches the bag file as it is written and a bag is readable while it records.
 #: Shipped in ``_transient/`` with the scripts above and mounted at ``/config``.
@@ -1827,6 +1831,11 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
     agent_src = str(files('robovast.execution.data').joinpath(FILE_AGENT_SCRIPT))
     shutil.copy2(agent_src, os.path.join(campaign_transient_dir, FILE_AGENT_SCRIPT))
 
+    # The sender of a scenario pod's delivery (see its module docstring): mounted at
+    # /config like the agent, from where the pod's uploader runs it.
+    deliver_src = str(files('robovast.execution.data').joinpath(DELIVER_SCRIPT))
+    shutil.copy2(deliver_src, os.path.join(campaign_transient_dir, DELIVER_SCRIPT))
+
     # The definitions writer the scenario container runs at the end of a run, beside each bag
     # (see its module docstring): mounted at /config like the monitor.
     definitions_src = str(files('robovast.execution.data').joinpath(DEFINITIONS_SCRIPT))
@@ -2203,6 +2212,7 @@ JOB_LINKS_MANIFEST = "job_links.yaml"
 RESERVED_CONFIG_MOUNT_NAMES = frozenset({
     "entrypoint.sh", "secondary_entrypoint.sh",
     "collect_sysinfo.py", "monitor_resources.py", DEFINITIONS_SCRIPT, FILE_AGENT_SCRIPT,
+    DELIVER_SCRIPT,
     MCAP_STORAGE_CONFIG,
     "configurations.yaml", JOB_LINKS_MANIFEST,
     "scenario.config", "scenario.params.yaml",
