@@ -189,7 +189,7 @@ def test_a_pod_stuck_behind_an_oom_killed_init_step_fails_the_work_and_is_delete
     assert {lv for _, lv, _ in cluster.created} == {0}
 
 
-def test_with_on_failed_a_failed_or_floor_killed_job_fails_its_own_units_and_the_rest_go_on():
+def test_with_on_failed_a_failed_or_floor_killed_job_fails_its_units_the_rest_go_on():
     # Units that stand alone: a Job that failed, and one killed at the floor, are told to the
     # caller with their units, nothing is shrunk or taken back, and every other Job delivers.
     cluster = _Cluster(lambda units, level: "failed" if 2 in units else

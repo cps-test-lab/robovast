@@ -47,6 +47,18 @@ from roqsim_ros_messages.export import run_export
 
 HERE = Path(__file__).resolve().parent / "bridge_run"
 
+
+class _Dumper(yaml.SafeDumper):  # pylint: disable=too-many-ancestors
+    """Indents a list inside a mapping, as the repository's YAML linter wants it."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+
+def dump(doc, sort_keys: bool = False) -> str:
+    """*doc* as YAML in the repository's style."""
+    return yaml.dump(doc, Dumper=_Dumper, sort_keys=sort_keys)
+
 SCENE = """
 <mujoco>
   <option timestep="0.01"/>
@@ -173,7 +185,7 @@ def derive_bag(src: Path, dst: Path, topics, start=None, stop=None, to_log=None)
     info["message_count"] = sum(counts.values())
     info["relative_file_paths"] = [name]
     info["files"] = [{"path": name, **span, "message_count": info["message_count"]}]
-    (dst / "metadata.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+    (dst / "metadata.yaml").write_text(dump(doc))
 
 
 def derived_bags() -> None:
@@ -221,7 +233,7 @@ def rebuilt_run() -> None:
     (here / "s.xml").write_text(SCENE_REBUILT)
     world = work / "w.yaml"
     world.write_text(yaml.safe_dump(REBUILT_WORLD_YAML))
-    (here / "w.yaml").write_text(yaml.safe_dump(REBUILT_WORLD_YAML))
+    (here / "w.yaml").write_text(dump(REBUILT_WORLD_YAML, sort_keys=True))
     engine = Engine(load_config(str(world)))
     engine.plugins.append(Wheels({}, name="wheels"))
     engine.plugins.append(Ros2Bridge({"frame_prefix": ""}, name="ros2_bridge"))

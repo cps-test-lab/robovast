@@ -249,7 +249,7 @@ def test_a_part_cut_short_by_a_recording_error_is_no_bag_written(tmp_path):
     assert not (tmp_path / "whole" / "rosbag2").exists()
 
 
-def test_a_campaign_whose_launch_fixed_no_simulator_image_is_refused_naming_bags_live(campaign):
+def test_a_launch_that_fixed_no_simulator_image_is_refused_naming_bags_live(campaign):
     """A campaign launched before its images were pinned cannot have its runs' parts written by
     the simulator that recorded them; the refusal says what the user can export instead."""
     with pytest.raises(RuntimeError, match="no digest") as err:
@@ -263,7 +263,7 @@ def test_a_part_whose_job_fails_fails_only_its_own_runs(campaign, tmp_path, monk
                                                        said):
     """One run a part: the Job of cfg-a/1's part is killed for memory, or fails, while the
     others still run; that run fails naming why, and the other parts' runs are written."""
-    import robovast.execution.cluster_execution.bag_jobs as bag_jobs
+    from robovast.execution.cluster_execution import bag_jobs
     monkeypatch.setattr(bag_jobs, "BAG_RUNS_PER_PART", 1)
     holder = {}
 
@@ -290,7 +290,7 @@ def test_the_request_reads_no_recording_and_the_export_finds_the_span(campaign, 
     """Planning answers the request: it names the runs from their records alone. The span each
     part is cut to, which reads a wall-time run's whole recording for its clock, is found as
     the export runs."""
-    import robovast_decode.build as build
+    from robovast_decode import build
 
     def reads(*_args, **_kwargs):
         raise AssertionError("a recording was read while planning")
@@ -310,6 +310,6 @@ def test_the_sizing_states_no_figure_measured_on_one_deployment():
     documentation of it (AGENTS.md), so the module's prose carries none."""
     import inspect
 
-    import robovast.execution.cluster_execution.bag_jobs as bag_jobs
+    from robovast.execution.cluster_execution import bag_jobs
     figure = re.search(r".*\d+(\.\d+)?\s*(GB|GiB|MB|MiB|CPU s)\b.*", inspect.getsource(bag_jobs))
     assert figure is None, figure.group(0)

@@ -53,18 +53,16 @@ def _tf_cdr(pairs) -> bytes:
     """A tf2_msgs/msg/TFMessage of identity transforms between *pairs*, in CDR."""
     from rosbags.typesys import Stores, get_typestore
     store = get_typestore(Stores.ROS2_JAZZY)
-    Time = store.types["builtin_interfaces/msg/Time"]
-    Header = store.types["std_msgs/msg/Header"]
-    V = store.types["geometry_msgs/msg/Vector3"]
-    Q = store.types["geometry_msgs/msg/Quaternion"]
-    Tr = store.types["geometry_msgs/msg/Transform"]
-    TS = store.types["geometry_msgs/msg/TransformStamped"]
-    TF = store.types["tf2_msgs/msg/TFMessage"]
-    msg = TF(transforms=[TS(header=Header(stamp=Time(sec=1, nanosec=0), frame_id=parent),
-                            child_frame_id=child,
-                            transform=Tr(translation=V(x=0.0, y=0.0, z=0.0),
-                                         rotation=Q(x=0.0, y=0.0, z=0.0, w=1.0)))
-                         for parent, child in pairs])
+    types = store.types
+    stamp = types["builtin_interfaces/msg/Time"](sec=1, nanosec=0)
+    identity = types["geometry_msgs/msg/Transform"](
+        translation=types["geometry_msgs/msg/Vector3"](x=0.0, y=0.0, z=0.0),
+        rotation=types["geometry_msgs/msg/Quaternion"](x=0.0, y=0.0, z=0.0, w=1.0))
+    msg = types["tf2_msgs/msg/TFMessage"](transforms=[
+        types["geometry_msgs/msg/TransformStamped"](
+            header=types["std_msgs/msg/Header"](stamp=stamp, frame_id=parent),
+            child_frame_id=child, transform=identity)
+        for parent, child in pairs])
     return bytes(store.serialize_cdr(msg, "tf2_msgs/msg/TFMessage"))
 
 

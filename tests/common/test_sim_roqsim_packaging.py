@@ -253,7 +253,6 @@ def test_roqsim_writes_a_runs_bag_from_its_recording_in_the_campaigns_image():
 
 
 def test_a_backend_that_cannot_write_a_bag_says_none():
-    from robovast.common.simulators import SimulatorBackend
     assert SimulatorBackend().rebuild_bag(None, {}, state="s", out="o", topics=[]) is None
 
 

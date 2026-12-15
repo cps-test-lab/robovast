@@ -102,7 +102,6 @@ def test_without_the_converter_each_table_fails_by_name(tmp_path, monkeypatch):
 
 
 def test_a_topic_the_live_bag_left_out_is_named_with_how_to_get_it(tmp_path):
-    import yaml
     from robovast.common.execution import RECORDING_CONFIG_FILE
     from robovast_decode.recording_topics import RECORDING_CONFIG, left_out, left_out_note
     assert RECORDING_CONFIG == RECORDING_CONFIG_FILE
@@ -117,7 +116,7 @@ def test_a_topic_the_live_bag_left_out_is_named_with_how_to_get_it(tmp_path):
     assert left_out_note(str(tmp_path), "goal-1", "goal-1/0", "/other", {}) is None
 
 
-def test_a_stored_topic_the_campaign_configures_a_handler_for_is_read_from_the_recording(
+def test_a_stored_topic_a_handler_is_configured_for_is_read_from_the_recording(
         tmp_path, needs_converter):
     """``rosbags_to_csv`` naming ``/odom``, which the live bag left out: the table is the
     recording's, not an empty claim of the live bag's."""
@@ -164,7 +163,8 @@ def test_on_a_bag_recorded_on_wall_time_the_rows_are_on_its_clock(tmp_path, need
     assert rows and all(start - 10**6 <= r["timestamp"] <= stop + 10**6 for r in rows)
     stamps = [r["timestamp"] for r in rows]
     assert stamps == sorted(stamps)
-    other = lambda rs: [{k: v for k, v in r.items() if k != "timestamp"} for r in rs]
+    def other(rs):
+        return [{k: v for k, v in r.items() if k != "timestamp"} for r in rs]
     assert other(rows) == other(_rows(full, "rosbag2_odom"))
 
 
@@ -174,14 +174,14 @@ def _with_map(bag: Path) -> None:
     from mcap.writer import Writer
     from rosbags.typesys import Stores, get_typestore
     store = get_typestore(Stores.ROS2_JAZZY)
-    T = store.types
-    msg = T["tf2_msgs/msg/TFMessage"](transforms=[T["geometry_msgs/msg/TransformStamped"](
-        header=T["std_msgs/msg/Header"](stamp=T["builtin_interfaces/msg/Time"](sec=0, nanosec=0),
+    types = store.types
+    msg = types["tf2_msgs/msg/TFMessage"](transforms=[types["geometry_msgs/msg/TransformStamped"](
+        header=types["std_msgs/msg/Header"](stamp=types["builtin_interfaces/msg/Time"](sec=0, nanosec=0),
                                         frame_id="map"),
         child_frame_id="odom",
-        transform=T["geometry_msgs/msg/Transform"](
-            translation=T["geometry_msgs/msg/Vector3"](x=1.0, y=2.0, z=0.0),
-            rotation=T["geometry_msgs/msg/Quaternion"](x=0.0, y=0.0, z=0.0, w=1.0)))])
+        transform=types["geometry_msgs/msg/Transform"](
+            translation=types["geometry_msgs/msg/Vector3"](x=1.0, y=2.0, z=0.0),
+            rotation=types["geometry_msgs/msg/Quaternion"](x=0.0, y=0.0, z=0.0, w=1.0)))])
     data = bytes(store.serialize_cdr(msg, "tf2_msgs/msg/TFMessage"))
     info_path = bag / "metadata.yaml"
     doc = yaml.safe_load(info_path.read_text())
@@ -211,7 +211,8 @@ def test_poses_from_the_live_tf_beside_tables_from_the_recording(tmp_path, needs
         _with_map(campaign / "cfg" / "0" / "rosbag2")
         report = build(str(campaign), tables=["poses", "rosbag2_odom"])
         assert not report.failed, report.failed
-    key = lambda r: (r["frame"], r["stamp"] or 0.0, r["timestamp"])
+    def key(r):
+        return (r["frame"], r["stamp"] or 0.0, r["timestamp"])
     poses = sorted(_rows(live, "poses"), key=key)
     assert poses == sorted(_rows(full, "poses"), key=key)
     assert {r["frame"] for r in poses} >= {"odom", "base_link"}

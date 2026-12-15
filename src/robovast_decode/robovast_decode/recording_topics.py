@@ -185,13 +185,20 @@ def bridge_topics(bag_dir: str) -> Dict[str, str]:
         if bridge.get("backend") != "ros2":
             continue
         for path_, binding in (bridge.get("bindings") or {}).items():
-            topic = binding.get("topic")
-            if (binding.get("direction") != "out" or not topic or binding.get("static")
-                    or topic in LEFT_TO_LIVE or records.get(path_) not in _KEPT
-                    or (records.get(path_) == "stored" and path_ not in outputs)):
-                continue
-            topics.setdefault(topic, _canonical(binding.get("type", "")))
+            if _recorded(binding, records.get(path_), path_ in outputs):
+                topics.setdefault(binding["topic"], _canonical(binding.get("type", "")))
     return topics
+
+
+def _recorded(binding: dict, record, is_output: bool) -> bool:
+    """Whether the recording holds what *binding* published: an outgoing, non-static topic
+    not left to the live bag, kept as *record*, and if ``stored``, one the run outputs."""
+    topic = binding.get("topic")
+    if binding.get("direction") != "out" or not topic or binding.get("static"):
+        return False
+    if topic in LEFT_TO_LIVE or record not in _KEPT:
+        return False
+    return record != "stored" or is_output
 
 
 def decode_recording(bag_dir: str, handlers: Iterable[Handler],

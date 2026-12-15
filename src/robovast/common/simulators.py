@@ -350,7 +350,6 @@ class SimulatorBackend:
         ``None`` -- the default -- is a simulator that cannot.
         """
         del cfg, execution, state, out, topics, start, stop
-        return None
 
     def default_panels(self, cfg, execution: dict) -> list:
         """Run-view panels this backend contributes, as ``{<type>: <props>}`` entries.

@@ -82,7 +82,7 @@ def test_the_rows_do_not_depend_on_how_the_two_publishers_were_interleaved():
 def test_a_row_is_the_lookup_at_the_transforms_own_stamp():
     rows = {r[1]: r for r in _rows(_odometry([1.0]) + _localiser([0.5, 1.5])) if r[0] == "base_link"}
     # map -> odom interpolated to 1.0 s: x = 0.01, yaw = 0.001; odom -> base_link: x = 0.5.
-    frame, stamp, x, y, qz, qw = rows[1.0]
+    _, _, x, _, qz, qw = rows[1.0]
     assert x == pytest.approx(0.01 + 0.5 * math.cos(0.001) - 0.1 * math.sin(0.001))
     assert 2 * math.atan2(qz, qw) == pytest.approx(0.001 + 0.05)
 
@@ -164,7 +164,7 @@ def test_a_localiser_that_stops_does_not_make_every_later_transform_be_tried_aga
     assert len(calls) <= 2 * n + 10
 
 
-def test_a_static_transform_waiting_at_the_head_does_not_keep_the_rest_from_being_dropped():
+def test_a_static_transform_waiting_at_the_head_lets_the_rest_be_dropped():
     """A ``/tf_static`` frame stamped zero, not connected to ``map``, waits with the dynamic ones;
     those the buffer has moved past are dropped all the same."""
     handler = TfPoses(frames="all", require=[])
