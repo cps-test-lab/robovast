@@ -57,7 +57,7 @@ from robovast.results_processing.table_parts import Part, pack_units, write_part
 from .campaign_job import campaign_job_manifest, pin_campaign_job
 from .cluster_execution import _label_safe_campaign
 from .node_admission import JobSizing
-from .pod_access import campaign_pod_env, deliver_command, fetch_command
+from .pod_access import DELIVER_MODULE, campaign_pod_env, deliver_command, fetch_command
 from .shrinking_jobs import Item, ShrinkingFailed, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
@@ -241,7 +241,10 @@ class BagPods:
                 "python3", "-m", "robovast.execution.cluster_execution.bag_jobs", "finish",
                 shlex.quote(sim), shlex.quote(live), shlex.quote(whole), shlex.quote(config),
                 shlex.quote(recording)]))
-        deliver = deliver_command(f"{WORK_DIR}/out", f"/campaigns/{self.campaign_id}/outputs")
+        # The merge container runs the controller image, which carries robovast and so the
+        # sender of the service that made this Job.
+        deliver = deliver_command(["python3", "-m", DELIVER_MODULE], f"{WORK_DIR}/out",
+                                  f"/campaigns/{self.campaign_id}/outputs")
         mount = [{"name": "work", "mountPath": WORK_DIR}]
         resources = {"requests": {"cpu": str(cpu), "memory": str(memory),
                                   "ephemeral-storage": str(ephemeral)},
