@@ -1455,7 +1455,15 @@ export interface paths {
          *     source resolves the directory before it reads the stream.
          */
         put: operations["upload_campaign_outputs_data_campaigns__campaign_id__outputs_put"];
-        post?: never;
+        /**
+         * Campaign Outputs Held
+         * @description What the campaign holds of the files a pod is about to deliver.
+         *
+         *     Asked before the ``PUT`` on the same path, so a pod sends only what the campaign
+         *     does not hold. The data plane reads each copy it answers for, so it runs on a
+         *     worker under the uploads' limiter: it is the same disk.
+         */
+        post: operations["campaign_outputs_held_data_campaigns__campaign_id__outputs_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1504,7 +1512,11 @@ export interface paths {
          * @description Take a tar into the staged slot *slot*, creating it.
          */
         put: operations["upload_staged_data_staged__slot__put"];
-        post?: never;
+        /**
+         * Staged Held
+         * @description What the staged slot holds of the files a pod is about to deliver into it.
+         */
+        post: operations["staged_held_data_staged__slot__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1522,7 +1534,10 @@ export interface paths {
         put?: never;
         /** Exec In Container */
         post: operations["exec_in_container_exec_post"];
-        /** Stop Exec Container */
+        /**
+         * Stop Exec Container
+         * @description Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.
+         */
         delete: operations["stop_exec_container_exec_delete"];
         options?: never;
         head?: never;
@@ -2909,10 +2924,10 @@ export interface components {
         };
         /**
          * ExecContainerState
-         * @description State of the single exec container, as of one call.
+         * @description State of one exec container, as of one call.
          *
          *     Also embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can
-         *     attribute the shortfall to its own held container instead of guessing.
+         *     attribute the shortfall to held containers instead of guessing.
          */
         ExecContainerState: {
             /**
@@ -3216,6 +3231,46 @@ export interface components {
             job_name: string;
             /** Level */
             level: string;
+        };
+        /**
+         * Held
+         * @description The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+         *     no longer than the sender's. A file not named is held by no answer, and is sent
+         *     whole.
+         */
+        Held: {
+            /** Files */
+            files: components["schemas"]["HeldCopy"][];
+        };
+        /**
+         * HeldCopy
+         * @description What the tree holds of one asked-about file: its copy's size and SHA-256.
+         */
+        HeldCopy: {
+            /** Path */
+            path: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldFile
+         * @description A file a sender is about to deliver: its path in the tree and its size.
+         */
+        HeldFile: {
+            /** Path */
+            path: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldQuery
+         * @description What a sender asks before it delivers: which of these the tree already holds.
+         */
+        HeldQuery: {
+            /** Files */
+            files: components["schemas"]["HeldFile"][];
         };
         /**
          * ImageBuildError
@@ -3833,6 +3888,16 @@ export interface components {
              * @default 0
              */
             files: number;
+            /**
+             * Held Bytes
+             * @default 0
+             */
+            held_bytes: number;
+            /**
+             * Held Files
+             * @default 0
+             */
+            held_files: number;
             /** Refused */
             refused: string[];
             /** Resync */
@@ -4082,7 +4147,10 @@ export interface components {
             disk_node: string | null;
             /** Disk Unavailable */
             disk_unavailable: string | null;
-            exec_container: components["schemas"]["ExecContainerState"] | null;
+            /** Exec Containers */
+            exec_containers: {
+                [key: string]: components["schemas"]["ExecContainerState"];
+            };
             /**
              * Jobs Pending
              * @default 0
@@ -7760,6 +7828,41 @@ export interface operations {
             };
         };
     };
+    campaign_outputs_held_data_campaigns__campaign_id__outputs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                campaign_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_campaign_points_data_campaigns__campaign_id__points_get: {
         parameters: {
             query: {
@@ -7871,6 +7974,41 @@ export interface operations {
             };
         };
     };
+    staged_held_data_staged__slot__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slot: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     exec_in_container_exec_post: {
         parameters: {
             query?: never;
@@ -7906,7 +8044,11 @@ export interface operations {
     };
     stop_exec_container_exec_delete: {
         parameters: {
-            query?: never;
+            query?: {
+                workspace_id?: string;
+                campaign_id?: string;
+                image_family?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7920,6 +8062,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExecStopResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

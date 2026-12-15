@@ -37,14 +37,28 @@ not ask for:
 Refused members are named in the result rather than raised on: a pod's output is many
 files, and one it may not write is not a reason to lose the rest.
 
-A regular-file member replaces its file whole, unless it carries the pax header
+A regular-file member carries its file whole, unless it carries the pax header
 :data:`OFFSET_HEADER`: then it holds the bytes ``[offset, offset + size)`` of that file and
 extends it (:func:`_append_range`). That is how a pod ships the growth of a log or a line
 file while it runs, without sending what the tree already has.
+
+A whole member is compared with the file the tree already has as it streams in, before
+anything is written (:func:`_place_whole`): a file held byte for byte is left untouched --
+no write, no change event, no reader disturbed -- a growing file (:func:`grows`) the tree
+holds a prefix of is extended by the rest, and any other difference is written through
+:data:`INCOMING_SUFFIX` and renamed. The same rule serves every sender, one that asked
+first and one that did not.
+
+:func:`held` answers the question a sender asks before it delivers: for each of its files,
+how much of it the tree already holds, as the SHA-256 of the copy here. It reads the copy
+itself and nothing a sender remembers, so what a delivery leaves out is decided by what the
+tree has.
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import logging
 import os
 import queue
@@ -85,6 +99,10 @@ class Extracted:
         #: Campaign-relative paths of offset members whose range did not start where the
         #: file here ends; nothing of them was written, the sender sends each whole.
         self.resync: list[str] = []
+        #: Whole members the tree already held byte for byte, and their bytes: received,
+        #: compared, and not written.
+        self.held_files = 0
+        self.held_bytes = 0
 
 
 def extract_stream(stream, dest_root, *, deny=()) -> Extracted:
@@ -99,12 +117,12 @@ def extract_stream(stream, dest_root, *, deny=()) -> Extracted:
     containers of one pod, each contributing its own files to a shared tree, resolve.
     A member carrying :data:`OFFSET_HEADER` extends its file instead of replacing it:
     appended when the file ends at the offset, skipped when it already holds the whole
-    range, and otherwise left untouched and named in :attr:`Extracted.resync`.
+    range, and otherwise left untouched and named in :attr:`Extracted.resync`. A whole
+    member the tree already holds is compared and not written (:func:`_place_whole`).
     """
     root = Path(dest_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    denied = frozenset(DENY_ALWAYS) | frozenset(d for d in deny or () if not d.endswith("/"))
-    denied_dirs = tuple(d for d in deny or () if d.endswith("/"))
+    denied, denied_dirs = _deny_sets(deny)
     out = Extracted()
     with tarfile.open(fileobj=stream, mode="r|*") as tar:
         for member in tar:
@@ -113,20 +131,8 @@ def extract_stream(stream, dest_root, *, deny=()) -> Extracted:
                 continue
             if rel == "":
                 continue  # the tree itself (``./``)
-            try:
-                check_relative(rel)
-            except UnsafePathError:
-                out.refused.append(member.name)
-                continue
-            target = root / rel
-            parent = target.parent.resolve()
-            if _escapes(root, parent):
-                out.refused.append(member.name)
-                continue
-            # A symlink already in the tree is a second name for a directory.
-            landing = (parent / target.name).relative_to(root).as_posix()
-            if (landing in denied or target.name in denied
-                    or (landing + "/").startswith(denied_dirs)):
+            target = _landing(root, rel, denied, denied_dirs)
+            if target is None:
                 out.refused.append(member.name)
                 continue
             try:
@@ -136,6 +142,108 @@ def extract_stream(stream, dest_root, *, deny=()) -> Extracted:
                 # member only; an error of the disk itself still ends the extraction.
                 out.refused.append(member.name)
     return out
+
+
+def _deny_sets(deny) -> "tuple[frozenset, tuple]":
+    denied = frozenset(DENY_ALWAYS) | frozenset(d for d in deny or () if not d.endswith("/"))
+    return denied, tuple(d for d in deny or () if d.endswith("/"))
+
+
+def _landing(root: Path, rel: str, denied, denied_dirs) -> "Path | None":
+    """Where *rel* lands under *root*, or ``None`` when it may not: a path leaving the
+    tree, through a symlink or by its spelling, or a denied name."""
+    try:
+        check_relative(rel)
+    except UnsafePathError:
+        return None
+    target = root / rel
+    parent = target.parent.resolve()
+    if _escapes(root, parent):
+        return None
+    # A symlink already in the tree is a second name for a directory.
+    landing = (parent / target.name).relative_to(root).as_posix()
+    if (landing in denied or target.name in denied
+            or (landing + "/").startswith(denied_dirs)):
+        return None
+    return target
+
+
+def grows(rel: str) -> bool:
+    """Whether *rel* names a file that grows while a run lasts -- a log, a line file, a
+    bag -- and so is extended in place by the bytes it lacks.
+
+    The file agent's own rule (:func:`robovast.execution.data.file_agent.shipped_as`): those
+    files are read while they grow, as a prefix of what they will be. Every other file is
+    only ever replaced: what it lacks is added to a copy under :data:`INCOMING_SUFFIX`
+    that is renamed into place, so a reader never finds one cut short under its name.
+    """
+    from robovast.execution.data.file_agent import (  # pylint: disable=import-outside-toplevel
+        BYTES, LINES, shipped_as)
+    return shipped_as(rel) in (LINES, BYTES)
+
+
+def held(dest_root, files, *, deny=()) -> "list[dict]":
+    """What the tree under *dest_root* holds of each ``{"path", "size"}`` in *files*.
+
+    One ``{"path", "size", "sha256"}`` per file whose copy here is a regular file no
+    longer than the sender's (*size*): ``size`` is the copy's, and ``sha256`` the digest of
+    its bytes, read from the copy now. The sender compares it with as many of its own
+    bytes, and sends nothing of a file held whole and only the rest of one held in part.
+    Every other path is left out of the answer, and a sender sends a file left out whole:
+    no copy, a longer one, another kind of file, a path a delivery may not write (the same
+    refusals as :func:`extract_stream`), and a copy that could not be read. A failed read
+    is never an answer.
+    """
+    root = Path(dest_root).resolve()
+    denied, denied_dirs = _deny_sets(deny)
+    answer = []
+    for entry in files:
+        rel = _member_rel(entry["path"])
+        size = entry["size"]
+        if not rel:
+            continue
+        target = _landing(root, rel, denied, denied_dirs)
+        if target is None:
+            continue
+        try:
+            digest = _digest(target, size)
+        except OSError as exc:
+            logger.warning("cannot read %s to compare it: %s", target, exc)
+            continue
+        if digest is not None:
+            answer.append({"path": entry["path"], "size": digest[0], "sha256": digest[1]})
+    return answer
+
+
+def _digest(target: Path, size: int) -> "tuple[int, str] | None":
+    """``(length, sha256)`` of the copy at *target*, or ``None`` when a sender of *size*
+    bytes cannot build on it."""
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if not os.path.lexists(target) or os.path.islink(target):
+            return None  # a symlink is another kind of file: the sender sends it whole
+        raise exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        length = st.st_size
+        if length > size:
+            return None
+        hasher = hashlib.sha256()
+        left = length
+        while left:
+            chunk = os.read(fd, min(_CHUNK * 16, left))
+            if not chunk:
+                return None  # cut short while it was read: no answer, not a wrong one
+            hasher.update(chunk)
+            left -= len(chunk)
+    finally:
+        os.close(fd)
+    return length, hasher.hexdigest()
 
 
 def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, rel: str, root: Path,
@@ -159,7 +267,8 @@ def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, rel: str, root: Path,
         if source is None:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        outcome = _append_range(target, source, offset, member.size, member.mode)
+        outcome = _append_range(target, source, offset, member.size, member.mode,
+                                in_place=grows(rel))
         if outcome == _APPENDED:
             out.files += 1
             out.bytes += member.size
@@ -170,9 +279,13 @@ def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, rel: str, root: Path,
         if source is None:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(target, source, member.mode)
-        out.files += 1
-        out.bytes += member.size
+        written = _place_whole(target, source, member.size, member.mode, rel)
+        if written:
+            out.files += 1
+            out.bytes += written
+        else:
+            out.held_files += 1
+        out.held_bytes += member.size - written
     else:
         # Hard links, devices, FIFOs: nothing campaign output has a use for.
         out.refused.append(member.name)
@@ -201,6 +314,8 @@ def _chmod(path: Path, mode: int) -> None:
 
 
 def _replace_with_symlink(target: Path, linkname: str) -> None:
+    if target.is_symlink() and os.readlink(target) == linkname:
+        return  # held: made again, it would be a change to everyone watching the tree
     if target.is_symlink() or target.exists():
         if target.is_dir() and not target.is_symlink():
             # A directory where a link should be is a shape conflict, not a file to
@@ -224,7 +339,8 @@ def _offset_of(member: tarfile.TarInfo) -> "int | None":
     return int(value)
 
 
-def _append_range(target: Path, source, offset: int, size: int, mode: int) -> str:
+def _append_range(target: Path, source, offset: int, size: int, mode: int,
+                  *, in_place: bool = True) -> str:
     """Extend *target* by the range ``[offset, offset + size)`` read from *source*.
 
     Returns :data:`_APPENDED` when the file ended at *offset* (a missing file ends at 0)
@@ -233,9 +349,12 @@ def _append_range(target: Path, source, offset: int, size: int, mode: int) -> st
     overlap, or something other than a regular file at the path -- and nothing was
     written. A directory at the path wins, as it does for a whole file.
 
-    One open in append mode, with the size checked on the open descriptor: a concurrent
-    reader sees the file grow, never a replaced or truncated one. No temp file and rename,
-    which would copy the whole file for every range.
+    *in_place* -- a file that :func:`grows` -- is one open in append mode, with the size
+    checked on the open descriptor under an exclusive lock held until the range is
+    written: a concurrent reader sees the file grow, never a replaced or truncated one, no
+    range copies the whole file, and two senders of one range append it once. Any other
+    file is extended as a copy under :data:`INCOMING_SUFFIX`, renamed into place once the
+    range is in it, so it is never found under its name holding part of the range.
     """
     try:
         st = os.lstat(target)
@@ -248,35 +367,165 @@ def _append_range(target: Path, source, offset: int, size: int, mode: int) -> st
             return _RESYNC  # a symlink or a special file: the whole file replaces it
         if st.st_size >= offset + size:
             return _PRESENT
-        if st.st_size != offset:
-            return _RESYNC
+        if st.st_size != offset and not in_place:
+            return _RESYNC  # in place, the end is judged under the lock: it may be moving
     elif offset != 0:
         return _RESYNC
+    if not in_place:
+        return _extend_copy(target, source, offset, size, mode)
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(target, flags, (mode or 0o644) | 0o600)
     try:
-        if os.fstat(fd).st_size != offset:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        length = os.fstat(fd).st_size
+        if length >= offset + size:
+            return _PRESENT  # another sender appended the range while this one waited
+        if length != offset:
             return _RESYNC  # another writer moved the end between the check and the open
-        remaining = size
-        while remaining > 0:
-            chunk = source.read(min(_CHUNK, remaining))
-            if not chunk:
-                break
-            view = memoryview(chunk)
-            while view:
-                written = os.write(fd, view)
-                view = view[written:]
-            remaining -= len(chunk)
+        _copy_to_fd(source, fd, size)
     finally:
         os.close(fd)
     return _APPENDED
 
 
-def _write_atomic(target: Path, source, mode: int) -> None:
-    """Write *source* to ``target`` through :data:`INCOMING_SUFFIX` and rename into place."""
+def _extend_copy(target: Path, source, offset: int, size: int, mode: int) -> str:
+    """:func:`_append_range` for a file replaced, not grown: the copy's *offset* bytes and
+    the range, under :data:`INCOMING_SUFFIX`, renamed into place."""
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        fd = None
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)  # one sender of the range at a time
+        if fd is not None and os.fstat(fd).st_size != offset:
+            return _RESYNC
+        if fd is None and offset != 0:
+            return _RESYNC
+        head = (fd, offset) if fd is not None else None
+        _write_atomic(target, _Limited(source, size), mode, head=head)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return _APPENDED
+
+
+class _Limited:
+    """At most *size* bytes of *source*."""
+
+    def __init__(self, source, size: int):
+        self._source = source
+        self._left = size
+
+    def read(self, size: int = -1) -> bytes:
+        if self._left <= 0:
+            return b""
+        data = self._source.read(self._left if size < 0 else min(size, self._left))
+        self._left -= len(data)
+        return data
+
+
+def _place_whole(target: Path, source, size: int, mode: int, rel: str) -> int:
+    """Put the whole member *source* of *size* bytes at *target*; return the bytes written.
+
+    Compared with the regular file already there as the member streams in, chunk by
+    chunk, and nothing is written while the two agree:
+
+    * the same bytes: nothing is written (``0``), so the file raises no change event;
+    * a copy that is a prefix of the member, for a file that :func:`grows`: the rest is
+      appended in place, as a range would be, and a reader sees the file grow;
+    * anything else -- a difference, a copy longer than the member, a prefix of a file
+      that does not grow, no regular file at all: the member is written through
+      :data:`INCOMING_SUFFIX` and renamed, its agreeing prefix taken from the copy.
+    """
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        fd = None  # nothing to compare with -- or nothing readable: written whole
+    if fd is None:
+        _write_atomic(target, source, mode)
+        return size
+    try:
+        st = os.fstat(fd)
+        length = st.st_size
+        if not stat.S_ISREG(st.st_mode) or length > size:
+            _write_atomic(target, source, mode)
+            return size
+        agreed = 0
+        pending = b""
+        while agreed < length:
+            chunk = source.read(min(_CHUNK, length - agreed))
+            if not chunk:
+                break  # the stream ended early; tarfile raises on the short member
+            if os.pread(fd, len(chunk), agreed) != chunk:
+                pending = chunk
+                break
+            agreed += len(chunk)
+        if not pending and agreed == size:
+            return 0
+        if (not pending and agreed == length and grows(rel)
+                and _append_rest(target, source, st, size - length)):
+            return size - length
+        _write_atomic(target, source, mode, head=(fd, agreed), pending=pending)
+        return size
+    finally:
+        os.close(fd)
+
+
+def _append_rest(target: Path, source, compared: os.stat_result, size: int) -> bool:
+    """Append *size* bytes of *source* to *target* if it is still the file that was
+    compared (*compared*: same device and inode) and still ends where it did, checked and
+    written under the exclusive lock :func:`_append_range` takes."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return False  # gone, or no longer a file to append to: written whole instead
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (compared.st_dev, compared.st_ino):
+            return False  # replaced since the comparison: what was compared is not this
+        if st.st_size != compared.st_size:
+            return False  # another writer moved the end since the comparison
+        _copy_to_fd(source, fd, size)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _copy_to_fd(source, fd: int, size: int) -> None:
+    remaining = size
+    while remaining > 0:
+        chunk = source.read(min(_CHUNK, remaining))
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        remaining -= len(chunk)
+
+
+def _write_atomic(target: Path, source, mode: int, *, head=None, pending: bytes = b"") -> None:
+    """Write *source* to ``target`` through :data:`INCOMING_SUFFIX` and rename into place.
+
+    *head* is ``(fd, n)``: the member's first *n* bytes, already read from *source* and
+    found equal, are copied from that descriptor; *pending* is what was read after them.
+    """
     incoming = target.with_name(target.name + INCOMING_SUFFIX)
     try:
         with open(incoming, "wb") as fh:
+            if head is not None:
+                fd, n = head
+                copied = 0
+                while copied < n:
+                    chunk = os.pread(fd, min(_CHUNK, n - copied), copied)
+                    if not chunk:
+                        raise OSError(f"{target} shrank while it was compared")
+                    fh.write(chunk)
+                    copied += len(chunk)
+            fh.write(pending)
             while True:
                 chunk = source.read(_CHUNK)
                 if not chunk:

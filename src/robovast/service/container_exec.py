@@ -14,13 +14,12 @@ starting a container and exec'ing in it, via :class:`ExecRunner`.
 Two invariants worth stating, because both were deliberate choices:
 
 - **At most one exec container exists per slot**, named :func:`container_name` of it.
-  There is one :data:`SLOT_USER` container — the caller's, which is what
-  ``exec_in_container`` addresses and the "at most one" rule a caller sees — plus a
-  bounded pool of *query* containers for read-only introspection, which the caller never
-  holds state in. Slots exist because a one-shot exec stops whatever is held: while there
-  was a single container, every read-only ``describe_scenario`` destroyed the one its
-  caller was debugging in. Strays are swept by :data:`POD_LABEL`, since a query slot's
-  key does not survive a restart.
+  A *user* slot belongs to one source (:func:`user_slot`): the workspace, the campaign or
+  the image family an exec names, which is the container ``exec_in_container`` holds and
+  ``stop_container`` stops for that source, and no other caller's call reaches it. Beside
+  them is a bounded pool of *query* containers for read-only introspection, which no caller
+  holds state in, and each one-shot gets a slot of its own for as long as it runs. Strays
+  are swept by :data:`POD_LABEL`, since no slot's key survives a restart.
 - **The command runs through the run's own ``entrypoint.sh``**, never a hand-rolled
   prelude. The environment a scenario sees (the ROS overlay, ``/ws/install``, the
   init block, ``execution.env``, ``PRE_COMMAND``) is defined there and will grow; a
@@ -28,6 +27,7 @@ Two invariants worth stating, because both were deliberate choices:
   the run.
 """
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -35,10 +35,12 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 from typing import Optional, Protocol
 
 from robovast.common.execution import (MCAP_STORAGE_CONFIG, prepare_campaign_configs,
                                        render_entrypoint, scenario_env)
+from robovast.common.errors import ExecContainersFull
 from robovast.service.interface import ExecContainerState, ExecRequest, ExecResult, ExecStopResult
 
 logger = logging.getLogger(__name__)
@@ -72,9 +74,11 @@ IDLE_REAP_S = 60
 #: caller that pokes it every 59 seconds.
 IDLE_WAIT_CAP_S = 300
 
-#: The caller's own container: ``exec_in_container``'s, holding whatever they started or
-#: wrote. There is exactly one.
-SLOT_USER = "user"
+#: Prefix of a *user* slot's key: the container one source holds for
+#: ``exec_in_container``'s follow-up calls, with whatever its caller started or wrote.
+SLOT_USER_PREFIX = "u"
+#: Prefix of a one-shot's slot: a container that lives for one call and is held by nobody.
+SLOT_ONCE_PREFIX = "o"
 #: Prefix of a *query* slot's key. Query slots hold nothing but a warm image — a
 #: read-only introspection command is run in them and nothing is left behind — which is
 #: why they get their own, far longer, lifetimes below: reaping one costs only latency,
@@ -95,28 +99,62 @@ QUERY_IDLE_WAIT_CAP_S = 3600
 #: workspaces would otherwise accumulate a container per project, which is a leak wearing
 #: a reaper.
 QUERY_POOL_MAX = 3
+#: How many containers callers may have at once while :data:`USER_POOL_MAX_ENV` is unset:
+#: user slots held plus one-shots running. Refused beyond it rather than evicted, since
+#: every one of them is somebody's work. Each is a pod on the node reserve the service keeps
+#: for its own short-lived work, and a held one can carry a whole stack's memory.
+USER_POOL_MAX = 6
+#: Set in the service's environment to allow callers another number of containers.
+USER_POOL_MAX_ENV = "ROBOVAST_EXEC_CONTAINERS_MAX"
 #: Added to a workload's own limit before the hard stop, so the workload hits its
 #: timeout first and reports it, rather than vanishing with the container.
 DEADLINE_GRACE_S = 30
 
-def container_name(slot: str = SLOT_USER) -> str:
-    """The container/pod name backing *slot*.
 
-    The user slot keeps the bare :data:`CONTAINER_NAME` unchanged, so a stray left by an
-    older service — which knew only that one name — is still found and reaped by this one.
+def user_pool_max() -> int:
+    """How many containers callers may have at once, as the service's environment states it.
+
+    Raises, naming :data:`USER_POOL_MAX_ENV`, on a value that is not a positive integer: a
+    cap that silently fell back to the default would not be the one its operator meant.
     """
-    return CONTAINER_NAME if slot == SLOT_USER else f"{CONTAINER_NAME}-{slot}"
+    raw = os.environ.get(USER_POOL_MAX_ENV, "").strip()
+    if not raw:
+        return USER_POOL_MAX
+    if not (raw.isascii() and raw.isdecimal()) or int(raw) < 1:
+        raise ValueError(f"{USER_POOL_MAX_ENV} must be a positive number of exec containers; "
+                         f"it is {raw!r}")
+    return int(raw)
+
+def container_name(slot: str) -> str:
+    """The container/pod name backing *slot*."""
+    return f"{CONTAINER_NAME}-{slot}"
+
+
+def _slot_key(prefix: str, value: tuple) -> str:
+    # Hashed rather than spelled out: the value carries ids and paths, and a container name
+    # has a length limit and a character set that a path does not respect.
+    return prefix + hashlib.sha1(repr(value).encode("utf-8")).hexdigest()[:10]
 
 
 def query_slot(identity: tuple) -> str:
-    """A stable, name-safe slot key for *identity*.
+    """A stable, name-safe slot key for a query container of *identity*."""
+    return _slot_key(SLOT_QUERY_PREFIX, identity)
 
-    Hashed rather than spelled out because the identity carries a workspace id and a
-    config path, and a container name has a length limit and a character set that a path
-    does not respect.
+
+def user_slot(source: tuple) -> str:
+    """The slot of the container held for *source*, a ``(kind, id)`` pair.
+
+    The source an exec names, not the credential it came with: every caller presents the
+    same shared token, and a principal's name is self-declared and may be absent, while a
+    source is named on every call, stop included, and is what deciding who may reach a
+    workspace or a campaign already turns on.
     """
-    digest = hashlib.sha1(repr(identity).encode("utf-8")).hexdigest()[:10]
-    return f"{SLOT_QUERY_PREFIX}{digest}"
+    return _slot_key(SLOT_USER_PREFIX, source)
+
+
+def is_user_slot(slot: str) -> bool:
+    """Whether *slot* is a source's held container (:func:`user_slot`)."""
+    return slot.startswith(SLOT_USER_PREFIX)
 
 
 LIMIT_SOURCE_COMMAND = "command"
@@ -129,19 +167,19 @@ class ExecRunner(Protocol):
 
     Implemented by ``KubeExecRunner`` (an aux pod).
 
-    Every held operation takes a *slot*, and the container it addresses is
-    :func:`container_name` of it. The slot was a constant until the read-only
-    introspection tools needed a container of their own: they ran one-shot, and a one-shot
-    stops whatever is held, so every ``describe_scenario`` destroyed the container its
-    caller was debugging in. Lifting the constant into a parameter is what lets those tools
-    hold their own without touching the user's.
+    Every operation on a container of its own takes a *slot*, and the container it addresses
+    is :func:`container_name` of it, so callers that hold different slots never reach each
+    other's container.
     """
 
-    def run_once(self, spec: "ExecSpec", limit_s: int) -> tuple[int, str, str, bool]:
-        """Run the command in a throwaway container. Returns exit/stdout/stderr/timed_out."""
+    def run_once(self, spec: "ExecSpec", limit_s: int,
+                 slot: str) -> tuple[int, str, str, bool]:
+        """Run the command in a throwaway container for *slot*.
 
-    def start_held(self, spec: "ExecSpec", deadline_s: int,
-                   slot: str = SLOT_USER) -> None:
+        Returns exit/stdout/stderr/timed_out.
+        """
+
+    def start_held(self, spec: "ExecSpec", deadline_s: int, slot: str) -> None:
         """Start *slot*'s container, idle, so commands can be exec'd into it.
 
         With :attr:`ExecSpec.aux_spec` set the container is a variation's helper image:
@@ -177,16 +215,16 @@ class ExecRunner(Protocol):
         """
 
     def exec_in_held(self, spec: "ExecSpec", limit_s: int, detach: bool,
-                     slot: str = SLOT_USER) -> tuple[int, str, str, bool]:
+                     slot: str) -> tuple[int, str, str, bool]:
         """Run the command inside *slot*'s container -- :meth:`exec_in` at its own target."""
 
-    def stop_held(self, slot: str = SLOT_USER) -> bool:
+    def stop_held(self, slot: str) -> bool:
         """Stop *slot*'s container. True if one was there."""
 
-    def held_workload_running(self, slot: str = SLOT_USER) -> bool:
+    def held_workload_running(self, slot: str) -> bool:
         """True if anything besides *slot*'s idle PID 1 is still running."""
 
-    def held_container_alive(self, slot: str = SLOT_USER) -> bool:
+    def held_container_alive(self, slot: str) -> bool:
         """True while *slot*'s container exists and is running.
 
         Distinct from :meth:`held_workload_running`, which asks whether anything is *busy*
@@ -201,8 +239,8 @@ class ExecRunner(Protocol):
     def sweep_held(self) -> list:
         """Remove **every** exec container this runner owns; return what went.
 
-        Not ``stop_held`` per slot: after a restart the query slots' keys are gone (they
-        are derived from an identity nothing persists), so a sweep has to find containers
+        Not ``stop_held`` per slot: after a restart the slots' keys are gone (they are
+        derived from sources and identities nothing persists), so a sweep has to find containers
         by something the name or the labels carry rather than by asking the manager which
         ones it remembers. Without it a query container would outlive the service that
         made it, holding memory with nothing able to name it.
@@ -551,22 +589,23 @@ def vast_in_dir(project_dir: str, config_path: str = "") -> str:
 class ContainerExecManager:
     """Owns each slot's container lifetime; delegates container work to an :class:`ExecRunner`.
 
-    Two kinds of slot, with deliberately different lifetimes:
+    Three kinds of slot, with deliberately different lifetimes:
 
-    * :data:`SLOT_USER` — the caller's own container, at most one, holding whatever they
-      started or wrote. Short windows (:data:`IDLE_REAP_S`, :data:`IDLE_WAIT_CAP_S`),
-      because holding somebody's state for a long time is a liability.
-    * query slots — a bounded pool (:data:`QUERY_POOL_MAX`), keyed by the same identity
-      tuple the user slot compares, for the read-only introspection commands. They hold
-      nothing but a warm image, so reaping one costs only latency and the windows are far
-      longer (:data:`QUERY_IDLE_REAP_S`, :data:`QUERY_IDLE_WAIT_CAP_S`).
-
-    The split exists because a one-shot exec stops whatever is held. While there was one
-    slot, every read-only ``describe_scenario`` destroyed the container its caller was
-    debugging in — and the files they had written in it.
+    * user slots — one per source (:func:`user_slot`), holding whatever its caller started
+      or wrote. Short windows (:data:`IDLE_REAP_S`, :data:`IDLE_WAIT_CAP_S`), because
+      holding somebody's state for a long time is a liability.
+    * one-shot slots — a fresh one per one-shot call, gone when the call returns, so a
+      one-shot never stops a container somebody holds. User and one-shot slots together are
+      bounded by :func:`user_pool_max`, and a call beyond it is refused.
+    * query slots — a bounded pool (:data:`QUERY_POOL_MAX`), keyed by the identity tuple a
+      user slot compares, for the read-only introspection commands. They hold nothing but a
+      warm image, so reaping one costs only latency, the pool is LRU-evicted and the windows
+      are far longer (:data:`QUERY_IDLE_REAP_S`, :data:`QUERY_IDLE_WAIT_CAP_S`).
 
     Threading: one lock guards the whole slot map. The reaper runs on its own thread and
     takes the same lock, so a reap cannot race a call that is about to reuse a container.
+    A user slot also has a lock of its own, held while a call claims and starts its
+    container, so two calls for one slot neither start it twice nor count it wrongly.
     """
 
     def __init__(self, runner: ExecRunner, *, poll_s: float = 5.0):
@@ -576,12 +615,22 @@ class ContainerExecManager:
         #: slot -> record. Insertion order is the LRU order for query eviction, kept by
         #: re-inserting a record on every touch.
         self._held: dict[str, dict] = {}
+        #: The cap on user and one-shot slots together, read once so a bad value fails the
+        #: first exec rather than a later one.
+        self._user_pool_max = user_pool_max()
+        #: User and one-shot slots counted against :attr:`_user_pool_max` before their
+        #: container is recorded in :attr:`_held`: a one-shot's for as long as it runs, a
+        #: user slot's while its container starts.
+        self._starting: set[str] = set()
+        #: slot -> [lock, number of calls holding or waiting on it], for user slots while
+        #: a call claims and starts their container (:meth:`_slot_guard`).
+        self._slot_locks: dict[str, list] = {}
         self._reaper: Optional[threading.Thread] = None
         self._stop_reaper = threading.Event()
 
     # -- state reported to callers ---------------------------------------
 
-    def state(self, slot: str = SLOT_USER) -> Optional[ExecContainerState]:
+    def state(self, slot: str) -> Optional[ExecContainerState]:
         """*slot*'s container as a caller sees it, or ``None`` when nothing is held."""
         with self._lock:
             held = self._held.get(slot)
@@ -600,8 +649,7 @@ class ContainerExecManager:
         """Every held container, by slot — what the service's exec occupancy actually is.
 
         ``get_resource_usage`` reports this so a caller that finds the cluster full can
-        attribute the shortfall. Reporting only the user slot would show a service holding
-        containers as holding none.
+        attribute the shortfall.
         """
         with self._lock:
             slots = list(self._held)
@@ -615,25 +663,34 @@ class ContainerExecManager:
     # -- the two operations ----------------------------------------------
 
     def run(self, spec: ExecSpec, limit_s: int, *, keep_alive: bool,
-            identity: tuple, query: bool = False,
+            identity: tuple, slot: str = "", query: bool = False,
             fresh: bool = False) -> tuple[int, str, str, bool]:
-        """Run *spec*, holding the container afterwards when asked.
+        """Run *spec*, holding the container afterwards in *slot* when asked.
 
         Takes ownership of *spec*'s staging directory: a held container bind-mounts it
         as ``/config``, so it must outlive the call that created it and be removed when
         the container is — not when the call returns.
 
-        *query* routes the call to the query pool instead of the user's slot: the command
-        is a read-only introspection of the image, it is always held (a one-shot would
-        throw away the only thing worth keeping), and it never touches
-        :data:`SLOT_USER`'s container.
+        *slot* is the caller's user slot (:func:`user_slot`), required unless *query*.
+        Without *keep_alive* the command runs in a container of its own and *slot* is not
+        touched: a one-shot is a clean container whatever is held.
+
+        *query* routes the call to the query pool instead: the command is a read-only
+        introspection of the image, it is always held (a one-shot would throw away the
+        only thing worth keeping), and it never touches a user slot.
 
         *fresh* stops this call joining a container that is already held, so one is
         created and the image is fetched under the cluster's pull policy. It is deliberately
         not part of *identity*: the caller is replacing what that identity addresses, not
         addressing something else, so the next ordinary call reuses what this one made.
+
+        Raises:
+            ExecContainersFull: When the call would start a container beyond
+                :func:`user_pool_max`.
         """
         if query:
+            if slot:
+                raise ValueError("a query runs in the query pool, not in a user slot")
             slot = query_slot(identity)
             if fresh:
                 self.stop(slot)
@@ -646,30 +703,76 @@ class ContainerExecManager:
             self._touch(slot)
             return result
 
+        if not is_user_slot(slot):
+            raise ValueError(f"not a user slot: {slot!r}")
+
         if not keep_alive:
-            # One-shot means a clean container, so a previously held one goes first —
-            # which is `fresh` already, and why it takes no separate branch here.
-            # otherwise "one-shot" would quietly inherit whatever state was left there.
-            # Scoped to this slot: it must not reach into the query pool, whose whole
-            # purpose is to survive calls like this one.
-            self.stop()
+            once = _slot_key(SLOT_ONCE_PREFIX, (uuid.uuid4().hex,))
             try:
-                return self._runner.run_once(spec, limit_s)
+                self._claim(once)
+                try:
+                    return self._runner.run_once(spec, limit_s, once)
+                finally:
+                    with self._lock:
+                        self._starting.discard(once)
             finally:
                 spec.close()
 
-        if fresh:
-            self.stop(SLOT_USER)
-        reused = self._ensure_held(spec, limit_s, identity, SLOT_USER)
-        with self._lock:
-            if SLOT_USER in self._held:
-                self._held[SLOT_USER]["reused"] = reused
+        # Claim, start and release under the slot's own lock: a second call for the slot
+        # waits for the first's container and joins it, rather than starting it again or
+        # releasing the first's claim while it still starts. The claim is taken whether or
+        # not the slot is held, since the reaper may drop it before it is reused.
+        with self._slot_guard(slot):
+            if fresh:
+                self.stop(slot)
+            try:
+                self._claim(slot)
+            except BaseException:
+                spec.close()
+                raise
+            try:
+                reused = self._ensure_held(spec, limit_s, identity, slot)
+            finally:
+                with self._lock:
+                    self._starting.discard(slot)
+            with self._lock:
+                if slot in self._held:
+                    self._held[slot]["reused"] = reused
         # A scenario is detached so this call can return and the next one inspect it;
         # a command runs in the foreground and its output is the answer.
         result = self._runner.exec_in_held(spec, limit_s, detach=spec.runs_scenario,
-                                         slot=SLOT_USER)
-        self._touch(SLOT_USER)
+                                         slot=slot)
+        self._touch(slot)
         return result
+
+    @contextlib.contextmanager
+    def _slot_guard(self, slot: str):
+        """Hold *slot*'s own lock; the lock is dropped once no call waits on it."""
+        with self._lock:
+            entry = self._slot_locks.setdefault(slot, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    del self._slot_locks[slot]
+
+    def _claim(self, slot: str) -> None:
+        """Count *slot* against the cap on callers' containers, or refuse it."""
+        with self._lock:
+            taken = {s for s in self._held if is_user_slot(s)} | self._starting
+            taken.discard(slot)
+            if len(taken) >= self._user_pool_max:
+                raise ExecContainersFull(
+                    f"the service already runs {len(taken)} exec containers for its callers, "
+                    f"its limit; a held one is reaped once it has been idle for "
+                    f"{IDLE_REAP_S} s",
+                    next_step="stop a container you hold with stop_container, or retry "
+                              "once one has been reaped")
+            self._starting.add(slot)
 
     def hold(self, spec: ExecSpec, identity: tuple, limit_s: int) -> str:
         """Hold a container for *identity* and return its slot, running nothing in it.
@@ -716,7 +819,7 @@ class ContainerExecManager:
                 held["holders"] = max(0, held["holders"] - 1)
         self._touch(slot)
 
-    def stop(self, slot: str = SLOT_USER) -> ExecStopResult:
+    def stop(self, slot: str) -> ExecStopResult:
         """Stop *slot*'s container. Nothing held is an empty result, not a failure.
 
         The runner's answer counts even when this manager has no record: a container can
@@ -740,11 +843,11 @@ class ContainerExecManager:
         """Stop every slot — service shutdown, and the stray sweep at startup.
 
         Separate from :meth:`stop` because ``stop_container`` means *the caller's*
-        container: reaping their query containers alongside it would silently make their
-        next introspection call pay a cold start for no reason they asked for.
+        container: reaping other callers' and the query pool alongside it would take
+        what nobody asked to have taken.
         """
         with self._lock:
-            slots = list(self._held) or [SLOT_USER]
+            slots = list(self._held)
         stopped = False
         for slot in slots:
             stopped = bool(self.stop(slot).stopped) or stopped
@@ -767,7 +870,8 @@ class ContainerExecManager:
         """
         while True:
             with self._lock:
-                queries = [s for s in self._held if s not in (SLOT_USER, keep)]
+                queries = [s for s in self._held
+                           if s.startswith(SLOT_QUERY_PREFIX) and s != keep]
                 if len(queries) + (0 if keep in self._held else 1) <= QUERY_POOL_MAX:
                     return
                 victim = queries[0]  # insertion order == least recently touched
@@ -798,12 +902,12 @@ class ContainerExecManager:
                 # Replacing would silently kill whatever is running in there — a
                 # destructive act inferred from a changed argument rather than asked
                 # for. Refuse and name the way through. Unreachable for a query slot,
-                # whose key IS the identity, and deliberately kept for the user's.
+                # whose key IS the identity, and deliberately kept for a user's.
                 if self._workload_running_locked(slot):
                     raise ValueError(
-                        "a container is held for a different source and something is "
-                        "still running in it; call stop_container first if you mean to "
-                        "discard it")
+                        "the container held for this source runs a different "
+                        "configuration or image and something is still running in it; "
+                        "call stop_container first if you mean to discard it")
         # Replace an idle container: nothing to lose.
         self._release_held_spec(slot)
         self._runner.stop_held(slot)
@@ -827,11 +931,11 @@ class ContainerExecManager:
 
     @staticmethod
     def _idle_reap_s(slot: str) -> int:
-        return IDLE_REAP_S if slot == SLOT_USER else QUERY_IDLE_REAP_S
+        return IDLE_REAP_S if is_user_slot(slot) else QUERY_IDLE_REAP_S
 
     @staticmethod
     def _idle_cap_s(slot: str) -> int:
-        return IDLE_WAIT_CAP_S if slot == SLOT_USER else QUERY_IDLE_WAIT_CAP_S
+        return IDLE_WAIT_CAP_S if is_user_slot(slot) else QUERY_IDLE_WAIT_CAP_S
 
     def _touch(self, slot: str) -> None:
         with self._lock:
@@ -843,14 +947,14 @@ class ContainerExecManager:
                 held["started"] + self._idle_cap_s(slot))
             self._held[slot] = held     # back to the most-recently-used end
 
-    def _workload_running_locked(self, slot: str = SLOT_USER) -> bool:
+    def _workload_running_locked(self, slot: str) -> bool:
         try:
             return self._runner.held_workload_running(slot)
         except Exception as exc:            # a probe failure must not reap a live run
             logger.debug("could not probe %s workload: %s", container_name(slot), exc)
             return True
 
-    def _still_up(self, slot: str = SLOT_USER) -> bool:
+    def _still_up(self, slot: str) -> bool:
         """Whether *slot*'s container can be reused; ``False`` when the probe cannot say.
 
         The opposite default to :meth:`_container_alive_locked`, for the opposite decision.
@@ -866,7 +970,7 @@ class ContainerExecManager:
                          container_name(slot), exc)
             return False
 
-    def _container_alive_locked(self, slot: str = SLOT_USER) -> bool:
+    def _container_alive_locked(self, slot: str) -> bool:
         """Whether *slot*'s container is still up; ``True`` when the probe cannot say.
 
         Unanswerable reads as alive for the same reason an unanswerable busyness probe
@@ -935,8 +1039,9 @@ def result_from(exec_out: tuple[int, str, str, bool], *, spec: ExecSpec,
 __all__ = [
     "CONTAINER_NAME", "POD_LABEL", "OUTPUT_DIR", "COMMAND_LIMIT_S",
     "DEFAULT_SCENARIO_LIMIT_S", "IDLE_REAP_S", "IDLE_WAIT_CAP_S",
-    "SLOT_USER", "SLOT_QUERY_PREFIX", "QUERY_IDLE_REAP_S", "QUERY_IDLE_WAIT_CAP_S",
-    "QUERY_POOL_MAX", "container_name", "query_slot",
+    "SLOT_USER_PREFIX", "SLOT_ONCE_PREFIX", "SLOT_QUERY_PREFIX", "QUERY_IDLE_REAP_S",
+    "QUERY_IDLE_WAIT_CAP_S", "QUERY_POOL_MAX", "USER_POOL_MAX", "USER_POOL_MAX_ENV",
+    "user_pool_max", "container_name", "query_slot", "user_slot", "is_user_slot",
     "LIMIT_SOURCE_COMMAND", "LIMIT_SOURCE_CONFIG", "LIMIT_SOURCE_DEFAULT",
     "ExecRunner", "ExecSpec", "ContainerExecManager",
     "validate", "derive_limit", "deadline_for", "build_env", "stage", "result_from",
