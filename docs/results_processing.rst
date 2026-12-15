@@ -1580,7 +1580,11 @@ be written, and ``live`` is what it ships. The bag's ``metadata.yaml`` says what
 (``custom_data``: ``robovast.frames.<topic>``): ``run``, drawn on the kind of device the run
 had; ``as_run_would``, the same, of a stream the run drew only while subscribed; ``rerendered``,
 on another kind of device, so the pixels are not the run's; ``unknown``, a recording that does
-not say what it drew on. The export is kept a day, like any.
+not say what it drew on. ``robovast.frames.renderer`` names what the frames were drawn on, as
+the simulator reported it: the backend, the device and, where the simulator reports one, a
+software renderer's thread count. A run that draws a camera is written in one CPU: a software
+renderer does not draw faster in proportion to the CPUs it is given, so one CPU reserves the
+least per run. The export is kept a day, like any.
 
 The tarball holds ``export.json`` -- the request, the decoder version, the data contract
 (:ref:`data-contract`), the row count and file of every table, the campaign id and when it
