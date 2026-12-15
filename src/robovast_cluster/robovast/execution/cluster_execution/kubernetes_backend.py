@@ -1150,11 +1150,12 @@ class BatchJobRunner:
             # sidecar reads secondary_entrypoint.sh from there.
             spec['initContainers'].append(secondary_spec)
 
-        # The uploader: one regular container that delivers the pod's whole /out to the
-        # campaign once every container of the pod has written its marker on /ipc. A
-        # regular container rather than a post-run step of each, so the tree is walked and
-        # sent once and a Job is complete only when its results are home -- the driver's
-        # wait loop reads a finished Job as delivered results. See `uploader_script`.
+        # The uploader: one regular container that delivers what the campaign does not
+        # hold of the pod's /out once every container of the pod has written its marker on
+        # /ipc. A regular container rather than a post-run step of each, so the tree is
+        # walked and sent once and a Job is complete only when its results are home -- the
+        # driver's wait loop reads a finished Job as delivered results. It runs the sender
+        # from /config, where the pod's inputs bring it. See `uploader_script`.
         spec['containers'].append({
             'name': pod_upload.UPLOADER_CONTAINER,
             'image': self._sidecar_image,
@@ -1166,6 +1167,7 @@ class BatchJobRunner:
             'volumeMounts': [
                 {'name': 'out', 'mountPath': '/out'},
                 {'name': 'ipc', 'mountPath': '/ipc'},
+                {'name': 'config', 'mountPath': pod_upload.CONFIG_DIR, 'readOnly': True},
             ],
         })
         # The file agent: ships the growth of the run's log and line files and bags to the campaign

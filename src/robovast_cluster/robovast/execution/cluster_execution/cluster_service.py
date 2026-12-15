@@ -35,7 +35,8 @@ A campaign's home is the service's results volume, so every file, scene, config 
 query path is the inherited one and nothing here reads
 results from anywhere but the campaign directory. Pods reach that directory through
 the data plane (:mod:`.pod_access`): a Job fetches its inputs as one tar stream and
-delivers its outputs as one, so a finished Job's results are already home. Finished
+delivers what the campaign does not hold of its outputs as one, so a finished Job's results
+are already home. Finished
 campaigns survive a service restart untouched; a campaign still *running* when the
 service restarts is picked up again (:mod:`.campaign_resume`).
 """

@@ -105,6 +105,9 @@ class _Clock:
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
     monkeypatch.setattr(service_deploy, "_load_kube_config", lambda ctx=None: None)
+    # The deployment's claims are waited for first; these tests are about the pod.
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "wait_for_claims_bound", lambda *a, **k: None)
     fake = _Clock()
     monkeypatch.setattr("time.monotonic", fake.monotonic)
     monkeypatch.setattr("time.sleep", fake.sleep)
