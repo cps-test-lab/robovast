@@ -2319,6 +2319,14 @@ def generate_scenario_variations(variation_file, progress_update_callback=None, 
 
     parameters = load_config(variation_file)
 
+    # A command the simulator backend starts a container with is the backend's alone: the run
+    # takes it from the backend for each job, so a campaign that sets one is refused here, before
+    # a generator, a variation or a backend query starts a container for it.
+    from robovast.common.simulators import (  # pylint: disable=import-outside-toplevel
+        refuse_keys_the_backend_starts_with)
+    refuse_keys_the_backend_starts_with(parameters.get('execution', {}) or {},
+                                        base_dir=os.path.dirname(variation_file))
+
     # Get scenario file from configuration section
     configurations = parameters.get('configuration', [])
 
@@ -2765,7 +2773,8 @@ def generate_scenario_variations(variation_file, progress_update_callback=None, 
     # A simulator backend's contributions are merged in *here*, once, so everything
     # downstream -- the container plan, the image builds, the run environment -- reads
     # one already-complete picture instead of each re-asking the backend and risking a
-    # different answer. The campaign always wins; a backend fills in what was left out.
+    # different answer. The campaign wins; a backend fills in what was left out, except the
+    # command it starts a container with (refused at the top of this function).
     from robovast.common.simulators import apply_backend  # pylint: disable=import-outside-toplevel
     execution_section = apply_backend(parameters.get('execution', {}) or {},
                                       base_dir=os.path.dirname(variation_file))

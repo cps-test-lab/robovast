@@ -14,7 +14,9 @@ from pydantic import BaseModel, ConfigDict
 from robovast.common.containers import plan_containers
 from robovast.common.execution import scenario_env
 from robovast.common.simulators import (SHAPE_ROS, SHAPE_STEPPED, SimulatorBackend, apply_backend,
-                                        shape_for, simulator_image)
+                                        keys_the_backend_starts_with,
+                                        refuse_keys_the_backend_starts_with, shape_for,
+                                        simulator_image)
 from robovast.common.variation.container_runner import ContainerSpec
 
 
@@ -129,6 +131,48 @@ def test_an_authored_image_beats_the_backend_default():
     ex = apply_backend({"mode": "ros2", "containers": {
         "simulation": {"backend": "stub", "stage": "s", "image": "mine:1"}}})
     assert plan_containers(ex).by_name("simulation").image == "mine:1"
+
+
+@pytest.mark.parametrize("name, block", [("stub", {"stage": "s"}), ("rosonly", {})])
+def test_a_command_the_backend_starts_the_container_with_is_refused(name, block):
+    """The run starts the container with the backend's command, per job, so the campaign's
+    own would never run: refused, naming the container, the key and the backend."""
+    ex = {"mode": "ros2", "containers": {
+        "simulation": {"backend": name, **block, "command": ["bash", "-c", "mine"]}}}
+    assert [(c, k) for c, k, _ in keys_the_backend_starts_with(ex)] == [("simulation", "command")]
+    with pytest.raises(ValueError, match=(
+            rf"execution\.containers\.simulation\.command .*backend '{name}' sets the "
+            r"command of container 'simulation'")):
+        refuse_keys_the_backend_starts_with(ex)
+
+
+def test_only_a_command_the_backend_sets_is_refused():
+    """The keys a backend only defaults stay the campaign's, and a command is not refused where
+    the backend contributes none -- the stepped shape, where the simulator is the scenario."""
+    ros = {"mode": "ros2", "containers": {"simulation": {
+        "backend": "stub", "stage": "s", "image": "mine:1", "resources": {"cpu": 1}}}}
+    stepped = _execution("base", stage="s", command=["mine"])
+    assert keys_the_backend_starts_with(ros) == []
+    assert keys_the_backend_starts_with(stepped) == []
+    assert keys_the_backend_starts_with({"mode": "ros2", "containers": {
+        "simulation": {"image": "sim:1", "command": ["sim"]}}}) == []
+
+
+def test_a_command_on_another_container_the_backend_contributes_stays_the_campaigns(monkeypatch):
+    """The run takes only the simulation container's command from the backend, so an authored
+    command on a sidecar the backend also contributes is the one that runs: no refusal."""
+    import robovast.common.simulators as mod
+
+    class SidecarBackend(RosOnlyBackend):
+        def containers(self, cfg, execution):
+            return {**super().containers(cfg, execution),
+                    "bridge": {"image": "bridge:1", "command": ["bridge", "--default"]}}
+
+    monkeypatch.setattr(mod, "resolve_backend", lambda name, base_dir="": SidecarBackend())
+    ex = {"mode": "ros2", "containers": {"simulation": {"backend": "side"},
+                                         "bridge": {"command": ["bridge", "--mine"]}}}
+    assert keys_the_backend_starts_with(ex) == []
+    assert apply_backend(ex)["containers"]["bridge"]["command"] == ["bridge", "--mine"]
 
 
 def test_a_query_is_asked_in_the_image_the_run_will_use():

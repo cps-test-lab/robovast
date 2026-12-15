@@ -354,6 +354,27 @@ def _scenario_clock_problems(raw, vast_dir):
     return []
 
 
+def _backend_started_key_problems(raw, vast_dir):
+    """A key the simulator backend starts a container with, set by the campaign too, is refused.
+
+    The same rule composition applies
+    (:func:`~robovast.common.simulators.keys_the_backend_starts_with`), asked here so the
+    campaign is refused before an image is built for it rather than run without its own value.
+    """
+    from robovast.common.simulators import \
+        keys_the_backend_starts_with  # pylint: disable=import-outside-toplevel
+    execution = raw.get("execution") or {}
+    if not isinstance(execution, dict):
+        return []
+    try:
+        found = keys_the_backend_starts_with(dict(execution), vast_dir)
+    except Exception:  # noqa: BLE001 - an unresolvable backend is reported by the schema
+        return []
+    return [_problem("execution", message, config=target,
+                     field=f"execution.containers.{target}.{key}")
+            for target, key, message in found]
+
+
 def _schema_problems(raw):
     """Run the pydantic schema and return structured field problems (collect-all)."""
     from robovast.common.config import ConfigV1  # pylint: disable=import-outside-toplevel
@@ -1702,6 +1723,7 @@ def _problems_before_composing(config_path):
     problems.extend(_scene_descriptor_problems(raw, vast_dir))
     problems.extend(_scene3d_problems(raw))
     problems.extend(_scenario_clock_problems(raw, vast_dir))
+    problems.extend(_backend_started_key_problems(raw, vast_dir))
     problems.extend(_image_provenance_problems(raw))
     problems.extend(_unresolvable_image_problems(raw))
     problems.extend(_migration_marker_problems(raw))
