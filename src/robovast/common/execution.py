@@ -75,7 +75,7 @@ from .simulators import (SIM_CONFIG_FILE, SIM_OVERRIDES_MOUNT, backend_name, sim
 # dropped, or this replaces a safe refusal with a broken run. Equality would be wrong for the
 # use case, but wrong in the safe direction. configs/examples/camera_smoke is the cheap
 # way to keep the claim true -- it runs a container and produces an artifact in seconds.
-COMPAT_VERSION = 3
+COMPAT_VERSION = 4
 
 #: The oldest image protocol this host still knows how to drive. Equal to
 #: :data:`COMPAT_VERSION` means "only the current one".
