@@ -90,4 +90,6 @@ def test_micro_units_divided_by_a_million_give_the_six_decimal_double():
     got = decode(b"\xd8\x4f\x58\x30" + k.tobytes()) / 10 ** 6
     assert got.tolist() == [round(int(v) / 10 ** 6, 6) for v in k]
     assert got.tolist() == [0.000001, 0.123456, -0.999999, 2147.483648, 0.000007, 0.000005]
-    assert 5 * 1e-6 != 0.000005 and 5 / 10 ** 6 == 0.000005
+    five = int(k[-1])
+    assert five * 1e-6 != 0.000005
+    assert five / 10 ** 6 == 0.000005
