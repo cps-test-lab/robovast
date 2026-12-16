@@ -438,9 +438,9 @@ deserialized; custom message types decode from the definitions embedded in the b
 ``message_definitions.json``, so no ROS installation is involved.
 
 **Simulator recording.** roqsim records a run as one mcap, ``<run>/roqsim_bag/roqsim.mcap``,
-whose channels are JSON documents sampled at the capture rate and whose provenance travels as
-mcap metadata. It is decoded like a bag, and is the only recording a **stepped** (ROS-less)
-run has:
+whose channels are JSON or CBOR documents sampled at the capture rate and whose provenance
+travels as mcap metadata. It is decoded like a bag, and is the only recording a **stepped**
+(ROS-less) run has:
 
 * ``poses`` → ``sim_poses``, one row per named body per sample, in the :ref:`pose contract
   <pose-contract>`'s simulator shape: ``timestamp`` (exact sim seconds), ``wall_time``,
@@ -1580,7 +1580,11 @@ be written, and ``live`` is what it ships. The bag's ``metadata.yaml`` says what
 (``custom_data``: ``robovast.frames.<topic>``): ``run``, drawn on the kind of device the run
 had; ``as_run_would``, the same, of a stream the run drew only while subscribed; ``rerendered``,
 on another kind of device, so the pixels are not the run's; ``unknown``, a recording that does
-not say what it drew on. The export is kept a day, like any.
+not say what it drew on. ``robovast.frames.renderer`` names what the frames were drawn on, as
+the simulator reported it: the backend, the device and, where the simulator reports one, a
+software renderer's thread count. A run that draws a camera is written in one CPU: a software
+renderer does not draw faster in proportion to the CPUs it is given, so one CPU reserves the
+least per run. The export is kept a day, like any.
 
 The tarball holds ``export.json`` -- the request, the decoder version, the data contract
 (:ref:`data-contract`), the row count and file of every table, the campaign id and when it

@@ -228,6 +228,10 @@ def simulator_part(record: dict, given_as: Dict[str, str]) -> Dict[str, str]:
       subscribed, so the run may not have drawn it;
     * ``rerendered`` -- another kind of device: the frames are not the run's pixels;
     * ``unknown`` -- the recording does not say what the run drew on.
+
+    ``robovast.frames.renderer`` says what the rebuild drew on, whichever label: its contexts as
+    the rebuild reported them (backend, device and, where the simulator reports one, a software
+    renderer's thread count).
     """
     gl = record.get("gl") or {}
     same = gl.get("same_device")
@@ -244,6 +248,8 @@ def simulator_part(record: dict, given_as: Dict[str, str]) -> Dict[str, str]:
         else:
             label = "run"
         out[f"robovast.frames.{row['topic']}"] = label
+    if len(out) > 1 and gl.get("rebuild"):
+        out["robovast.frames.renderer"] = json.dumps(gl["rebuild"], sort_keys=True)
     if same is False:
         out["robovast.frames.devices"] = json.dumps(
             {"run": gl.get("run"), "rebuild": gl.get("rebuild")}, sort_keys=True)

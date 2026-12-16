@@ -68,6 +68,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pyarrow as pa
 
+from .definitions import CBOR_ENCODING, JSON_ENCODING
 from .tables import TableBuffer, fixed
 from .tf import ExtrapolationError, TransformBuffer, TransformError
 from .types import json_text
@@ -101,6 +102,14 @@ class Handler:
 
     def message(self, topic: str, msg, typename: str, log_time: int) -> None:
         raise NotImplementedError
+
+    def channel(self, topic: str, encoding: str, metadata: Dict[str, str]) -> None:
+        """A channel record of a topic this handler reads, as it is met, before its messages:
+        the channel's message encoding and its metadata string map.
+
+        Nothing by default; a handler whose messages are read by a layout the channel states
+        overrides it. Called again for the topic's record in each segment of a recording.
+        """
 
     def metadata(self, name: str, data: Dict[str, str]) -> None:
         """A metadata record of the recording, as it is met: its name and its string map.
@@ -693,6 +702,61 @@ def _sample_times(msg: dict) -> Tuple[float, float]:
     return float(msg["t"]), float(msg["w"])
 
 
+#: The rows of a ``cbor`` ``poses`` channel's array, in order, as its ``fields`` metadata states.
+SIM_POSE_FIELDS = ("x", "y", "z", "qx", "qy", "qz", "qw", "vx", "vy", "vz", "wx", "wy", "wz")
+
+
+class _TrackLayout:
+    """How one track channel's messages are read, from its channel record.
+
+    A ``json`` channel's message names every value (``{"bodies": {name: [13]}}``,
+    ``{"q": {name: v}}``). A ``cbor`` channel's message holds integers only: the names are the
+    channel's metadata (*names_key*, a JSON array), and an integer ``k`` is the value
+    ``k / 10**decimals`` -- divided, which gives back exactly the double of the value rounded
+    to that many decimals, where multiplying by ``10**-decimals`` would not.
+    """
+
+    def __init__(self, table: str, topic: str, encoding: str, metadata: Dict[str, str],
+                 names_key: str, fields: Optional[Sequence[str]] = None):
+        self.encoding = encoding
+        self.names: List[str] = []
+        self.scale = 1
+        if encoding == JSON_ENCODING:
+            return
+        if encoding != CBOR_ENCODING:
+            raise HandlerError(f"{table}: channel {topic!r} has message encoding {encoding!r}, "
+                               "not json or cbor")
+        for key in (names_key, "decimals") + (("fields",) if fields else ()):
+            if key not in metadata:
+                raise HandlerError(f"{table}: cbor channel {topic!r} has no {key!r} in its "
+                                   "metadata")
+        try:
+            names = json.loads(metadata[names_key])
+            decimals = int(metadata["decimals"])
+            stated = json.loads(metadata["fields"]) if fields else None
+        except (ValueError, TypeError) as exc:
+            raise HandlerError(f"{table}: cbor channel {topic!r} has unreadable metadata: "
+                               f"{exc}") from exc
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise HandlerError(f"{table}: cbor channel {topic!r} states {names_key!r} as "
+                               f"{metadata[names_key]!r}, not a JSON array of names")
+        self.names = names
+        if fields and stated != list(fields):
+            raise HandlerError(f"{table}: cbor channel {topic!r} states fields {stated}, "
+                               f"not {list(fields)}")
+        if decimals < 0:
+            raise HandlerError(f"{table}: cbor channel {topic!r} states {decimals} decimals")
+        self.scale = 10 ** decimals
+
+    def values(self, table: str, array, shape: Tuple[int, ...], what: str) -> np.ndarray:
+        """*array* as values, refused unless it is an integer array of *shape*."""
+        if not isinstance(array, np.ndarray) or array.dtype.kind not in "iu":
+            raise HandlerError(f"{table}: {what} is not an integer typed array")
+        if array.shape != shape:
+            raise HandlerError(f"{table}: {what} has shape {array.shape}, not {shape}")
+        return array / self.scale
+
+
 #: The pose contract as the simulator writes it: one exact clock, its wall-time bridge, and no
 #: ``stamp``, since ``timestamp`` is already the measurement.
 SIM_POSE_FIELDNAMES = [
@@ -711,10 +775,18 @@ class SimPoses(Handler):
     second the pose was true, ``wall_time`` the epoch second of the same sample, ``frame`` the
     body's name, the quaternion in ``(x, y, z, w)`` order and a world-frame twist. A body
     whose vector is not the thirteen values the contract states fails the table.
+
+    The channel is read by its message encoding (see :class:`_TrackLayout`): ``json``, a map of
+    body name to its thirteen values; ``cbor``, a ``pose`` array of thirteen rows (the
+    :data:`SIM_POSE_FIELDS`) by one column per body of the channel's ``bodies``.
     """
 
     TOPIC = "poses"
     TABLE = "sim_poses"
+
+    def __init__(self):
+        super().__init__()
+        self._layout: Optional[_TrackLayout] = None  # no channel record met: JSON
 
     def topics(self):
         return [self.TOPIC]
@@ -722,10 +794,25 @@ class SimPoses(Handler):
     def tables(self):
         return [self.TABLE]
 
+    def channel(self, topic, encoding, metadata):
+        self._layout = _TrackLayout(self.TABLE, topic, encoding, metadata, "bodies",
+                                    SIM_POSE_FIELDS)
+
+    def _bodies(self, msg, sim):
+        layout = self._layout
+        if layout is None or layout.encoding == JSON_ENCODING:
+            yield from msg["bodies"].items()
+            return
+        if "pose" not in msg:
+            raise HandlerError(f"sim_poses: a cbor message at t={sim} has no 'pose'")
+        values = layout.values(self.TABLE, msg["pose"],
+                               (len(SIM_POSE_FIELDS), len(layout.names)), f"'pose' at t={sim}")
+        yield from zip(layout.names, values.T.tolist())
+
     def message(self, topic, msg, typename, log_time):
         sim, wall = _sample_times(msg)
         buf = self._buffer(self.TABLE, fixed(SIM_POSE_FIELDNAMES))
-        for frame, values in msg["bodies"].items():
+        for frame, values in self._bodies(msg, sim):
             if len(values) != 13:
                 raise HandlerError(f"sim_poses: body {frame!r} has {len(values)} values at "
                                    f"t={sim}, not the 13 of the pose contract")
@@ -745,11 +832,20 @@ class SimPoses(Handler):
 
 
 class SimJoints(Handler):
-    """The ``joints`` channel: one row per hinge or slide joint per sample, its position."""
+    """The ``joints`` channel: one row per hinge or slide joint per sample, its position.
+
+    Read by the channel's message encoding (see :class:`_TrackLayout`): ``json``, a map of
+    joint name to position; ``cbor``, a ``q`` array of one value per joint of the channel's
+    ``joints``.
+    """
 
     TOPIC = "joints"
     TABLE = "joint_states"
     FIELDNAMES = ["timestamp", "wall_time", "joint", "position"]
+
+    def __init__(self):
+        super().__init__()
+        self._layout: Optional[_TrackLayout] = None  # no channel record met: JSON
 
     def topics(self):
         return [self.TOPIC]
@@ -757,10 +853,22 @@ class SimJoints(Handler):
     def tables(self):
         return [self.TABLE]
 
+    def channel(self, topic, encoding, metadata):
+        self._layout = _TrackLayout(self.TABLE, topic, encoding, metadata, "joints")
+
+    def _joints(self, msg, sim):
+        layout = self._layout
+        if layout is None or layout.encoding == JSON_ENCODING:
+            return msg["q"].items()
+        if "q" not in msg:
+            raise HandlerError(f"joint_states: a cbor message at t={sim} has no 'q'")
+        values = layout.values(self.TABLE, msg["q"], (len(layout.names),), f"'q' at t={sim}")
+        return zip(layout.names, values.tolist())
+
     def message(self, topic, msg, typename, log_time):
         sim, wall = _sample_times(msg)
         buf = self._buffer(self.TABLE, fixed(self.FIELDNAMES))
-        for joint, position in msg["q"].items():
+        for joint, position in self._joints(msg, sim):
             buf.add({"timestamp": sim, "wall_time": wall, "joint": joint,
                      "position": float(position)})
 
@@ -892,6 +1000,7 @@ class SimEntities(_LastMetadata):
 
 
 __all__ = ["ActionTopics", "Clock", "Costmaps", "Handler", "HandlerError", "LEVEL_BY_NAME",
-           "Nav2BtLog", "POSE_FIELDNAMES", "Rosout", "SIM_POSE_FIELDNAMES", "SimClock",
+           "Nav2BtLog", "POSE_FIELDNAMES", "Rosout", "SIM_POSE_FIELDNAMES", "SIM_POSE_FIELDS",
+           "SimClock",
            "SimEntities", "SimJoints", "SimPoses", "SimRecording", "TfPoses", "TopicTable",
            "Videos"]

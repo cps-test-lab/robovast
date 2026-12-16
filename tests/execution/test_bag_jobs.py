@@ -173,8 +173,10 @@ def test_each_run_gets_its_whole_bag_written_in_its_simulator_image(campaign, tm
     assert (stage["image"], rebuild["image"], spec["containers"][0]["image"]) == (
         "sidecar@sha256:1", "simulator@sha256:3", "controller@sha256:2")
     assert "/cam/image /odom" in rebuild["command"][2]
-    # A run that rebuilds a camera is drawn with the cores and memory that takes.
+    # A run that rebuilds a camera is drawn in one CPU, with the memory that takes.
     assert rebuild["resources"]["limits"]["memory"] == str(MEMORY_WITH_CAMERA)
+    assert rebuild["resources"]["limits"]["cpu"] == "1.0"
+    assert MEMORY_WITH_CAMERA == 2 * 1024 ** 3
 
 
 def test_a_run_the_simulator_cannot_write_fails_alone(campaign, tmp_path, monkeypatch):
