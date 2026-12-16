@@ -33,8 +33,9 @@ tried in this order, and the order is the design:
 A type none of the three cover is not skipped quietly: :meth:`TypeCatalog.missing` names it,
 and the topics that carry it are reported as recorded and not tabulated, with that reason.
 
-A channel whose message encoding is ``json`` (:data:`JSON_ENCODING`, what roqsim's own
-recording uses) needs no definition at all: its message is the parsed JSON document.
+A channel whose message encoding is ``json`` (:data:`JSON_ENCODING`) or ``cbor``
+(:data:`CBOR_ENCODING`), as a simulator's own recording writes them, needs no definition at all:
+its message is the parsed document, a CBOR one read by :mod:`robovast_decode.cbor`.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ from typing import Iterable, Optional
 
 from rosbags.typesys import Stores, get_types_from_idl, get_types_from_msg, get_typestore
 
+from . import cbor
+
 #: The sidecar's name, beside the ``*.mcap`` files of one bag directory.
 SIDECAR_NAME = "message_definitions.json"
 
@@ -53,6 +56,9 @@ DEFAULT_STORE = Stores.ROS2_JAZZY
 
 #: The message encoding of a channel whose payload is a JSON document rather than CDR bytes.
 JSON_ENCODING = "json"
+
+#: The message encoding of a channel whose payload is a CBOR document (RFC 8949).
+CBOR_ENCODING = "cbor"
 
 #: The message encoding of ROS 2 channels: CDR bytes, decoded with the type's definition.
 CDR_ENCODING = "cdr"
@@ -125,9 +131,9 @@ class TypeCatalog:
         that is still being written, a topic's schema record arrives with its first message,
         and a definition the recording carries must win over the distro's -- a stack built
         against a different revision of a standard message recorded *that* revision.
-        *encoding* is the channel's message encoding: a JSON channel needs no definition.
+        *encoding* is the channel's message encoding: a JSON or CBOR channel needs no definition.
         """
-        if encoding == JSON_ENCODING or typename in self.store.fielddefs:
+        if encoding in (JSON_ENCODING, CBOR_ENCODING) or typename in self.store.fielddefs:
             return True
         distro = self._distro()
         if typename not in distro.fielddefs:
@@ -155,9 +161,12 @@ class TypeCatalog:
         return out
 
     def deserialize(self, data: bytes, typename: str, encoding: str = CDR_ENCODING):
-        """The message *data* holds: a ``rosbags`` message, or the document of a JSON channel."""
+        """The message *data* holds: a ``rosbags`` message, or the document of a JSON or CBOR
+        channel."""
         if encoding == JSON_ENCODING:
             return json.loads(data)
+        if encoding == CBOR_ENCODING:
+            return cbor.decode(data)
         return self.store.deserialize_cdr(data, typename)
 
     def fields(self, typename: str) -> list:
@@ -188,5 +197,5 @@ def _referenced_types(fielddef) -> list:
     return out
 
 
-__all__ = ["CDR_ENCODING", "DEFAULT_STORE", "JSON_ENCODING", "SIDECAR_NAME", "TypeCatalog",
-           "catalog_for"]
+__all__ = ["CBOR_ENCODING", "CDR_ENCODING", "DEFAULT_STORE", "JSON_ENCODING", "SIDECAR_NAME",
+           "TypeCatalog", "catalog_for"]
