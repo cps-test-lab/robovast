@@ -958,11 +958,19 @@ class ExportRequest(BaseModel):
     tables: Optional[list[str]] = None
     #: How each table is written: one parquet file (zstd) or one CSV file per table.
     format: Literal["parquet", "csv"] = "parquet"
-    #: Which recordings ship. ``mcap`` copies each run's ``rosbag2/`` and ``roqsim_bag/``
-    #: and each job's ``logs/rosout_bag/`` as recorded; ``sqlite3`` rewrites each rosbag2
-    #: bag in rosbag2's sqlite3 storage for a ROS 2 install without the mcap plugin (roqsim's
-    #: recording is not a rosbag2 and is copied as mcap); ``none`` ships no recording.
-    bags: Literal["none", "mcap", "sqlite3"] = "none"
+    #: Which recordings ship. ``mcap`` ships each run's whole bag: what the run recorded live,
+    #: and where it left out what the simulator's own recording gives, that part written from
+    #: the recording and merged in, on the cluster, as the export builds (``bags`` in its
+    #: status). ``live`` ships each run's ``rosbag2/`` as recorded, nothing written. Both ship
+    #: each run's ``roqsim_bag/`` and each job's ``logs/rosout_bag/`` as recorded.
+    #: ``sqlite3`` is ``mcap`` with each rosbag2 bag rewritten in rosbag2's sqlite3 storage, for
+    #: a ROS 2 install without the mcap plugin (roqsim's recording is not a rosbag2 and is
+    #: copied as mcap). ``none`` ships no recording.
+    bags: Literal["none", "live", "mcap", "sqlite3"] = "none"
+    #: The runs whose recordings ship, as ``config/run`` (``goal-1/0``); ``None`` is every run.
+    #: The tables and records are the campaign's either way. A run the campaign does not have,
+    #: an empty list, and runs with ``bags`` ``none`` are refused before anything is built.
+    runs: Optional[list[str]] = None
     #: Whether the campaign's records ship: ``campaign.db``, ``_config/``, ``_execution/``,
     #: the metadata documents and every run's own files -- everything the archive carries
     #: except the recordings and the table cache.
@@ -977,6 +985,27 @@ class ExportRef(BaseModel):
     url: str
 
 
+class ExportBags(BaseModel):
+    """Where writing the runs' whole bags has got to, in an export that writes any.
+
+    Only the runs whose recording gives a part their live bag left out are written; the
+    others ship as recorded and are not counted here.
+    """
+
+    #: Runs whose bag is written from the recording and the live bag.
+    runs: int = 0
+    #: Of those, the ones whose whole bag is written.
+    written: int = 0
+    #: ``{config/run: why}`` of runs whose whole bag could not be written; each ships its live
+    #: bag as recorded.
+    failed: dict[str, str] = Field(default_factory=dict)
+    #: ``{config/run: what is missing}`` of runs whose bag is written without some topics, which
+    #: the simulator could not give from its recording.
+    incomplete: dict[str, str] = Field(default_factory=dict)
+    #: ``queued``, ``rebuilding`` or ``done``.
+    stage: str = ""
+
+
 class ExportStatus(BaseModel):
     """Where one export has got to (poll like an image build's :class:`ImageBuildStatus`)."""
 
@@ -988,6 +1017,8 @@ class ExportStatus(BaseModel):
     bytes: int = 0
     #: Rows written per table, filled as the tables are written.
     tables: dict[str, int] = Field(default_factory=dict)
+    #: The runs' whole bags, when the export writes any (``bags`` ``mcap`` or ``sqlite3``).
+    bags: Optional[ExportBags] = None
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
 
@@ -1835,6 +1866,40 @@ class OutputsIngested(BaseModel):
     #: Files whose delivered range did not start where the file ends here; the sender
     #: sends each of them whole next time.
     resync: list[str] = Field(default_factory=list)
+    #: Whole files that arrived and were already held byte for byte, so nothing of them
+    #: was written; and the bytes received of whole members that were not written -- all of
+    #: a held one, the agreeing start of one extended in place.
+    held_files: int = 0
+    held_bytes: int = 0
+
+
+class HeldFile(BaseModel):
+    """A file a sender is about to deliver: its path in the tree and its size."""
+
+    path: str
+    size: int = Field(ge=0)
+
+
+class HeldQuery(BaseModel):
+    """What a sender asks before it delivers: which of these the tree already holds."""
+
+    files: list[HeldFile] = Field(default_factory=list)
+
+
+class HeldCopy(BaseModel):
+    """What the tree holds of one asked-about file: its copy's size and SHA-256."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+class Held(BaseModel):
+    """The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+    no longer than the sender's. A file not named is held by no answer, and is sent
+    whole."""
+
+    files: list[HeldCopy] = Field(default_factory=list)
 
 
 class ImportCampaignRequest(BaseModel):
@@ -3726,6 +3791,17 @@ class RobovastInterface(ABC):
         """
 
     @abstractmethod
+    def campaign_outputs_held(self, campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign already holds of the files a pod is about to deliver.
+
+        For each file of *query* whose copy is a regular file no longer than the sender's,
+        the copy's size and the SHA-256 of its bytes, read from the copy now; the sender
+        sends nothing of a file it holds whole and only the rest of one it holds a prefix
+        of. A file it may not write, and one whose copy could not be read, is left out, so
+        it is sent whole. ``KeyError`` for a campaign that is not here.
+        """
+
+    @abstractmethod
     def staged_tar_stream(self, slot: str, path: str = ""):
         """Yield a staged slot -- or *path* within it -- as a ``tar.gz``.
 
@@ -3736,6 +3812,10 @@ class RobovastInterface(ABC):
     @abstractmethod
     def ingest_staged(self, slot: str, stream) -> OutputsIngested:
         """Extract a tar *stream* into the staged slot *slot*, creating it."""
+
+    @abstractmethod
+    def staged_held(self, slot: str, query: HeldQuery) -> Held:
+        """:meth:`campaign_outputs_held` for the staged slot *slot*."""
 
     @abstractmethod
     def export_tar_stream(self, campaign_id: str, export_id: str):

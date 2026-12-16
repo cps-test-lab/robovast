@@ -698,11 +698,13 @@ over HTTP:
      - what a scenario Job extracts into ``/config``: the campaign's ``_config/`` and
        ``_transient/`` flattened, with only the named ``job`` tags' own documents among the
        per-job ones, plus each cell's own declared files on top
+   * - ``POST /data/campaigns/{id}/outputs``
+     - which of a pod's files the campaign already holds: each copy's size and SHA-256
    * - ``PUT /data/campaigns/{id}/outputs``
-     - a pod's whole ``/out``, delivered once, extracted into the campaign
+     - what the campaign does not hold of a pod's ``/out``, extracted into the campaign
    * - ``GET /data/campaigns/{id}/archive``
      - the whole campaign's records, never its ``.cache/`` table cache
-   * - ``GET``/``PUT /data/staged/{slot}``
+   * - ``GET``/``POST``/``PUT /data/staged/{slot}``
      - the scratch trees a build, exec or auxiliary pod is handed and hands back
    * - ``GET /data/campaigns/{id}/live``
      - a run's tables as it records, as server-sent events -- the one route here that is
@@ -849,6 +851,17 @@ database beside them. SQL is answered over the directory itself:
 * **Queries run in-process on DuckDB** (:mod:`robovast_data.engine`), over views defined
   per query from the manifest, never from a directory listing — so a table being rewritten
   is seen whole or not at all.
+
+**The simulator's topics are tables of the bag whether or not the bag holds them.** A roqsim
+run's live bag leaves out what roqsim's recording gives (:ref:`recording-config`), and the
+decoder reads those topics from ``roqsim_bag/`` (role ``roqsim_bag/ros2``,
+:mod:`robovast_decode.recording_topics`): the recording's own metadata lists them, and
+``roqsim_ros_messages`` -- the converter the run's bridge published with, installed in the
+controller image at the commit the simulator image pins -- gives their messages, which go to the
+same handlers a bag's do. A topic the bag holds is read from the bag. A run's whole bag is a
+merge of the two (:mod:`robovast_decode.merge`), written per run for an export by
+``ServiceBase._bag_writer``; on a cluster that is ``cluster_execution.bag_jobs``, on the same
+part and shrinking machinery as a campaign's table build.
 
 The ``rosbags_*`` entries of ``results_processing.postprocessing`` configure the decoder
 (frames, topics, what is required) and run nothing: they are written into

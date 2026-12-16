@@ -86,9 +86,13 @@ named jobs' own documents (``job=<tag>``, required) taken from the per-job ones,
 cell's own files (``config_file=<config>:<rel>``) landing on top; ``PUT .../outputs`` takes a
 pod's output tree into the campaign, last writer wins, with what the service owns -- the
 campaign's own store and its ``_config/``, ``_transient/`` and ``_execution/`` -- refused
-per member and named in the reply; and
-``GET``/``PUT /data/staged/{slot}`` move the scratch trees the service stages for a build
-or exec pod. Every stream a pod reads is a plain tar, and an upload may be plain or
+per member and named in the reply, and a member the campaign already holds byte for byte
+not written (``held_files``, ``held_bytes``); ``POST .../outputs`` with
+``{"files": [{"path", "size"}]}`` answers, for each file whose copy is no longer than the
+sender's, the copy's ``size`` and ``sha256``, so a pod sends only what the campaign does not
+hold (:doc:`cluster_execution`, *Pods move bytes as tar streams*); and
+``GET``/``POST``/``PUT /data/staged/{slot}`` do the same for the scratch trees the service
+stages for a build or exec pod. Every stream a pod reads is a plain tar, and an upload may be plain or
 gzipped: the reader detects it. These are **control routes, not writes under** ``/results``, so that space
 keeps having no write verb at all. Streamed both ways, never buffered: a download is
 tarred as it is read and an upload is extracted as it arrives, through a bounded queue,
@@ -242,11 +246,13 @@ workspace is not on the results volume the data routes serve.
 
 An **export** is the campaign's tables as files, with its records and, if asked, its
 recordings, built for one request (:ref:`results-export`). ``POST /campaigns/{id}/exports``
-takes the request (``tables``, ``format``, ``bags``, ``records``) and answers at once with
-the export's id and the data-plane route its file will be at; a table the campaign's
-catalog does not have is a ``400`` before anything is built, and a campaign still running
-a ``409``. ``GET /campaigns/{id}/exports/{export_id}`` is its status -- ``done``, ``error``,
-``bytes`` and the row count of every table written so far -- answered from the export's
+takes the request (``tables``, ``format``, ``bags``, ``runs``, ``records``) and answers at once
+with the export's id and the data-plane route its file will be at; a table the campaign's
+catalog does not have, or a run it does not have, is a ``400`` before anything is built, a
+campaign still running a ``409``, and whole bags from a service that cannot write them a
+``501``. ``GET /campaigns/{id}/exports/{export_id}`` is its status -- ``done``, ``error``,
+``bytes``, the row count of every table written so far and, writing whole bags, ``bags`` --
+answered from the export's
 own record on disk once it is finished, so it survives a restart. The file is
 ``GET /data/campaigns/{id}/exports/{export_id}``, which a token scoped to the campaign may
 fetch like its archive.

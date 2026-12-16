@@ -522,3 +522,4 @@ maskable
 precache
 tooltips
 recogniser
+resync

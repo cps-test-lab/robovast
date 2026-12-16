@@ -35,7 +35,8 @@ A campaign's home is the service's results volume, so every file, scene, config 
 query path is the inherited one and nothing here reads
 results from anywhere but the campaign directory. Pods reach that directory through
 the data plane (:mod:`.pod_access`): a Job fetches its inputs as one tar stream and
-delivers its outputs as one, so a finished Job's results are already home. Finished
+delivers what the campaign does not hold of its outputs as one, so a finished Job's results
+are already home. Finished
 campaigns survive a service restart untouched; a campaign still *running* when the
 service restarts is picked up again (:mod:`.campaign_resume`).
 """
@@ -857,6 +858,15 @@ class ClusterService(ServiceBase):
             str(campaign_dir), namespace=self.namespace, kube_context=self.kube_context,
             cluster_config=self._cluster_config, admission=self._admission_controller,
             should_stop=stop_checker(state))
+
+    def _bag_writer(self, campaign_id, campaign_dir):
+        """Jobs on this cluster, a part of the runs each, in the campaign's own images
+        (``bag_jobs``)."""
+        from .bag_jobs import cluster_bag_writer  # noqa: PLC0415
+        return cluster_bag_writer(
+            campaign_id, str(campaign_dir), namespace=self.namespace,
+            kube_context=self.kube_context, cluster_config=self._cluster_config,
+            admission=self._admission_controller)
 
     def _admit_scheduling(self, request) -> None:
         """Admit a rank or a hold: see :meth:`_queues_campaigns`."""

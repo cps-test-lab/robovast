@@ -741,6 +741,16 @@ def test_a_recording_of_every_topic_says_which_streams_it_leaves_out(tmp_path, m
     assert "/lidar/points" in problem["message"]
 
 
+def test_what_the_recording_gives_is_said_apart_from_the_on_demand_streams(tmp_path,
+                                                                          monkeypatch):
+    odom = {"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}
+    drawn, given = _recording_check(monkeypatch, tmp_path, _parameters(), [_CAMERA, odom])
+    assert "/oakd/rgb/preview/image_raw" in drawn["message"] and "/odom" not in drawn["message"]
+    assert "/odom (nav_msgs/msg/Odometry)" in given["message"]
+    assert "simulator's own recording gives" in given["message"]
+    assert given["severity"] == "advice"
+
+
 def test_a_named_on_demand_stream_is_recorded_and_its_cost_said(tmp_path, monkeypatch):
     parameters = _parameters()
     parameters["execution"]["recording"] = {"ros2": {"topics": ["/odom", "^/oakd/"]}}

@@ -1123,19 +1123,44 @@ def scenario_env(campaign_data):
     return env
 
 
-#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``.
+#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``; the
+#: decoder reads it under the same name (``robovast_decode.recording_topics.RECORDING_CONFIG``).
 RECORDING_CONFIG_FILE = "recording.config"
 
-#: Why a stream in that record is absent from the bag, stated with it.
-LEFT_OUT_REASON = ("computed by the simulator only while subscribed; left out of a recording "
-                   "of every topic so that recording does not make the simulator compute it. "
-                   "Name it in execution.recording.ros2.topics to record it.")
+#: Why a stream in that record is absent from the bag, by how the simulator gives it
+#: (``given_as``), stated with it.
+LEFT_OUT_REASONS = {
+    "stored": ("in the run's simulator recording as the simulator gave it; its tables are "
+               "read from there, and the run's whole bag, with it, is written on request "
+               "(an export with bags mcap). Name it in execution.recording.ros2.topics to "
+               "record it live."),
+    "rebuilt": ("drawn again from the run's simulator recording when the run's whole bag is "
+                "asked for (an export with bags mcap). Name it in "
+                "execution.recording.ros2.topics to record it live."),
+    "on_demand": ("computed by the simulator only while subscribed; left out of a recording "
+                  "of every topic so that recording does not make the simulator compute it. "
+                  "Name it in execution.recording.ros2.topics to record it."),
+}
+
+
+def write_recording_config(run_config_dir: str, left_out: list) -> str:
+    """Write *left_out* -- ``[{"topic", "type", "given_as"}, ...]`` -- as a configuration's
+    :data:`RECORDING_CONFIG_FILE`, with the reason for each kind it holds; its path."""
+    os.makedirs(run_config_dir, exist_ok=True)
+    path = os.path.join(run_config_dir, RECORDING_CONFIG_FILE)
+    kinds = sorted({row.get("given_as", "on_demand") for row in left_out})
+    with open(path, "w") as f:
+        yaml.dump({"ros2": {"left_out": list(left_out),
+                            "reasons": {kind: LEFT_OUT_REASONS[kind] for kind in kinds}}},
+                  f, default_flow_style=False, sort_keys=False)
+    return path
 
 
 def recording_left_out(execution: dict, config: dict, base_dir: str = "") -> list:
     """The simulator streams this configuration's ROS bag leaves out, as composition froze them.
 
-    ``[{"topic", "type"}, ...]`` from the configuration's ``recording.ros2.left_out``; ``[]``
+    ``[{"topic", "type", "given_as"}, ...]`` from the configuration's
+    ``recording.ros2.left_out``; ``[]``
     when the campaign names its topics or the backend cannot say which streams are on demand.
     A configuration whose backend can say but which carries no answer was composed without
     asking, and is refused: running it would record the streams it exists to leave out.
@@ -1370,6 +1395,10 @@ DEFINITIONS_SCRIPT = "dump_message_definitions.py"
 #: The script a cluster pod's file agent container runs: it ships the growth of the run's
 #: line files and bags while the run runs (:mod:`robovast.execution.data.file_agent`).
 FILE_AGENT_SCRIPT = "file_agent.py"
+
+#: The script every delivery a pod makes runs: it asks the data plane what the target holds
+#: and writes a tar of the rest (:mod:`robovast.execution.data.deliver`).
+DELIVER_SCRIPT = "deliver.py"
 
 #: The rosbag2 storage preset both recorders of a run are started with: ``noChunking``, so
 #: each message reaches the bag file as it is written and a bag is readable while it records.
@@ -1827,6 +1856,11 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
     agent_src = str(files('robovast.execution.data').joinpath(FILE_AGENT_SCRIPT))
     shutil.copy2(agent_src, os.path.join(campaign_transient_dir, FILE_AGENT_SCRIPT))
 
+    # The sender of a scenario pod's delivery (see its module docstring): mounted at
+    # /config like the agent, from where the pod's uploader runs it.
+    deliver_src = str(files('robovast.execution.data').joinpath(DELIVER_SCRIPT))
+    shutil.copy2(deliver_src, os.path.join(campaign_transient_dir, DELIVER_SCRIPT))
+
     # The definitions writer the scenario container runs at the end of a run, beside each bag
     # (see its module docstring): mounted at /config like the monitor.
     definitions_src = str(files('robovast.execution.data').joinpath(DEFINITIONS_SCRIPT))
@@ -2036,16 +2070,13 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
                           default_flow_style=False, sort_keys=False)
 
         # What the run's ROS bag leaves out of "every topic", and why: the simulator's streams
-        # it computes only on demand (`recording_left_out`). Frozen at composition, so every
+        # its own recording gives or it computes only on demand (`recording_left_out`), each
+        # with how it is given. Frozen at composition, so every
         # run of this configuration records the same topic set, and a topic absent from the
         # bag is explained here rather than only in a log line.
         left_out = ((config_data.get("recording") or {}).get("ros2") or {}).get("left_out")
         if left_out is not None:
-            os.makedirs(run_config_dir, exist_ok=True)
-            with open(os.path.join(run_config_dir, RECORDING_CONFIG_FILE), "w") as f:
-                yaml.dump({"ros2": {"left_out": list(left_out),
-                                    "reason": LEFT_OUT_REASON}}, f,
-                          default_flow_style=False, sort_keys=False)
+            write_recording_config(run_config_dir, left_out)
 
         # The same, for how the system under test is configured. The rewritten files are
         # what the cell runs; this is what a reader consults to see which factor produced
@@ -2203,6 +2234,7 @@ JOB_LINKS_MANIFEST = "job_links.yaml"
 RESERVED_CONFIG_MOUNT_NAMES = frozenset({
     "entrypoint.sh", "secondary_entrypoint.sh",
     "collect_sysinfo.py", "monitor_resources.py", DEFINITIONS_SCRIPT, FILE_AGENT_SCRIPT,
+    DELIVER_SCRIPT,
     MCAP_STORAGE_CONFIG,
     "configurations.yaml", JOB_LINKS_MANIFEST,
     "scenario.config", "scenario.params.yaml",

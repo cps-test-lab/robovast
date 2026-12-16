@@ -27,8 +27,11 @@ from robovast.common.variation.container_runner import ContainerSpec
 from robovast.common.simulators import (ContainerQuery, SimulatorBackend, checked_streams,
                                         declares_on_demand_streams, sim_on_demand_streams)
 
-CAMERA = {"topic": "/oakd/rgb/preview/image_raw", "type": "sensor_msgs/msg/Image"}
-DEPTH = {"topic": "/oakd/rgb/preview/depth", "type": "sensor_msgs/msg/Image"}
+CAMERA = {"topic": "/oakd/rgb/preview/image_raw", "type": "sensor_msgs/msg/Image",
+          "given_as": "on_demand"}
+DEPTH = {"topic": "/oakd/rgb/preview/depth", "type": "sensor_msgs/msg/Image",
+         "given_as": "on_demand"}
+ODOM = {"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}
 
 
 class StageConfig(BaseModel):
@@ -125,6 +128,10 @@ def test_the_reply_is_checked_and_sorted():
     # recorded while the record says it was left out.
     with pytest.raises(ValueError, match="fully qualified"):
         checked_streams([{"topic": "oakd/rgb/image_raw", "type": ""}], "x")
+    # A row without how it is given is a stream computed on demand; any other word is refused.
+    assert checked_streams([{"topic": "/a", "type": "t"}], "x")[0]["given_as"] == "on_demand"
+    with pytest.raises(ValueError, match="given as 'somehow'"):
+        checked_streams([{"topic": "/a", "type": "t", "given_as": "somehow"}], "x")
 
 
 # -- composition freezes the answer into each configuration --------------------------------
@@ -148,6 +155,26 @@ def test_a_stream_the_results_side_names_is_kept(tmp_path, asked):
     panels = [{"camera": {"topic": CAMERA["topic"]}}]
     configs = _compose(_parameters(panels=panels), [{"name": "a"}], tmp_path)
     assert configs[0]["recording"]["ros2"]["left_out"] == [DEPTH]
+
+
+def test_a_stored_stream_the_results_side_names_is_left_out_all_the_same():
+    """Its table is read from the simulator's recording; only a drawn one stays in the bag."""
+    from robovast.common.config_generation import left_out_streams
+    parameters = {"results_processing": {"postprocessing": [
+        {"rosbags_to_csv": {"topics": ["/odom"]}}]}, "visualization": {"results": {
+            "run_view": {"panels": [{"camera": {"topic": CAMERA["topic"]}}]}}}}
+    assert left_out_streams(parameters, [CAMERA, DEPTH, ODOM]) == [DEPTH, ODOM]
+
+
+def test_the_record_of_a_configuration_says_why_each_kind_was_left_out(tmp_path):
+    import yaml
+
+    from robovast.common.execution import LEFT_OUT_REASONS, write_recording_config
+    path = write_recording_config(str(tmp_path / "a" / "_config"), [CAMERA, ODOM])
+    doc = yaml.safe_load(open(path, encoding="utf-8"))
+    assert doc["ros2"]["left_out"] == [CAMERA, ODOM]
+    assert doc["ros2"]["reasons"] == {"on_demand": LEFT_OUT_REASONS["on_demand"],
+                                      "stored": LEFT_OUT_REASONS["stored"]}
 
 
 def test_an_unanswerable_query_fails_composition(tmp_path, asked):

@@ -1467,16 +1467,19 @@ def query_on_demand_streams(execution, block, vast_dir, *, image_project=None,
 
 
 def left_out_streams(parameters, streams) -> list:
-    """*streams* less those the campaign itself names for its results side.
+    """*streams* less the drawn ones the campaign itself names for its results side.
 
-    A decoder entry or a camera panel naming a topic is the campaign asking for it, as surely
-    as listing it under ``execution.recording.ros2.topics`` -- and validation already holds
-    every such topic to be recorded -- so it is never left out.
+    A decoder entry or a camera panel naming a camera topic is the campaign asking for it in
+    its bag, as surely as listing it under ``execution.recording.ros2.topics``, and a video
+    of it at the campaign's end would otherwise mean drawing every run again -- so it is
+    never left out. A ``stored`` topic the results side names is left out all the same: its
+    table is read from the simulator's recording.
     """
     from robovast.common.config_validation import \
         named_recorded_topics  # pylint: disable=import-outside-toplevel
     named = {topic for topic, _field in named_recorded_topics(parameters or {})}
-    return [s for s in (streams or []) if s["topic"] not in named]
+    return [s for s in (streams or [])
+            if s["topic"] not in named or s.get("given_as") == "stored"]
 
 
 def _resolve_recording_left_out(configs, parameters, vast_dir, blocks, **query_kwargs):

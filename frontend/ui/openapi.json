@@ -1520,6 +1520,49 @@
         "title": "ExecStopResult",
         "type": "object"
       },
+      "ExportBags": {
+        "description": "Where writing the runs' whole bags has got to, in an export that writes any.\n\nOnly the runs whose recording gives a part their live bag left out are written; the\nothers ship as recorded and are not counted here.",
+        "properties": {
+          "failed": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Failed",
+            "type": "object"
+          },
+          "incomplete": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Incomplete",
+            "type": "object"
+          },
+          "runs": {
+            "default": 0,
+            "title": "Runs",
+            "type": "integer"
+          },
+          "stage": {
+            "default": "",
+            "title": "Stage",
+            "type": "string"
+          },
+          "written": {
+            "default": 0,
+            "title": "Written",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "failed",
+          "incomplete",
+          "runs",
+          "stage",
+          "written"
+        ],
+        "title": "ExportBags",
+        "type": "object"
+      },
       "ExportRef": {
         "description": "A started export: its id, and where its file will be once it is done.",
         "properties": {
@@ -1546,6 +1589,7 @@
             "default": "none",
             "enum": [
               "none",
+              "live",
               "mcap",
               "sqlite3"
             ],
@@ -1565,6 +1609,20 @@
             "default": true,
             "title": "Records",
             "type": "boolean"
+          },
+          "runs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runs"
           },
           "tables": {
             "anyOf": [
@@ -1587,6 +1645,16 @@
       "ExportStatus": {
         "description": "Where one export has got to (poll like an image build's :class:`ImageBuildStatus`).",
         "properties": {
+          "bags": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExportBags"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "bytes": {
             "default": 0,
             "title": "Bytes",
@@ -1637,6 +1705,7 @@
           }
         },
         "required": [
+          "bags",
           "bytes",
           "done",
           "error",
@@ -1745,6 +1814,84 @@
           "level"
         ],
         "title": "HealthFinding",
+        "type": "object"
+      },
+      "Held": {
+        "description": "The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file\nno longer than the sender's. A file not named is held by no answer, and is sent\nwhole.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldCopy"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "Held",
+        "type": "object"
+      },
+      "HeldCopy": {
+        "description": "What the tree holds of one asked-about file: its copy's size and SHA-256.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "size"
+        ],
+        "title": "HeldCopy",
+        "type": "object"
+      },
+      "HeldFile": {
+        "description": "A file a sender is about to deliver: its path in the tree and its size.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0.0,
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size"
+        ],
+        "title": "HeldFile",
+        "type": "object"
+      },
+      "HeldQuery": {
+        "description": "What a sender asks before it delivers: which of these the tree already holds.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldFile"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "HeldQuery",
         "type": "object"
       },
       "ImageBuildError": {
@@ -2716,6 +2863,16 @@
             "title": "Files",
             "type": "integer"
           },
+          "held_bytes": {
+            "default": 0,
+            "title": "Held Bytes",
+            "type": "integer"
+          },
+          "held_files": {
+            "default": 0,
+            "title": "Held Files",
+            "type": "integer"
+          },
           "refused": {
             "items": {
               "type": "string"
@@ -2734,6 +2891,8 @@
         "required": [
           "bytes",
           "files",
+          "held_bytes",
+          "held_files",
           "refused",
           "resync"
         ],
@@ -9318,6 +9477,57 @@
       }
     },
     "/data/campaigns/{campaign_id}/outputs": {
+      "post": {
+        "description": "What the campaign holds of the files a pod is about to deliver.\n\nAsked before the ``PUT`` on the same path, so a pod sends only what the campaign\ndoes not hold. The data plane reads each copy it answers for, so it runs on a\nworker under the uploads' limiter: it is the same disk.",
+        "operationId": "campaign_outputs_held_data_campaigns__campaign_id__outputs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "campaign_id",
+            "required": true,
+            "schema": {
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Campaign Outputs Held",
+        "tags": [
+          "data"
+        ]
+      },
       "put": {
         "description": "Take a tar of run outputs into the campaign. Streamed, never buffered.\n\nA campaign that is not here is a 404, reached before any member is written: the\nsource resolves the directory before it reads the stream.",
         "operationId": "upload_campaign_outputs_data_campaigns__campaign_id__outputs_put",
@@ -9500,6 +9710,57 @@
           }
         },
         "summary": "Download Staged",
+        "tags": [
+          "data"
+        ]
+      },
+      "post": {
+        "description": "What the staged slot holds of the files a pod is about to deliver into it.",
+        "operationId": "staged_held_data_staged__slot__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "title": "Slot",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Staged Held",
         "tags": [
           "data"
         ]

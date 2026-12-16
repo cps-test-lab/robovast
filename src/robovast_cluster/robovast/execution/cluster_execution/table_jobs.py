@@ -61,7 +61,7 @@ from robovast.results_processing.table_parts import (Part, clear_parts, merge_pa
 from .campaign_job import campaign_job_manifest, pin_campaign_job
 from .cluster_execution import _label_safe_campaign
 from .node_admission import JobSizing
-from .pod_access import campaign_pod_env, deliver_command, fetch_command
+from .pod_access import DELIVER_MODULE, campaign_pod_env, deliver_command, fetch_command
 from .shrinking_jobs import Item, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
@@ -177,7 +177,10 @@ class TablePods:
              f"{WORK_DIR}/{self.campaign_id}", "--part", part.name, "--generation", str(level),
              "--workers", str(workers), "--out", f"{WORK_DIR}/out"]
             + [a for t in (tables or []) for a in ("--table", t)]))
-        deliver = deliver_command(f"{WORK_DIR}/out", f"/campaigns/{self.campaign_id}/outputs")
+        # The build container runs the controller image, which carries robovast and so the
+        # sender of the service that made this Job, whatever release composed the campaign.
+        deliver = deliver_command(["python3", "-m", DELIVER_MODULE], f"{WORK_DIR}/out",
+                                  f"/campaigns/{self.campaign_id}/outputs")
         resources = {"requests": {"cpu": str(cpu), "memory": str(memory),
                                   "ephemeral-storage": str(ephemeral)},
                      "limits": {"cpu": str(cpu), "memory": str(memory)}}

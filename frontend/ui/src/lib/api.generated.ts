@@ -1455,7 +1455,15 @@ export interface paths {
          *     source resolves the directory before it reads the stream.
          */
         put: operations["upload_campaign_outputs_data_campaigns__campaign_id__outputs_put"];
-        post?: never;
+        /**
+         * Campaign Outputs Held
+         * @description What the campaign holds of the files a pod is about to deliver.
+         *
+         *     Asked before the ``PUT`` on the same path, so a pod sends only what the campaign
+         *     does not hold. The data plane reads each copy it answers for, so it runs on a
+         *     worker under the uploads' limiter: it is the same disk.
+         */
+        post: operations["campaign_outputs_held_data_campaigns__campaign_id__outputs_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1504,7 +1512,11 @@ export interface paths {
          * @description Take a tar into the staged slot *slot*, creating it.
          */
         put: operations["upload_staged_data_staged__slot__put"];
-        post?: never;
+        /**
+         * Staged Held
+         * @description What the staged slot holds of the files a pod is about to deliver into it.
+         */
+        post: operations["staged_held_data_staged__slot__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3075,6 +3087,38 @@ export interface components {
             target: string | null;
         };
         /**
+         * ExportBags
+         * @description Where writing the runs' whole bags has got to, in an export that writes any.
+         *
+         *     Only the runs whose recording gives a part their live bag left out are written; the
+         *     others ship as recorded and are not counted here.
+         */
+        ExportBags: {
+            /** Failed */
+            failed: {
+                [key: string]: string;
+            };
+            /** Incomplete */
+            incomplete: {
+                [key: string]: string;
+            };
+            /**
+             * Runs
+             * @default 0
+             */
+            runs: number;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Written
+             * @default 0
+             */
+            written: number;
+        };
+        /**
          * ExportRef
          * @description A started export: its id, and where its file will be once it is done.
          */
@@ -3101,7 +3145,7 @@ export interface components {
              * @default none
              * @enum {string}
              */
-            bags: "none" | "mcap" | "sqlite3";
+            bags: "none" | "live" | "mcap" | "sqlite3";
             /**
              * Format
              * @default parquet
@@ -3113,6 +3157,8 @@ export interface components {
              * @default true
              */
             records: boolean;
+            /** Runs */
+            runs?: string[] | null;
             /** Tables */
             tables?: string[] | null;
         };
@@ -3121,6 +3167,7 @@ export interface components {
          * @description Where one export has got to (poll like an image build's :class:`ImageBuildStatus`).
          */
         ExportStatus: {
+            bags: components["schemas"]["ExportBags"] | null;
             /**
              * Bytes
              * @default 0
@@ -3219,6 +3266,46 @@ export interface components {
             job_name: string;
             /** Level */
             level: string;
+        };
+        /**
+         * Held
+         * @description The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+         *     no longer than the sender's. A file not named is held by no answer, and is sent
+         *     whole.
+         */
+        Held: {
+            /** Files */
+            files: components["schemas"]["HeldCopy"][];
+        };
+        /**
+         * HeldCopy
+         * @description What the tree holds of one asked-about file: its copy's size and SHA-256.
+         */
+        HeldCopy: {
+            /** Path */
+            path: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldFile
+         * @description A file a sender is about to deliver: its path in the tree and its size.
+         */
+        HeldFile: {
+            /** Path */
+            path: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldQuery
+         * @description What a sender asks before it delivers: which of these the tree already holds.
+         */
+        HeldQuery: {
+            /** Files */
+            files: components["schemas"]["HeldFile"][];
         };
         /**
          * ImageBuildError
@@ -3836,6 +3923,16 @@ export interface components {
              * @default 0
              */
             files: number;
+            /**
+             * Held Bytes
+             * @default 0
+             */
+            held_bytes: number;
+            /**
+             * Held Files
+             * @default 0
+             */
+            held_files: number;
             /** Refused */
             refused: string[];
             /** Resync */
@@ -7766,6 +7863,41 @@ export interface operations {
             };
         };
     };
+    campaign_outputs_held_data_campaigns__campaign_id__outputs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                campaign_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_campaign_points_data_campaigns__campaign_id__points_get: {
         parameters: {
             query: {
@@ -7864,6 +7996,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OutputsIngested"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    staged_held_data_staged__slot__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slot: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
                 };
             };
             /** @description Validation Error */

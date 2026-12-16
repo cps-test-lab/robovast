@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional
 
 from .definitions import SIDECAR_NAME, TypeCatalog
-from .framing import Channel, McapTail, Message, Metadata, Schema
+from .framing import Channel, McapFormatError, McapTail, Message, Metadata, Schema
 from .handlers import Handler, HandlerError, SimClock
 from .registry import ROQSIM_BAG
 
@@ -199,53 +199,58 @@ def decode_bag(bag_dir: str, handlers: Iterable[Handler]) -> BagReport:
         # Schema and channel ids are per file: each segment is read with fresh maps, and
         # rosbag2 writes a segment's own schema and channel records into it.
         tail = McapTail(path)
-        for record in tail.read():
-            if isinstance(record, Schema):
-                catalog.add_schema(record)
-                continue
-            if isinstance(record, Channel):
-                typename = channel_type(record, tail.schemas)
-                recorded.setdefault(record.topic, typename)
-                report.topics.setdefault(record.topic, TopicStats(type=typename))
-                for handler in list(wanted.get(record.topic, ())):
-                    try:
-                        handler.channel(record.topic, record.message_encoding, record.metadata)
-                    except Exception as exc:  # noqa: BLE001
-                        fail(handler, exc)
-                continue
-            if isinstance(record, Metadata):
-                for handler in list(active):
-                    try:
-                        handler.metadata(record.name, record.metadata)
-                    except Exception as exc:  # noqa: BLE001
-                        fail(handler, exc)
-                continue
-            if not isinstance(record, Message):
-                continue
-            channel = tail.channels.get(record.channel_id)
-            if channel is None:
-                continue
-            stats = report.topics[channel.topic]
-            stats.messages += 1
-            stats.bytes += len(record.data)
-            reset(resets.stamp(path, channel.topic, record.log_time))
-            readers = wanted.get(channel.topic)
-            if not readers or stats.undecodable:
-                continue
-            encoding = channel.message_encoding
-            if not catalog.ensure(stats.type, encoding):
-                stats.undecodable = catalog.missing([stats.type])[stats.type]
-                continue
-            try:
-                msg = catalog.deserialize(record.data, stats.type, encoding)
-            except Exception as exc:  # noqa: BLE001 - a message that does not match its schema
-                stats.undecodable = f"a message does not decode as {stats.type}: {exc}"
-                continue
-            for handler in list(readers):
+        try:
+            for record in tail.read():
+                if isinstance(record, Schema):
+                    catalog.add_schema(record)
+                    continue
+                if isinstance(record, Channel):
+                    typename = channel_type(record, tail.schemas)
+                    recorded.setdefault(record.topic, typename)
+                    report.topics.setdefault(record.topic, TopicStats(type=typename))
+                    for handler in list(wanted.get(record.topic, ())):
+                        try:
+                            handler.channel(record.topic, record.message_encoding, record.metadata)
+                        except Exception as exc:  # noqa: BLE001
+                            fail(handler, exc)
+                    continue
+                if isinstance(record, Metadata):
+                    for handler in list(active):
+                        try:
+                            handler.metadata(record.name, record.metadata)
+                        except Exception as exc:  # noqa: BLE001
+                            fail(handler, exc)
+                    continue
+                if not isinstance(record, Message):
+                    continue
+                channel = tail.channels.get(record.channel_id)
+                if channel is None:
+                    continue
+                stats = report.topics[channel.topic]
+                stats.messages += 1
+                stats.bytes += len(record.data)
+                reset(resets.stamp(path, channel.topic, record.log_time))
+                readers = wanted.get(channel.topic)
+                if not readers or stats.undecodable:
+                    continue
+                encoding = channel.message_encoding
+                if not catalog.ensure(stats.type, encoding):
+                    stats.undecodable = catalog.missing([stats.type])[stats.type]
+                    continue
                 try:
-                    handler.message(channel.topic, msg, stats.type, record.log_time)
-                except Exception as exc:  # noqa: BLE001
-                    fail(handler, exc)
+                    msg = catalog.deserialize(record.data, stats.type, encoding)
+                except Exception as exc:  # noqa: BLE001 - a message that does not match its schema
+                    stats.undecodable = f"a message does not decode as {stats.type}: {exc}"
+                    continue
+                for handler in list(readers):
+                    try:
+                        handler.message(channel.topic, msg, stats.type, record.log_time)
+                    except Exception as exc:  # noqa: BLE001
+                        fail(handler, exc)
+        except McapFormatError as exc:
+            # A damaged file: every table still reading it fails, naming the file and where.
+            reset(f"{os.path.basename(path)} cannot be read: {exc}")
+            break
         report.bytes_read[path] = tail.offset
 
     for handler in list(active):

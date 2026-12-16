@@ -111,6 +111,17 @@ def _reference(campaign, tmp_path):
     return Campaign(str(whole), workers=1).sql(QUERY).to_dict("records")
 
 
+def test_a_part_delivers_with_the_sender_of_its_image(campaign, tmp_path, monkeypatch):
+    """The build runs the controller image, which carries the sender: nothing of it is
+    needed from the campaign, whichever release composed it."""
+    cluster = _Cluster(campaign, tmp_path)
+    _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(None)
+    build = cluster.manifests[0]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    assert ("; python3 -m robovast.execution.data.deliver /work/out "
+            f"/campaigns/{campaign.name}/outputs --status " in build)
+    assert "| python3 -m robovast.execution.data.deliver --check-reply --status " in build
+
+
 def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(
         campaign, tmp_path, monkeypatch):
     want = _reference(campaign, tmp_path)
