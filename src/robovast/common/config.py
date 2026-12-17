@@ -3107,29 +3107,48 @@ def _drop_archived_local(config: dict) -> dict:
     return config
 
 
-def _drop_archived_unrun_commands(config: dict) -> dict:
-    """A copy of an archived *config* without the commands no run starts.
+def archived_unrun_command_drops(config: dict) -> list[tuple[str, ...]]:
+    """Key paths of the commands an *archived* campaign ran with and never started.
 
     The ones :meth:`ExecutionConfig._the_scenario_container_runs_no_command` refuses: the
-    campaign ran its scenario with them ignored, so reading it again drops them, each logged.
+    scenario container ran scenario-execution whatever its ``command`` said, and so did a
+    simulation a backend stepped inside it. Serves :func:`validate_config`'s lenient mode and
+    the staged copy of a re-run, through :func:`archived_drops`.
     """
-    containers = (config.get("execution") or {}).get("containers")
+    execution = config.get("execution") if isinstance(config, dict) else None
+    containers = execution.get("containers") if isinstance(execution, dict) else None
     if not isinstance(containers, dict):
-        return config
-    unrun = []
+        return []
+    drops = []
     scenario = containers.get(SCENARIO_CONTAINER)
     if isinstance(scenario, dict) and scenario.get("command"):
-        unrun.append(SCENARIO_CONTAINER)
+        drops.append(("execution", "containers", SCENARIO_CONTAINER, "command"))
     simulation = containers.get(SIMULATION_CONTAINER)
     if (isinstance(simulation, dict) and simulation.get("backend") and simulation.get("command")
-            and config["execution"].get("mode", "auto") == "base"):
-        unrun.append(SIMULATION_CONTAINER)
-    if not unrun:
+            and execution.get("mode", "auto") == "base"):
+        drops.append(("execution", "containers", SIMULATION_CONTAINER, "command"))
+    return drops
+
+
+def archived_drops(config: dict) -> list[tuple[str, ...]]:
+    """Every key path an *archived* config loses before the strict path reads it again.
+
+    :func:`archived_kubernetes_drops` and :func:`archived_unrun_command_drops`: keys the
+    campaign ran with and that changed nothing, which a re-run's staged copy and a workspace
+    seeded from the campaign must not carry, or their launch is refused.
+    """
+    return archived_kubernetes_drops(config) + archived_unrun_command_drops(config)
+
+
+def _drop_archived_unrun_commands(config: dict) -> dict:
+    """A copy of *config* without :func:`archived_unrun_command_drops`, each logged."""
+    drops = archived_unrun_command_drops(config)
+    if not drops:
         return config
     config = copy.deepcopy(config)
-    for name in unrun:
-        del config["execution"]["containers"][name]["command"]
-        logger.warning("execution.containers.%s.command was never run; it is dropped", name)
+    for path in drops:
+        del config["execution"]["containers"][path[2]]["command"]
+        logger.warning("%s was never run; it is dropped", ".".join(path))
     return config
 
 
