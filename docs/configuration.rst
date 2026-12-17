@@ -966,9 +966,12 @@ Every block takes the same keys:
    included. Declaring this key alone is enough to make RoboVAST build the image. Full story:
    :ref:`ROS packages built from source <ros-packages>`.
 ``command``
-   What the container runs. Omitted for the roles RoboVAST drives itself — the scenario
-   runner, and a sidecar's scenario-execution server (which is what makes it drivable
-   from a scenario with ``remote()``). Required for an ad-hoc container.
+   What the container runs. Omitted for a sidecar RoboVAST drives itself, which then runs a
+   scenario-execution server (what makes it drivable from a scenario with ``remote()``).
+   Required for an ad-hoc container. **Refused on** ``scenario``, which always runs
+   scenario-execution on ``scenario_file``, and on a ``simulation`` stepped inside it
+   (a backend with ``mode: base``): a program a run needs is started from the scenario
+   (``run_process``) or given a container of its own.
 ``resources``
    ``cpu`` / ``memory``, per container. See :ref:`resources <config-resources>`.
 ``backend``
