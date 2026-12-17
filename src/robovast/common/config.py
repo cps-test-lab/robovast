@@ -3093,6 +3093,7 @@ def validate_config(config: dict, strict: bool = True):
         config = _drop_unknown_execution_keys(config)
         config = _drop_archived_kubernetes_keys(config)
         config = _drop_archived_local(config)
+        config = _drop_archived_unrun_commands(config)
     return get_validated_config(config, ConfigV1)
 
 
@@ -3103,6 +3104,32 @@ def _drop_archived_local(config: dict) -> dict:
     config = copy.deepcopy(config)
     del config["execution"]["local"]
     logger.warning("execution.local applies to no run; it is dropped")
+    return config
+
+
+def _drop_archived_unrun_commands(config: dict) -> dict:
+    """A copy of an archived *config* without the commands no run starts.
+
+    The ones :meth:`ExecutionConfig._the_scenario_container_runs_no_command` refuses: the
+    campaign ran its scenario with them ignored, so reading it again drops them, each logged.
+    """
+    containers = (config.get("execution") or {}).get("containers")
+    if not isinstance(containers, dict):
+        return config
+    unrun = []
+    scenario = containers.get(SCENARIO_CONTAINER)
+    if isinstance(scenario, dict) and scenario.get("command"):
+        unrun.append(SCENARIO_CONTAINER)
+    simulation = containers.get(SIMULATION_CONTAINER)
+    if (isinstance(simulation, dict) and simulation.get("backend") and simulation.get("command")
+            and config["execution"].get("mode", "auto") == "base"):
+        unrun.append(SIMULATION_CONTAINER)
+    if not unrun:
+        return config
+    config = copy.deepcopy(config)
+    for name in unrun:
+        del config["execution"]["containers"][name]["command"]
+        logger.warning("execution.containers.%s.command was never run; it is dropped", name)
     return config
 
 

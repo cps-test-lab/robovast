@@ -118,6 +118,25 @@ def test_a_simulation_in_its_own_container_keeps_its_command():
     assert sim.command == ["sim"]
 
 
+def test_an_archived_campaign_with_a_never_run_command_still_reads():
+    """A finished campaign ran its scenario with these commands ignored; reading it again
+    (retrigger, a workspace from a campaign) drops them rather than refusing the campaign."""
+    cfg = _cfg(scenario={"command": ["python3", "-m", "runner"]},
+               simulation={"backend": "roqsim", "command": ["sim"]})
+    cfg["execution"]["mode"] = "base"
+    containers = validate_config(cfg, strict=False).execution.containers
+    assert containers["scenario"].command is None
+    assert containers["simulation"].command is None
+    assert cfg["execution"]["containers"]["scenario"]["command"] == ["python3", "-m", "runner"]
+
+
+def test_an_archived_simulation_in_its_own_container_keeps_its_command():
+    cfg = _cfg(simulation={"backend": "roqsim", "command": ["sim"]})
+    cfg["execution"]["mode"] = "ros2"
+    sim = validate_config(cfg, strict=False).execution.containers["simulation"]
+    assert sim.command == ["sim"]
+
+
 def test_mode_auto_is_refused_with_a_backend():
     """``auto`` is resolved inside the container by testing for ros2 on PATH, so the
     same .vast would get a different topology in a different image — silently."""
