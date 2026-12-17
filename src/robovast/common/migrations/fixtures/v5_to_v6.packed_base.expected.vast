@@ -1,4 +1,4 @@
-# GENERATED GOLDEN -- do not hand-edit.
+# GOLDEN -- do not hand-edit; written once from the step, no tool regenerates it.
 # The exact output of migrations/config/v5_to_v6.py applied to v5_to_v6.packed_base.input.vast.
 # Editing it means editing history, which is what test_step_golden_case exists
 # to refuse.
