@@ -364,6 +364,18 @@ def test_a_simulation_that_does_not_resolve_is_named_as_such(tmp_path, simulatio
     assert "does not resolve here" in out.stdout, out.stdout
 
 
+@pytest.mark.parametrize("body", ["pass", "reset = 3"])
+def test_a_simulation_without_a_reset_is_named_as_such(tmp_path, body):
+    """A class with no reset() to inspect fails the job in one line naming the simulation,
+    not with a traceback."""
+    (tmp_path / "nosim.py").write_text(f"class Sim:\n    {body}\n")
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation=f"{tmp_path}/nosim.py:Sim")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "has no reset() to inspect" in out.stdout, out.stdout
+    assert "Traceback" not in out.stdout, out.stdout
+
+
 def test_a_job_of_one_run_is_not_checked(tmp_path):
     out = _packing_check(tmp_path, {**_PACKED, "RUN_OUTPUT_DIR": "/out/cell/0"},
                          marker=False, reset_args="world=None")

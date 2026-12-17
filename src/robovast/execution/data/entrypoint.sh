@@ -363,7 +363,11 @@ try:
         cls = found[0]
 except Exception as error:  # every way the reference fails to resolve is reported as one
     sys.exit(f"its simulation {spec} does not resolve here ({type(error).__name__}: {error})")
-if "output_dir" not in inspect.signature(cls.reset).parameters:
+try:
+    reset_params = inspect.signature(cls.reset).parameters
+except (AttributeError, TypeError, ValueError) as error:
+    sys.exit(f"its simulation {spec} has no reset() to inspect ({type(error).__name__}: {error})")
+if "output_dir" not in reset_params:
     sys.exit(f"its simulation {spec} has a reset() that takes no output_dir")
 ' "${SIMULATION}" 2>&1); then
             log "ERROR: This job holds several runs (execution.runs_per_job), and cannot give each run its own directory: ${reason}. Fix that, or use runs_per_job: 1."
