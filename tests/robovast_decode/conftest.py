@@ -91,11 +91,68 @@ def roqsim_wall_time(t: float, span: float) -> float:
     return ROQSIM_WALL_START + half / 1.25 + 0.5 + (t - half)
 
 
+#: The rows of a ``cbor`` ``poses`` message's array, as the channel's ``fields`` states them.
+ROQSIM_POSE_FIELDS = ["x", "y", "z", "qx", "qy", "qz", "qw", "vx", "vy", "vz", "wx", "wy", "wz"]
+#: The decimals a track value is rounded to, and a ``cbor`` track's integers are in.
+ROQSIM_DECIMALS = 6
+
+
+def _cbor_head(major: int, value: int) -> bytes:
+    import struct
+
+    if value < 24:
+        return bytes([(major << 5) | value])
+    for info, fmt, limit in ((24, ">B", 1 << 8), (25, ">H", 1 << 16), (26, ">I", 1 << 32)):
+        if value < limit:
+            return bytes([(major << 5) | info]) + struct.pack(fmt, value)
+    return bytes([(major << 5) | 27]) + struct.pack(">Q", value)
+
+
+def _cbor_text(text: str) -> bytes:
+    data = text.encode()
+    return _cbor_head(3, len(data)) + data
+
+
+def _cbor_int64s(values) -> bytes:
+    """An RFC 8746 little-endian int64 typed array (tag 79)."""
+    import struct
+
+    data = struct.pack(f"<{len(values)}q", *values)
+    return _cbor_head(6, 79) + _cbor_head(2, len(data)) + data
+
+
+def roqsim_cbor_sample(t: float, w: float, key: str, micro) -> bytes:
+    """A ``cbor`` track message ``{"t", "w", key}``, written here byte by byte so the tests
+    import no simulator. *micro* is a list of integers, or a list of rows for a 2-D array
+    (RFC 8746 tag 40 around the row-major int64 array)."""
+    import struct
+
+    if micro and isinstance(micro[0], list):
+        dims = _cbor_head(4, 2) + _cbor_head(0, len(micro)) + _cbor_head(0, len(micro[0]))
+        array = (_cbor_head(6, 40) + _cbor_head(4, 2) + dims
+                 + _cbor_int64s([v for row in micro for v in row]))
+    else:
+        array = _cbor_int64s(list(micro))
+    return (_cbor_head(5, 3) + _cbor_text("t") + b"\xfb" + struct.pack(">d", t)
+            + _cbor_text("w") + b"\xfb" + struct.pack(">d", w) + _cbor_text(key) + array)
+
+
+def _micro(value: float) -> int:
+    """*value*, already rounded to :data:`ROQSIM_DECIMALS`, as that many decimals' integer."""
+    return int(round(value * 10 ** ROQSIM_DECIMALS))
+
+
 def write_roqsim_mcap(path: Path, samples: int = ROQSIM_SAMPLES, chunk_size: int = 2048,
                       finish: bool = True, meta: dict | None = None,
-                      times: list | None = None) -> Path:
+                      times: list | None = None, encoding: str = "json",
+                      pose_metadata: dict | None = None) -> Path:
     """A recording in roqsim's shape: its four channels, chunked zstd, its metadata at start
     and again at close, the entity roster changing halfway.
+
+    *encoding* is that of the ``poses`` and ``joints`` channels: ``json``, a document naming
+    every value; ``cbor``, integers in micro-units with the names in the channel's metadata.
+    Both hold the same values, rounded to six decimals. *pose_metadata* replaces the ``cbor``
+    ``poses`` channel's metadata.
 
     *chunk_size* is small so the file is many chunks and a reader following it sees the rows
     arrive in batches. With *finish* false the writer is dropped without its footer, as a
@@ -119,9 +176,22 @@ def write_roqsim_mcap(path: Path, samples: int = ROQSIM_SAMPLES, chunk_size: int
                             {"json": json.dumps({"entities": ROQSIM_ROSTER_START})})
         state = writer.register_channel("state", "roqsim.state", 0)
         channels = {}
+        track_metadata = {
+            "poses": {"bodies": json.dumps(list(ROQSIM_BODIES)),
+                      "fields": json.dumps(ROQSIM_POSE_FIELDS),
+                      "decimals": str(ROQSIM_DECIMALS)},
+            "joints": {"joints": json.dumps(list(ROQSIM_JOINTS)),
+                       "decimals": str(ROQSIM_DECIMALS)},
+        }
+        if pose_metadata is not None:
+            track_metadata["poses"] = pose_metadata
         for name in ("poses", "joints", "clock"):
             sid = writer.register_schema(f"roqsim.{name}", "jsonschema", b'{"type": "object"}')
-            channels[name] = writer.register_channel(name, "json", sid)
+            if name == "clock" or encoding == "json":
+                channels[name] = writer.register_channel(name, "json", sid)
+            else:
+                channels[name] = writer.register_channel(name, encoding, sid,
+                                                         track_metadata[name])
         for i in range(samples if times is None else len(times)):
             t = i * den / num if times is None else times[i]
             w = roqsim_wall_time(t, samples * den / num)
@@ -129,14 +199,22 @@ def write_roqsim_mcap(path: Path, samples: int = ROQSIM_SAMPLES, chunk_size: int
             if i == samples // 2:
                 writer.add_metadata("roqsim.entities",
                                     {"json": json.dumps({"entities": ROQSIM_ROSTER_END})})
-            bodies = {b: [k + 0.1 * i, 2.0 * k, 0.0, 0.0, 0.0, 0.0, 1.0,
-                          0.1 * num / den, 0.0, 0.0, 0.0, 0.0, 0.0]
+            bodies = {b: [round(v, ROQSIM_DECIMALS) for v in (
+                          k + 0.1 * i, 2.0 * k, -1e-9 * i, 0.0, 0.0, 0.0, 1.0,
+                          0.1 * num / den, 0.0, 0.0, 0.0, 0.0, 1 / 3)]
                       for k, b in enumerate(ROQSIM_BODIES)}
-            writer.add_message(channels["poses"], log,
-                               json.dumps({"t": t, "w": w, "bodies": bodies}).encode(), pub, i)
-            writer.add_message(channels["joints"], log, json.dumps(
-                {"t": t, "w": w, "q": {j: 0.01 * i * (k + 1)
-                                        for k, j in enumerate(ROQSIM_JOINTS)}}).encode(), pub, i)
+            q = {j: round(0.01 * i * (k + 1), ROQSIM_DECIMALS)
+                 for k, j in enumerate(ROQSIM_JOINTS)}
+            if encoding == "json":
+                poses = json.dumps({"t": t, "w": w, "bodies": bodies}).encode()
+                joints = json.dumps({"t": t, "w": w, "q": q}).encode()
+            else:
+                rows = [[_micro(bodies[b][f]) for b in ROQSIM_BODIES]
+                        for f in range(len(ROQSIM_POSE_FIELDS))]
+                poses = roqsim_cbor_sample(t, w, "pose", rows)
+                joints = roqsim_cbor_sample(t, w, "q", [_micro(q[j]) for j in ROQSIM_JOINTS])
+            writer.add_message(channels["poses"], log, poses, pub, i)
+            writer.add_message(channels["joints"], log, joints, pub, i)
             writer.add_message(channels["clock"], log,
                                json.dumps({"wall_ts": w, "sim_ts": t}).encode(), pub, i)
             writer.add_message(state, log, struct.pack("<dd4f", t, w, 1.0, 2.0, 3.0, 4.0),
@@ -148,12 +226,13 @@ def write_roqsim_mcap(path: Path, samples: int = ROQSIM_SAMPLES, chunk_size: int
 
 
 def make_roqsim_campaign(root: Path, runs=(("cfg", 0),), verdict=True, samples=ROQSIM_SAMPLES,
-                         finish=True) -> Path:
+                         finish=True, encoding="json") -> Path:
     """A stepped-run campaign: every run carries roqsim's recording and nothing else -- no
-    scenario bag, no job."""
+    scenario bag, no job. *encoding* is that of its track channels."""
     for config, run_id in runs:
         run = root / config / str(run_id)
-        write_roqsim_mcap(run / "roqsim_bag" / "roqsim.mcap", samples=samples, finish=finish)
+        write_roqsim_mcap(run / "roqsim_bag" / "roqsim.mcap", samples=samples, finish=finish,
+                          encoding=encoding)
         if verdict:
             (run / "test.xml").write_text("<testsuite/>")
     (root / "_transient").mkdir(parents=True, exist_ok=True)

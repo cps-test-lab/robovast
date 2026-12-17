@@ -187,15 +187,24 @@ Hooks, all optional except as noted:
    of its own, whose ground truth is the ``*_gt`` frame its world publishes on ``/tf``. roqsim
    answers ``{table: sim_poses, entity_kind: robot}``: the robots' bodies in its recording.
 ``on_demand_streams(cfg, execution)`` / ``on_demand_from_reply(cfg, execution, reply)``
-   The ROS topics the simulator computes only while something subscribes, at a cost -- a
-   rendered camera image, a depth image, their compressed forms -- which a recording of every
-   topic :ref:`leaves out <recording-config>`: a list of ``{topic, type}`` with each topic
-   fully qualified, or a ``ContainerQuery`` answered at composition once per distinct ``sim``
-   block in the campaign's image, whose JSON reply ``on_demand_from_reply`` turns into that
-   list (by default it reads ``{"on_demand": [...]}``). A reply that cannot say fails
-   composition. ``None`` (the default) means the backend cannot say, and nothing is left out.
-   roqsim asks ``roqsim check --json`` with the configuration's overrides and leaves out every
-   ``lazy`` output whose ``cost`` is ``render``; its ray casts, a lidar scan among them, stay.
+   The ROS topics a recording of every topic :ref:`leaves out <recording-config>`, each with how
+   the simulator gives it (``given_as``): computed only while something subscribes, at a cost
+   (``on_demand``: a rendered camera image, a depth image, their compressed forms), or kept by
+   the simulator's own recording as published (``stored``) or to be drawn again (``rebuilt``).
+   A list of ``{topic, type, given_as}`` with each topic fully qualified, or a
+   ``ContainerQuery`` answered at composition once per distinct ``sim`` block in the campaign's
+   image, whose JSON reply ``on_demand_from_reply`` turns into that list (by default it reads
+   ``{"on_demand": [...]}``). A reply that cannot say fails composition. ``None`` (the default)
+   means the backend cannot say, and nothing is left out. roqsim asks ``roqsim check --json``
+   with the configuration's overrides: every ``lazy`` output whose ``cost`` is ``render`` is
+   ``on_demand``, and every other its recording keeps is its ``record``; ``/tf``,
+   ``/tf_static`` and ``/clock`` stay, and a report without ``record`` is refused.
+``rebuild_bag(cfg, execution, *, state, out, topics, start, stop)``
+   The command that writes, from a run's own recording, a ROS 2 bag of *topics* between
+   *start* and *stop*, as a ``ContainerQuery`` in the run's simulator image; what an export of
+   :ref:`whole bags <results-export>` runs for each run. ``None`` (the default) is a simulator
+   that cannot. roqsim's is ``roqsim rebuild --format rosbag``, whose JSON record says what its
+   cameras were drawn on against what the run drew on.
 ``default_panels(cfg, execution)``
    Run-view panels this backend contributes, as ``{<type>: <props>}`` entries — the panel
    that replays a recorded scene state, for a backend that records one; ``[]`` otherwise.
