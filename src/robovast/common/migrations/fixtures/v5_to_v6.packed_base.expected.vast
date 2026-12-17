@@ -1,0 +1,16 @@
+# GENERATED GOLDEN -- do not hand-edit.
+# The exact output of migrations/config/v5_to_v6.py applied to v5_to_v6.packed_base.input.vast.
+# Editing it means editing history, which is what test_step_golden_case exists
+# to refuse.
+version: 6
+metadata:
+  name: ladder_fixture_packed_base
+execution:
+  runs: 40
+  scenario_file: scenario.osc
+  mode: base
+  timeout: 30
+  runs_per_job: 20
+  containers:
+    scenario:
+      image: ghcr.io/cps-test-lab/robovast:latest

@@ -77,9 +77,9 @@ act on. The step, applied the same way to ``search.postprocessing``:
 
 **Version 5 → 6.** ``execution.timeout`` is the budget of one run, not of a job. A file that
 packed ``k`` runs behind ``timeout: T`` gets ``ceil(T / k)`` per run, the share it allotted
-each; at ``runs_per_job: 1`` ``timeout`` is left as written. ``runs_per_job`` is kept as
-written; more than one run per job outside ``mode: base`` is then refused by validation,
-naming the key (:ref:`runs_per_job <config-runs-per-job>`).
+each; at ``runs_per_job: 1`` ``timeout`` is left as written. ``runs_per_job`` is kept under
+``mode: base``, which still packs runs (:ref:`runs_per_job <config-runs-per-job>`), and dropped
+under every other mode, where the current schema refuses packing: there each run is a job.
 
 **Version 6 → 7.** The top-level ``general:`` section is removed: nothing in robovast read it,
 and a variation plugin is constructed without it. The step drops the section, and a current
