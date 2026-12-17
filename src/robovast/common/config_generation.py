@@ -1230,8 +1230,9 @@ def _resolve_config_sut_blocks(configs, parameters, vast_dir, output_dir):
     # declares a source and varies nothing with no copy of that file anywhere -- and the stack fails
     # on a missing path, a long way from the declaration.
     if not declared_sources(execution, vast_dir):
-        # With nothing declared there is nothing to write, but a destination a plugin wrote
-        # without declaring it is still refused here rather than dropped.
+        # With nothing declared there is nothing to write into. The fixed block was refused
+        # before the variations ran; a destination a plugin wrote without declaring it is
+        # refused here rather than dropped.
         written = sorted({destination for block in blocks for destination in block})
         if written:
             check_destinations(execution, vast_dir, written)

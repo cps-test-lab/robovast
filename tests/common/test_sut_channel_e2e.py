@@ -46,7 +46,7 @@ _BT = """\
 _BASE = "nav2.local_costmap.local_costmap.ros__parameters"
 
 
-def _project(tmp_path, configuration, run_files=""):
+def _project(tmp_path, configuration, run_files="", declare_sources=True):
     (tmp_path / "scenario.osc").write_text(_SCENARIO)
     files = tmp_path / "files"
     files.mkdir()
@@ -69,9 +69,9 @@ def _project(tmp_path, configuration, run_files=""):
         "    scenario: {image: scen:latest}\n"
         "    sut:\n"
         "      image: sut:latest\n"
-        "      config_files:\n"
-        "        nav2: files/nav2_params.yaml\n"
-        "        bt: files/nav2_bt.xml\n"
+        + ("      config_files:\n"
+           "        nav2: files/nav2_params.yaml\n"
+           "        bt: files/nav2_bt.xml\n" if declare_sources else "") +
         "  runs: 1\n"
         "  scenario_file: scenario.osc\n"
         f"{run_files}\n")
@@ -330,16 +330,9 @@ def test_a_fixed_block_on_the_environment_is_refused_before_any_variation_runs(
             sut: {env.NAV2_PROFILE: aggressive}
           variations:
           - ParameterVariationList:
-              sut: nav2.local_costmap.local_costmap.ros__parameters.inflation_layer.inflation_radius
-              values: [0.30, 0.55]
-    """)
-    if not declared:
-        text = open(vast, encoding="utf-8").read()
-        text = text.replace("      config_files:\n        nav2: files/nav2_params.yaml\n"
-                            "        bt: files/nav2_bt.xml\n", "")
-        text = text.replace("              sut: nav2.local_costmap.local_costmap.ros__parameters"
-                            ".inflation_layer.inflation_radius\n", "              name: params_file\n")
-        open(vast, "w", encoding="utf-8").write(text)
+              name: params_file
+              values: [a.yaml, b.yaml]
+    """, declare_sources=declared)
     with pytest.raises(Exception, match="does not deliver per configuration"):
         generate_scenario_variations(variation_file=vast, output_dir=str(tmp_path / "out"),
                                      use_cache=False, isolate_plugins=False)
