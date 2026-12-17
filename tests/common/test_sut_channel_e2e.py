@@ -301,7 +301,7 @@ def test_the_campaign_can_be_composed_again_from_its_own_snapshot(tmp_path):
     assert [c["name"] for c in again["configs"]] == [c["name"] for c in data["configs"]]
 
 
-def test_the_environment_carrier_refuses_rather_than_doing_nothing(tmp_path):
+def test_a_factor_on_the_environment_is_refused(tmp_path):
     """No execution backend delivers an environment per configuration. Silently dropping the
     destination would be a campaign whose factor did not vary."""
     with pytest.raises(Exception, match="does not deliver per configuration"):
@@ -330,7 +330,7 @@ def test_a_fixed_block_on_the_environment_is_refused_before_any_variation_runs(
             sut: {env.NAV2_PROFILE: aggressive}
           variations:
           - ParameterVariationList:
-              name: params_file
+              scenario: params_file
               values: [a.yaml, b.yaml]
     """, declare_sources=declared)
     with pytest.raises(Exception, match="does not deliver per configuration"):
