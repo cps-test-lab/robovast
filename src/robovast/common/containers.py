@@ -57,9 +57,9 @@ class PlannedContainer:
     #: What it starts from. When :attr:`builds` is set this is the *base*, and the
     #: resolved image is substituted once the build has run.
     image: Optional[str]
-    #: What it runs. ``None`` means the default for its position: the scenario runner
-    #: for the main container, the scenario-execution server for a sidecar (which is
-    #: what makes it drivable from a scenario with ``remote()``).
+    #: What it runs. Always ``None`` for the main container, which runs the scenario
+    #: runner; ``None`` on a sidecar runs the scenario-execution server (which is what
+    #: makes it drivable from a scenario with ``remote()``).
     command: Optional[list] = None
     resources: dict = field(default_factory=dict)
     #: The roles this container backs -- usually one, but a stepped simulator makes the
