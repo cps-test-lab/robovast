@@ -46,7 +46,7 @@ _BT = """\
 _BASE = "nav2.local_costmap.local_costmap.ros__parameters"
 
 
-def _project(tmp_path, configuration, run_files=""):
+def _project(tmp_path, configuration, run_files="", declare_sources=True):
     (tmp_path / "scenario.osc").write_text(_SCENARIO)
     files = tmp_path / "files"
     files.mkdir()
@@ -69,9 +69,9 @@ def _project(tmp_path, configuration, run_files=""):
         "    scenario: {image: scen:latest}\n"
         "    sut:\n"
         "      image: sut:latest\n"
-        "      config_files:\n"
-        "        nav2: files/nav2_params.yaml\n"
-        "        bt: files/nav2_bt.xml\n"
+        + ("      config_files:\n"
+           "        nav2: files/nav2_params.yaml\n"
+           "        bt: files/nav2_bt.xml\n" if declare_sources else "") +
         "  runs: 1\n"
         "  scenario_file: scenario.osc\n"
         f"{run_files}\n")
@@ -301,10 +301,10 @@ def test_the_campaign_can_be_composed_again_from_its_own_snapshot(tmp_path):
     assert [c["name"] for c in again["configs"]] == [c["name"] for c in data["configs"]]
 
 
-def test_the_environment_carrier_refuses_rather_than_doing_nothing(tmp_path):
-    """It is the channel's second carrier and the backend does not deliver it per configuration.
-    Silently dropping it would be a campaign whose factor did not vary."""
-    with pytest.raises(Exception, match="not delivered per configuration yet"):
+def test_a_factor_on_the_environment_is_refused(tmp_path):
+    """No execution backend delivers an environment per configuration. Silently dropping the
+    destination would be a campaign whose factor did not vary."""
+    with pytest.raises(Exception, match="does not deliver per configuration"):
         _compose(tmp_path, """\
         - name: env
           variations:
@@ -312,3 +312,27 @@ def test_the_environment_carrier_refuses_rather_than_doing_nothing(tmp_path):
               sut: env.NAV2_PROFILE
               values: [conservative, aggressive]
     """)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_fixed_block_on_the_environment_is_refused_before_any_variation_runs(
+        tmp_path, monkeypatch, declared):
+    """The fixed block is checked with the factors' destinations, so it is refused before a
+    variation runs, and also in a campaign that declares no source to write into."""
+    from robovast.common.variation import parameter_variation
+
+    def _ran(*_args, **_kwargs):
+        raise AssertionError("a variation ran before the fixed block was checked")
+    monkeypatch.setattr(parameter_variation.ParameterVariationList, "variation", _ran)
+    vast = _project(tmp_path, """\
+        - name: fixed
+          parameters:
+            sut: {env.NAV2_PROFILE: aggressive}
+          variations:
+          - ParameterVariationList:
+              scenario: params_file
+              values: [a.yaml, b.yaml]
+    """, declare_sources=declared)
+    with pytest.raises(Exception, match="does not deliver per configuration"):
+        generate_scenario_variations(variation_file=vast, output_dir=str(tmp_path / "out"),
+                                     use_cache=False, isolate_plugins=False)
