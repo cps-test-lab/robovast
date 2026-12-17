@@ -1176,8 +1176,9 @@ simulator is built once per job rather than once per run.
   hands the simulation's ``reset()`` each scenario's ``output_dir``, and a simulation whose
   ``reset()`` takes it. A job of several runs on any other image fails at its start, saying
   so, rather than putting every run's recording into the job's directory. The check resolves
-  ``simulation`` in both of its forms without instantiating it; a reference that does not
-  resolve fails the job naming the reference.
+  ``simulation`` with the image's scenario-execution, as its runner does, without instantiating
+  it, which takes scenario-execution 1.10.0 or later; a reference that does not resolve fails
+  the job naming the reference.
 
 Every other per-run artifact is written per run by the process that owns it -- ``test.xml``,
 the behaviour log, the simulator's recording -- so results are keyed by configuration name and

@@ -323,13 +323,13 @@ else
     # needs each run's results in that run's directory, the simulator's recording among
     # them: scenario-execution hands reset() each scenario's directory as `output_dir`, and the
     # simulation's reset() takes it. An image lacking either would put every run's recording
-    # into the job's directory, so the job fails here instead. The simulation is resolved in
-    # both forms `--simulation` accepts -- `module:Class`, and `path/file.py` with or without
-    # `:Class` -- and is not instantiated. A reference that does not resolve is reported as
-    # such, not as an image lacking the capability.
+    # into the job's directory, so the job fails here instead. The simulation is resolved by
+    # scenario-execution's own resolve_simulation_class (1.10.0), as the runner resolves it, and
+    # is not instantiated. A reference that does not resolve is reported as such, not as an
+    # image lacking the capability.
     if [ -z "${RUN_OUTPUT_DIR:-}" ] && [ "${OUTPUT_RESULT_PER_SCENARIO:-}" = "true" ]; then
         if ! reason=$(python3 -c '
-import importlib, importlib.util, inspect, os, sys
+import inspect, sys
 try:
     import scenario_execution.scenario_execution_base as runner
 except ImportError as error:
@@ -339,30 +339,15 @@ if "output_dir" not in getattr(runner, "RUNNER_RESET_ARGS", ()):
 spec = sys.argv[1]
 if not spec:
     sys.exit(0)
-target, _, name = spec.rpartition(":") if ":" in spec else (spec, "", "")
 try:
-    if "/" in target or target.endswith(".py"):
-        path = os.path.abspath(target)
-        loader = importlib.util.spec_from_file_location(
-            os.path.splitext(os.path.basename(path))[0], path)
-        if loader is None or not os.path.isfile(path):
-            raise FileNotFoundError(path)
-        module = importlib.util.module_from_spec(loader)
-        loader.loader.exec_module(module)
-    elif ":" in spec:
-        module = importlib.import_module(target)
-    else:
-        raise ValueError("expected module:Class or a path to a .py file")
-    if name:
-        cls = getattr(module, name)
-    else:
-        found = [c for _, c in inspect.getmembers(module, inspect.isclass)
-                 if c.__module__ == module.__name__]
-        if len(found) != 1:
-            raise ValueError(f"{len(found)} classes defined; name one as {target}:Class")
-        cls = found[0]
-except Exception as error:  # every way the reference fails to resolve is reported as one
-    sys.exit(f"its simulation {spec} does not resolve here ({type(error).__name__}: {error})")
+    from scenario_execution import SimulationSpecError, resolve_simulation_class
+except ImportError:
+    sys.exit("its scenario-execution is older than 1.10.0, which resolves a simulation "
+             "without starting it")
+try:
+    cls = resolve_simulation_class(spec)
+except SimulationSpecError as error:
+    sys.exit(f"its simulation {spec} does not resolve here ({error})")
 try:
     reset_params = inspect.signature(cls.reset).parameters
 except (AttributeError, TypeError, ValueError) as error:
