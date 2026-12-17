@@ -281,7 +281,7 @@ def test_a_campaign_declaring_no_source_stages_nothing(campaign, tmp_path):
 
 
 @pytest.mark.parametrize("destination", ["env.NAV2_PROFILE", "nav2.a.b"])
-def test_a_campaign_declaring_no_source_refuses_a_destination_rather_than_dropping_it(
+def test_with_no_source_declared_a_destination_is_refused_not_dropped(
         campaign, tmp_path, destination):
     """A plugin may write a destination without declaring it. With no source declared there is
     nothing to write it into, and dropping it would be a factor that did not vary."""
