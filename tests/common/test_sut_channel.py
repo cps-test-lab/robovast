@@ -280,6 +280,18 @@ def test_a_campaign_declaring_no_source_stages_nothing(campaign, tmp_path):
     assert not configs[0].get("_config_files")
 
 
+@pytest.mark.parametrize("destination", ["env.NAV2_PROFILE", "nav2.a.b"])
+def test_a_campaign_declaring_no_source_refuses_a_destination_rather_than_dropping_it(
+        campaign, tmp_path, destination):
+    """A plugin may write a destination without declaring it. With no source declared there is
+    nothing to write it into, and dropping it would be a factor that did not vary."""
+    _, vast_dir = campaign
+    configs = [{"name": "plain", "_config_name": "plain", "sut": {destination: 1}}]
+    with pytest.raises(SutChannelError):
+        _resolve_config_sut_blocks(configs, {"execution": {}, "configuration": [{"name": "plain"}]},
+                                   vast_dir, str(tmp_path / "out"))
+
+
 def test_absence_removes_the_node_rather_than_emptying_it(campaign, tmp_path):
     """A block that is present and empty is not one that is absent, and a stack tells them
     apart -- which is why this is a value and not an assignment of null."""

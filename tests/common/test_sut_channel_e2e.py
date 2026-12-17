@@ -312,3 +312,34 @@ def test_the_environment_carrier_refuses_rather_than_doing_nothing(tmp_path):
               sut: env.NAV2_PROFILE
               values: [conservative, aggressive]
     """)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_fixed_block_on_the_environment_is_refused_before_any_variation_runs(
+        tmp_path, monkeypatch, declared):
+    """The fixed block is checked with the factors' destinations, so it is refused before a
+    variation runs, and also in a campaign that declares no source to write into."""
+    from robovast.common.variation import parameter_variation
+
+    def _ran(*_args, **_kwargs):
+        raise AssertionError("a variation ran before the fixed block was checked")
+    monkeypatch.setattr(parameter_variation.ParameterVariationList, "variation", _ran)
+    vast = _project(tmp_path, """\
+        - name: fixed
+          parameters:
+            sut: {env.NAV2_PROFILE: aggressive}
+          variations:
+          - ParameterVariationList:
+              sut: nav2.local_costmap.local_costmap.ros__parameters.inflation_layer.inflation_radius
+              values: [0.30, 0.55]
+    """)
+    if not declared:
+        text = open(vast, encoding="utf-8").read()
+        text = text.replace("      config_files:\n        nav2: files/nav2_params.yaml\n"
+                            "        bt: files/nav2_bt.xml\n", "")
+        text = text.replace("              sut: nav2.local_costmap.local_costmap.ros__parameters"
+                            ".inflation_layer.inflation_radius\n", "              name: params_file\n")
+        open(vast, "w", encoding="utf-8").write(text)
+    with pytest.raises(Exception, match="does not deliver per configuration"):
+        generate_scenario_variations(variation_file=vast, output_dir=str(tmp_path / "out"),
+                                     use_cache=False, isolate_plugins=False)

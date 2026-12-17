@@ -741,7 +741,8 @@ What is checked before anything runs
 
 Every destination is resolved against the declared source and checked against the file
 itself, at composition — the component that owns the schema is the one that says what is
-addressable. A configuration's fixed ``sut:`` block is checked exactly as a factor is: a
+addressable. A configuration's fixed ``sut:`` block is checked exactly as a factor is, with
+the factors and before any variation runs, whether or not the campaign declares a source: a
 mapping format's assignment *creates* the path it is given, so an unchecked misspelling
 would write a key the stack never reads, in a cell that runs and reports normally.
 
