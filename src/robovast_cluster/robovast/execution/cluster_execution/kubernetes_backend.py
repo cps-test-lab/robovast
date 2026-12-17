@@ -814,9 +814,9 @@ class BatchJobRunner:
         )
         # Always cap a Job's wall-clock time so a scenario that never shuts itself
         # down is force-killed by Kubernetes (``DeadlineExceeded``) instead of hanging
-        # the campaign forever. ``execution.timeout`` is the budget for a whole Job, so
-        # it is used as declared -- this is the granularity Kubernetes can enforce at, and
-        # multiplying it out here would reconstruct a per-run figure nothing can act on.
+        # the campaign forever. ``execution.timeout`` is one run's budget, so this is the
+        # deadline of a Job of one run; each Job's manifest sets it again for the runs it
+        # holds (``create_job_manifest``).
         # The figure comes from ``common.config`` because the campaign status derives its
         # stall threshold from the same declaration -- were the two to diverge, a Job could
         # be killed while the status still called it healthy.

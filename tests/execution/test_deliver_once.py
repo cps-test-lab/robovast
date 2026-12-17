@@ -40,6 +40,10 @@ MIB = 1 << 20
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc/thread-self/io is Linux"),
     pytest.mark.skipif(shutil.which("curl") is None, reason="the uploader runs curl"),
+    pytest.mark.skipif(
+        subprocess.run(["sh", "-c", "set -o pipefail"], capture_output=True,
+                       check=False).returncode != 0,
+        reason="the uploader sets pipefail, which this host's sh lacks (the sidecar's has it)"),
 ]
 
 
