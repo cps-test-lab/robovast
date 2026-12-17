@@ -40,15 +40,18 @@ pytestmark = pytest.mark.requires_simulator
 
 
 #: A stream the image reports roqsim renders only on demand.
-CAMERA = {"topic": "/robot/camera/image_raw", "type": "sensor_msgs/msg/Image"}
+CAMERA = {"topic": "/robot/camera/image_raw", "type": "sensor_msgs/msg/Image",
+          "given_as": "on_demand"}
 
 #: What `roqsim check --json` reports of such a world: the camera, rendered only while
-#: subscribed, and a scan that stays in the bag.
+#: subscribed, and a scan the recording does not keep, which stays in the bag.
 CHECK_REPORT = {"ok": True, "problems": [], "world": {"endpoints": [
     {"name": "image", "direction": "out", "namespace": "robot", "topic": "camera/image_raw",
-     "type": "sensor_msgs.msg.Image", "lazy": True, "cost": "render", "rebuildable": True},
+     "type": "sensor_msgs.msg.Image", "lazy": True, "cost": "render", "rebuildable": True,
+     "record": "not_recorded"},
     {"name": "scan", "direction": "out", "namespace": "", "topic": "scan",
-     "type": None, "lazy": False, "cost": "raycast", "rebuildable": True}]}}
+     "type": None, "lazy": False, "cost": "raycast", "rebuildable": True,
+     "record": "not_recorded"}]}}
 
 
 class _InputsRunner:
@@ -259,7 +262,7 @@ def test_every_configuration_records_which_streams_its_bag_left_out(tmp_path):
         recorded = yaml.safe_load(
             (out / config["name"] / "_config" / RECORDING_CONFIG_FILE).read_text())
         assert recorded["ros2"]["left_out"] == [CAMERA]
-        assert "only while subscribed" in recorded["ros2"]["reason"]
+        assert "only while subscribed" in recorded["ros2"]["reasons"]["on_demand"]
         assert recording_env(data["execution"], config) == {"RECORD_LEFT_OUT": CAMERA["topic"]}
 
 

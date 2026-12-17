@@ -118,3 +118,17 @@ def test_tf2s_bound_separates_accepted_from_refused():
     b = TransformBuffer()
     assert b.set_transform("a", "map", 1 * S, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.004))
     assert not b.set_transform("b", "map", 1 * S, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.01))
+
+
+def test_a_stored_stamp_between_two_others_is_answered_exactly():
+    def tree(samples):
+        b = TransformBuffer()
+        for stamp, angle in samples:
+            b.set_transform("base_link", "odom", stamp, (0.0, 0.0, 0.0), yaw(angle))
+        b.set_transform("odom", "map", 0, (0.0, 0.0, 0.0), IDENTITY, static=True)
+        return b
+
+    # Interpolating at ratio zero gives the stored rotation give or take the last bit.
+    between = tree([(1 * S, 0.001), (2 * S, 0.002), (3 * S, 0.003)])
+    alone = tree([(2 * S, 0.002)])
+    assert between.lookup("map", "base_link", 2 * S) == alone.lookup("map", "base_link", 2 * S)
