@@ -61,13 +61,10 @@ from robovast.results_processing.table_parts import (Part, clear_parts, merge_pa
 from .campaign_job import campaign_job_manifest, pin_campaign_job
 from .cluster_execution import _label_safe_campaign
 from .node_admission import JobSizing
-from .pod_access import campaign_pod_env, deliver_command, fetch_command
+from .pod_access import DELIVER_MODULE, campaign_pod_env, deliver_command, fetch_command
 from .shrinking_jobs import Item, ShrinkingJobs
 
 logger = logging.getLogger(__name__)
-
-#: The sender a part delivers with, run from the controller image the part builds on.
-DELIVER_MODULE = "robovast.execution.data.deliver"
 
 #: The jobgroup label of a table-building Job.
 TABLES_JOBGROUP = "table-build"

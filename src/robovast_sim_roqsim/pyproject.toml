@@ -11,7 +11,7 @@ documentation = "https://cps-test-lab.github.io/robovast/"
 packages = [{include = "robovast_sim_roqsim"}]
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.14"
+python = ">=3.12,<3.14"
 # Deliberately NOT depending on roqsim. This is imported in the long-lived RoboVAST
 # service process, which has no reason to carry a MuJoCo runtime; everything here is
 # strings and container specs, and the one operation that genuinely needs roqsim runs
@@ -23,6 +23,12 @@ python = ">=3.10,<3.14"
 # be a cycle -- robovast-nav gets away with one only because its extra is never resolved
 # from inside robovast itself.
 pydantic = "^2.0"
+# The decoder says which topics a run's bag keeps whatever the recording gives
+# (LEFT_TO_LIVE), so the backend's list of what the bag leaves out and the tables read from
+# the recording are one decision. It depends on nothing of ours, so this edge is no cycle.
+# The tree resolves it at its own version; a release pins it to that release
+# (tools/pin_released_siblings.py --constraints), the first to carry recording_topics.
+robovast-decode = "^2.2.1"
 
 # The entry point is named for the *product*, not for the `roqsim` Python packages it
 # wraps, so a .vast reads `backend: roqsim`.

@@ -349,6 +349,16 @@ class DataPlane:
         np.save(out, pixels, allow_pickle=False)
         return ref.t, encoding, frame_id, "application/x-npy", out.getvalue()
 
+    @staticmethod
+    def _not_left_out(campaign_dir: Path, key: str, topic: str) -> None:
+        """For a topic the run's bag does not hold: :class:`TopicLeftOut` when the run's live
+        bag left it out, saying how its whole bag is had; nothing when nothing says so."""
+        from robovast_decode.recording_topics import \
+            left_out_note  # pylint: disable=import-outside-toplevel
+        note = left_out_note(str(campaign_dir), key.split("/", 1)[0], key, topic, {})
+        if note:
+            raise TopicLeftOut(note)
+
     def campaign_points(self, campaign_id: str, run: str, topic: str,
                         t: "float | None" = None, after: bool = False
                         ) -> "tuple[float, str, bytes]":
@@ -363,7 +373,12 @@ class DataPlane:
         import pyarrow as pa  # pylint: disable=import-outside-toplevel
         from robovast_decode import points  # pylint: disable=import-outside-toplevel
         from robovast_decode.bulk import nearest_message  # pylint: disable=import-outside-toplevel
-        sample = nearest_message(self._recording(campaign_id, run), topic, t, after=after)
+        recording = self._recording(campaign_id, run)
+        sample = nearest_message(recording, topic, t, after=after)
+        # No cloud at all, whatever the moment asked for: the topic may be one the live bag
+        # left out, which says how the whole bag is had.
+        if sample is None and (t is None or nearest_message(recording, topic, None) is None):
+            self._not_left_out(self.campaign_dir(campaign_id), run, topic)
         if sample is None:
             raise KeyError(f"no point cloud of {topic} in run {run!r}"
                            + (f" after {t:g} s" if after and t is not None else ""))
@@ -416,7 +431,16 @@ class DataPlane:
                 raise KeyError(f"no frame of {topic} in run {run!r} yet: its recording has "
                                "not started")
             return tap
-        return _frame_index(campaign_dir, key, topic)
+        try:
+            return _frame_index(campaign_dir, key, topic)
+        except KeyError:
+            self._not_left_out(campaign_dir, key, topic)
+            raise
+
+
+class TopicLeftOut(LookupError):
+    """A topic the run's live bag left out, which its whole bag holds: a ``409`` saying how
+    that bag is had, where a topic the run never had is a ``404``."""
 
 
 _indexes: "collections.OrderedDict" = collections.OrderedDict()
@@ -485,6 +509,8 @@ def data_router(source):
     def _guard(fn):
         try:
             return fn()
+        except TopicLeftOut as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e.args[0]) if e.args else str(e)) from e
         except (ValueError, UnsafePathError) as e:

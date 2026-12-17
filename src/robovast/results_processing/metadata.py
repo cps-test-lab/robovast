@@ -47,6 +47,7 @@ from robovast.common.execution import is_campaign_dir, read_job_links
 from robovast.common.results_utils import find_campaign_vast_file
 from robovast.common.variation.loader import load_variation_classes
 from robovast_decode.junit import read_test_result
+from robovast_decode.recording_topics import left_out
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +349,12 @@ class MetadataGenerator:
                             "message_types": message_types,
                             "files": mcap_files,
                         }
+                        # What the bag left out because the simulator's recording gives it.
+                        given = {topic: how for topic, how in left_out(
+                            str(self.campaign_dir), config_name).items()
+                            if how in ("stored", "rebuilt")}
+                        if given:
+                            entry["rosbag2"]["given_by_recording"] = sorted(given)
                     except Exception as e:
                         logger.warning(
                             "Failed to read rosbag2 metadata %s: %s",

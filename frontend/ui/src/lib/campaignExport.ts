@@ -8,7 +8,7 @@
 // `tables: null` -- "every table the records can give" -- rather than spelling the list out,
 // so a table the catalog gains after the dialog was read is exported too.
 
-import type { DataTable, ExportRequest } from './robovastClient'
+import type { DataTable, ExportRequest, ExportStatus } from './robovastClient'
 
 export type ExportFormat = ExportRequest['format']
 export type ExportBags = ExportRequest['bags']
@@ -21,6 +21,8 @@ export interface ExportState {
   format: ExportFormat
   bags: ExportBags
   records: boolean
+  /** The runs whose recordings ship (`config/run`); `null` is every run. */
+  runs: string[] | null
 }
 
 /** The table the service always writes, whatever the request names. */
@@ -37,7 +39,19 @@ export function exportableTables(tables: DataTable[]): string[] {
 }
 
 export function initialExportState(tables: string[]): ExportState {
-  return { tables, selected: new Set(tables), format: 'parquet', bags: 'none', records: true }
+  return {
+    tables, selected: new Set(tables), format: 'parquet', bags: 'none', records: true, runs: null,
+  }
+}
+
+/**
+ * One run's whole bag: its recordings and nothing else of the campaign -- the run view's
+ * "Download bag". `runs` is always written, so the export still carries that one table.
+ */
+export function runBagState(tables: string[], runKey: string): ExportState {
+  return {
+    tables, selected: new Set(), format: 'parquet', bags: 'mcap', records: false, runs: [runKey],
+  }
 }
 
 export function toggleTable(state: ExportState, table: string): ExportState {
@@ -59,14 +73,27 @@ export function buildExportRequest(state: ExportState): ExportRequest {
     format: state.format,
     bags: state.bags,
     records: state.records,
+    runs: state.runs,
   }
+}
+
+/** The line saying where writing the runs' whole bags has got to, or `null` when it writes none. */
+export function bagsLine(bags: ExportStatus['bags'] | undefined): string | null {
+  if (!bags) return null
+  const failed = Object.keys(bags.failed ?? {}).length
+  return (
+    `bags: ${bags.written}/${bags.runs} run${bags.runs === 1 ? '' : 's'} written` +
+    (failed ? ` (${failed} failed)` : '') +
+    (bags.stage && bags.stage !== 'done' ? `, ${bags.stage}` : '')
+  )
 }
 
 /** What the dialog says an option means, beside its control. */
 export const BAG_LABELS: Record<ExportBags, string> = {
   none: 'No recordings',
-  mcap: 'As recorded (mcap)',
-  sqlite3: 'Rewritten as sqlite3 (for a ROS 2 without the mcap plugin)',
+  live: 'As recorded live (mcap)',
+  mcap: "Whole bags (mcap): the simulator's part written from its recording and merged in",
+  sqlite3: 'Whole bags, rewritten as sqlite3 (for a ROS 2 without the mcap plugin)',
 }
 
 export const FORMAT_LABELS: Record<ExportFormat, string> = {
