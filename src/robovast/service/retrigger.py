@@ -440,10 +440,9 @@ def prepare(source_dir, source_id: str, *, workspaces_root, description_limit: i
         logger.info("retrigger of %s: migrated its config %s -> %s (%s); the archived copy is "
                     "unchanged", source_id, config_migration["from"], config_migration["to"],
                     ", ".join(config_migration["steps"]))
-    for dropped in strip_archived_kubernetes_keys(staged_vast):
-        logger.info("retrigger of %s: removed %s from its staged config, which is not a "
-                    "campaign setting and did not affect the run; the archived copy is "
-                    "unchanged", source_id, dropped)
+    for dropped in strip_archived_keys(staged_vast):
+        logger.info("retrigger of %s: removed %s from its staged config, which did not "
+                    "affect the run; the archived copy is unchanged", source_id, dropped)
 
     def _discard() -> None:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -459,16 +458,16 @@ def prepare(source_dir, source_id: str, *, workspaces_root, description_limit: i
     )
 
 
-def strip_archived_kubernetes_keys(vast_path) -> list[str]:
-    """Remove what :func:`~robovast.common.config.archived_kubernetes_drops` names from the
-    ``.vast`` at *vast_path*, keeping its comments; return the dotted paths removed.
+def strip_archived_keys(vast_path) -> list[str]:
+    """Remove what :func:`~robovast.common.config.archived_drops` names from the ``.vast`` at
+    *vast_path*, keeping its comments; return the dotted paths removed.
 
     A staged or seeded copy is launched through the strict path, which refuses those keys by
     name. The lenient read already dropped them from the config it was reconstructed from, so
     the file has to agree, or the relaunch fails on a key the source campaign ran without.
     """
     from robovast.common.config import \
-        archived_kubernetes_drops  # pylint: disable=import-outside-toplevel
+        archived_drops  # pylint: disable=import-outside-toplevel
     from robovast.common.migrations import \
         round_trip_yaml  # pylint: disable=import-outside-toplevel
 
@@ -478,7 +477,7 @@ def strip_archived_kubernetes_keys(vast_path) -> list[str]:
         documents = list(ruamel.load_all(handle))
     if not documents or documents[0] is None:
         return []
-    drops = archived_kubernetes_drops(documents[0])
+    drops = archived_drops(documents[0])
     for path in drops:
         parent = documents[0]
         for key in path[:-1]:
