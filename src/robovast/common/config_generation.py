@@ -791,7 +791,9 @@ def _check_declared_contracts(config, classes_and_parameters, scenario_parameter
     slot_writers: dict = {}
 
     backend = backend_key_checker = None
-    sut_destinations: list = []
+    # The configuration's fixed ``sut:`` block is checked here with the factors' destinations,
+    # so a wrong one is refused before any variation runs, whether or not a source is declared.
+    sut_destinations: list = sorted(channel(config, SUT) or {})
     for variation_class, variation_parameters in classes_and_parameters:
         try:
             # Validated first. `declared_outputs` reads `.outputs()` off the plugin's own
@@ -1215,46 +1217,32 @@ def _resolve_config_sut_blocks(configs, parameters, vast_dir, output_dir):
     half needs nothing from the backend.
     """
     from robovast.common.sut_channel import (  # pylint: disable=import-outside-toplevel
-        ENV_SOURCE, SutChannelError, check_destinations, declared_sources, materialize,
-        merge_sut_block, split_destination)
+        check_destinations, declared_sources, materialize, merge_sut_block)
 
     execution = parameters.get("execution", {}) or {}
     authored = {c.get("name"): channel(c, SUT)
                 for c in (parameters.get("configuration") or [])}
+    blocks = [merge_sut_block(authored.get(config.get("_config_name")) or {},
+                              config.get("sut") or {})
+              for config in configs]
     # A DECLARED SOURCE IS STAGED EVEN WHEN NOTHING ADDRESSES IT. Declaring one drops the original
     # from run_files for the campaign as a whole, so returning early here leaves a campaign that
     # declares a source and varies nothing with no copy of that file anywhere -- and the stack fails
     # on a missing path, a long way from the declaration.
     if not declared_sources(execution, vast_dir):
+        # With nothing declared there is nothing to write into. The fixed block was refused
+        # before the variations ran; a destination a plugin wrote without declaring it is
+        # refused here rather than dropped.
+        written = sorted({destination for block in blocks for destination in block})
+        if written:
+            check_destinations(execution, vast_dir, written)
         return
 
-    # THE FIXED BLOCK IS CHECKED LIKE A FACTOR IS. A variation's destinations are checked with
-    # the rest of its declared outputs; an authored block reaches no plugin, and a mapping
-    # format's assignment creates the path it was given -- so a misspelt destination would
-    # write a key the stack never reads, in a cell that runs and reports normally. Checked
-    # once over the union rather than per configuration: what a source can address depends on
-    # the file, and every configuration reads the same one.
-    fixed = {destination for block in authored.values() for destination in block}
-    if fixed:
-        check_destinations(execution, vast_dir, sorted(fixed))
-
-    for config in configs:
-        block = merge_sut_block(authored.get(config.get("_config_name")) or {},
-                                config.get("sut") or {})
+    for config, block in zip(configs, blocks):
         # No `continue` on an empty block, for the same reason: this configuration still needs its
         # copy of every declared source. `materialize` writes an untouched source out as loaded, so
         # an empty block yields a file equivalent to the campaign's own -- which is exactly what a
         # control cell should run.
-        # The environment is the channel's second carrier and no execution backend
-        # delivers it per configuration yet. Refused rather than dropped: a destination
-        # that quietly does nothing is a campaign whose factor did not vary, reported
-        # nowhere.
-        env_bound = [d for d in block if split_destination(d)[0] == ENV_SOURCE]
-        if env_bound:
-            raise SutChannelError(
-                f"{', '.join(sorted(env_bound))}: the sut: channel's environment carrier "
-                "is not delivered per configuration yet, so these would silently do "
-                "nothing. Address a declared config file instead.")
         contribution = materialize(execution, vast_dir, block, output_dir,
                                    config.get("name", ""))
         config["sut"] = block

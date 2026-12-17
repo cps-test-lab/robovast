@@ -660,9 +660,9 @@ class ContainerConfig(BaseModel):
     #: resolves against the sibling being built beside it, rather than against a released Debian
     #: that for a source-only package does not exist.
     ros_packages: Optional[list[RosPackageConfig]] = None
-    #: What the container runs. Omitted for the roles RoboVAST drives itself (the
-    #: scenario runner, a sidecar's scenario-execution server); required for an ad-hoc
-    #: container, which nothing else knows how to start.
+    #: What the container runs. Refused on ``scenario``, which always runs scenario-execution;
+    #: omitted for a sidecar RoboVAST drives itself (a scenario-execution server); required for
+    #: an ad-hoc container, which nothing else knows how to start.
     command: Optional[list[str]] = None
     #: What this container may have: its request under ``sizing: fixed``, and under
     #: ``calibrated`` both what it starts at and the ceiling a measured figure may not
@@ -782,11 +782,6 @@ DEFAULT_SHM_SIZE = "512Mi"
 #: backend arranges -- ``DISPLAY``, ``LIBGL_ALWAYS_SOFTWARE``, ``NVIDIA_*``, ``QT_X11_NO_MITSHM``.
 #: Those steer how a container renders, not whether its results mean what they say, and a
 #: campaign has legitimate reasons to set them.
-#:
-#: **Module level, not inline in the validator below**, because ``execution.env`` is no
-#: longer the only way into a run's environment: the ``sut:`` channel's ``env`` carrier
-#: reaches the same place by a different route, and a guard living inside one field's
-#: validator would protect that field and silently not the other.
 #:
 #: This list is checked against the emitters by ``tests/common/test_reserved_env.py``, which
 #: fails when the backend starts injecting a name that is not registered here. A hand-maintained
@@ -1141,8 +1136,8 @@ class ExecutionConfig(BaseModel):
     # `auto` becomes `ros2` inside any image that has ros2. A job holds runs of configurations
     # whose pod would be the same; one that stages a file of its own keeps jobs of its own.
     runs_per_job: int = 1
-    # Simulation backend passed to scenario_execution as ``--simulation <module:Class>``.
-    # Required by scenarios using wait_for_simulation_end() (e.g. MagBotSim).
+    # Simulation backend passed to scenario_execution as ``--simulation``: ``module:Class``, or
+    # ``path/file.py`` with or without ``:Class``. Set when scenario-execution steps the simulation.
     simulation: Optional[str] = None
     # Runner selection for scenario-execution inside the container, threaded to the entrypoint as
     # SCENARIO_MODE. ``auto`` (default) keeps the entrypoint's detection: use the ROS runner
@@ -1387,6 +1382,31 @@ class ExecutionConfig(BaseModel):
                    if self.mode == "ros2" else
                    "is resolved inside the container, to the ROS shape wherever ros2 is "
                    "installed"))
+        return self
+
+    @model_validator(mode='after')
+    def _the_scenario_container_runs_no_command(self):
+        """The ``scenario`` container always runs scenario-execution on ``scenario_file``.
+
+        A ``command`` there would be carried and never run, and so would one on a
+        ``simulation`` block that a backend steps in-process (``mode: base``), which is
+        the scenario container too. Refused by name instead.
+        """
+        scenario = self.containers.get(SCENARIO_CONTAINER)
+        if scenario is not None and scenario.command:
+            raise ValueError(
+                f"execution.containers.{SCENARIO_CONTAINER} sets 'command', which is never "
+                "run: that container always runs scenario-execution on scenario_file. Start "
+                "a program from the scenario (run_process), or give it a container of its "
+                "own with an image and a command.")
+        simulation = self.containers.get(SIMULATION_CONTAINER)
+        if (simulation is not None and simulation.backend and simulation.command
+                and self.mode == "base"):
+            raise ValueError(
+                f"execution.containers.{SIMULATION_CONTAINER} sets 'command' with "
+                "mode: base, where the backend steps the simulator inside the "
+                f"{SCENARIO_CONTAINER} container and the command is never run. Drop it: "
+                "the backend starts the simulator.")
         return self
 
     @model_validator(mode='after')
@@ -3068,6 +3088,7 @@ def validate_config(config: dict, strict: bool = True):
         config = _drop_unknown_execution_keys(config)
         config = _drop_archived_kubernetes_keys(config)
         config = _drop_archived_local(config)
+        config = _drop_archived_unrun_commands(config)
     return get_validated_config(config, ConfigV1)
 
 
@@ -3078,6 +3099,51 @@ def _drop_archived_local(config: dict) -> dict:
     config = copy.deepcopy(config)
     del config["execution"]["local"]
     logger.warning("execution.local applies to no run; it is dropped")
+    return config
+
+
+def archived_unrun_command_drops(config: dict) -> list[tuple[str, ...]]:
+    """Key paths of the commands an *archived* campaign ran with and never started.
+
+    The ones :meth:`ExecutionConfig._the_scenario_container_runs_no_command` refuses: the
+    scenario container ran scenario-execution whatever its ``command`` said, and so did a
+    simulation a backend stepped inside it. Serves :func:`validate_config`'s lenient mode and
+    the staged copy of a re-run, through :func:`archived_drops`.
+    """
+    execution = config.get("execution") if isinstance(config, dict) else None
+    containers = execution.get("containers") if isinstance(execution, dict) else None
+    if not isinstance(containers, dict):
+        return []
+    drops = []
+    scenario = containers.get(SCENARIO_CONTAINER)
+    if isinstance(scenario, dict) and scenario.get("command"):
+        drops.append(("execution", "containers", SCENARIO_CONTAINER, "command"))
+    simulation = containers.get(SIMULATION_CONTAINER)
+    if (isinstance(simulation, dict) and simulation.get("backend") and simulation.get("command")
+            and execution.get("mode", "auto") == "base"):
+        drops.append(("execution", "containers", SIMULATION_CONTAINER, "command"))
+    return drops
+
+
+def archived_drops(config: dict) -> list[tuple[str, ...]]:
+    """Every key path an *archived* config loses before the strict path reads it again.
+
+    :func:`archived_kubernetes_drops` and :func:`archived_unrun_command_drops`: keys the
+    campaign ran with and that changed nothing, which a re-run's staged copy and a workspace
+    seeded from the campaign must not carry, or their launch is refused.
+    """
+    return archived_kubernetes_drops(config) + archived_unrun_command_drops(config)
+
+
+def _drop_archived_unrun_commands(config: dict) -> dict:
+    """A copy of *config* without :func:`archived_unrun_command_drops`, each logged."""
+    drops = archived_unrun_command_drops(config)
+    if not drops:
+        return config
+    config = copy.deepcopy(config)
+    for path in drops:
+        del config["execution"]["containers"][path[2]]["command"]
+        logger.warning("%s was never run; it is dropped", ".".join(path))
     return config
 
 

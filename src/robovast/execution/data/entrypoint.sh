@@ -311,8 +311,9 @@ else
     if [ "${OUTPUT_RESULT_PER_SCENARIO}" = "true" ]; then
         PER_SCENARIO_PARAM="--output-result-per-scenario"
     fi
-    # Optional simulation backend (execution.simulation in the .vast). Required by
-    # scenarios using wait_for_simulation_end(); passed as --simulation <module:Class>.
+    # Optional simulation backend (execution.simulation in the .vast), set when
+    # scenario-execution steps the simulation itself; passed as --simulation, either
+    # `module:Class` or `path/file.py` with or without `:Class`.
     SIMULATION="${SIMULATION:-}"
     SIMULATION_PARAM=""
     if [ -n "${SIMULATION}" ]; then
@@ -322,18 +323,39 @@ else
     # needs each run's results in that run's directory, the simulator's recording among
     # them: scenario-execution hands reset() each scenario's directory as `output_dir`, and the
     # simulation's reset() takes it. An image lacking either would put every run's recording
-    # into the job's directory, so the job fails here instead.
+    # into the job's directory, so the job fails here instead. The simulation is resolved by
+    # scenario-execution's own resolve_simulation_class (1.10.0), as the runner resolves it, and
+    # is not instantiated. A reference that does not resolve is reported as such, not as an
+    # image lacking the capability.
     if [ -z "${RUN_OUTPUT_DIR:-}" ] && [ "${OUTPUT_RESULT_PER_SCENARIO:-}" = "true" ]; then
-        if ! python3 -c '
-import importlib, inspect, sys
-from scenario_execution.scenario_execution_base import RUNNER_RESET_ARGS
-assert "output_dir" in RUNNER_RESET_ARGS
-module, _, name = sys.argv[1].partition(":")
-if module:
-    reset = getattr(importlib.import_module(module), name).reset
-    assert "output_dir" in inspect.signature(reset).parameters
-' "${SIMULATION}"; then
-            log "ERROR: This job holds several runs (execution.runs_per_job), and this image cannot give each run its own directory: its scenario-execution does not hand reset() an output_dir, or the simulation's reset() takes none. Use an image that has both, or runs_per_job: 1."
+        if ! reason=$(python3 -c '
+import inspect, sys
+try:
+    import scenario_execution.scenario_execution_base as runner
+except ImportError as error:
+    sys.exit(f"its scenario-execution does not import here ({type(error).__name__}: {error})")
+if "output_dir" not in getattr(runner, "RUNNER_RESET_ARGS", ()):
+    sys.exit("its scenario-execution does not hand reset() an output_dir")
+spec = sys.argv[1]
+if not spec:
+    sys.exit(0)
+try:
+    from scenario_execution import SimulationSpecError, resolve_simulation_class
+except ImportError:
+    sys.exit("its scenario-execution is older than 1.10.0, which resolves a simulation "
+             "without starting it")
+try:
+    cls = resolve_simulation_class(spec)
+except SimulationSpecError as error:
+    sys.exit(f"its simulation {spec} does not resolve here ({error})")
+try:
+    reset_params = inspect.signature(cls.reset).parameters
+except (AttributeError, TypeError, ValueError) as error:
+    sys.exit(f"its simulation {spec} has no reset() to inspect ({type(error).__name__}: {error})")
+if "output_dir" not in reset_params:
+    sys.exit(f"its simulation {spec} has a reset() that takes no output_dir")
+' "${SIMULATION}" 2>&1); then
+            log "ERROR: This job holds several runs (execution.runs_per_job), and cannot give each run its own directory: ${reason}. Fix that, or use runs_per_job: 1."
             exit 1
         fi
     fi

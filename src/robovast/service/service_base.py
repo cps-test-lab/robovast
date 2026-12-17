@@ -888,9 +888,9 @@ class ServiceBase(RobovastInterface):
         retrigger.reconstruct_project(
             source_dir, project_dir,
             validate_config(load_config(str(vast_path), upgrade=True), strict=False))
-        for dropped in retrigger.strip_archived_kubernetes_keys(project_dir / vast_path.name):
-            logger.info("workspace %s from campaign %s: removed %s from its config, which is "
-                        "not a campaign setting and did not affect the run",
+        for dropped in retrigger.strip_archived_keys(project_dir / vast_path.name):
+            logger.info("workspace %s from campaign %s: removed %s from its config, which "
+                        "did not affect the run",
                         workspace_id, campaign_id, dropped)
         missing = retrigger.missing_run_files(source_dir, project_dir)
         if missing:

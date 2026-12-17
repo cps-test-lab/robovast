@@ -304,13 +304,34 @@ def test_a_campaign_stages_the_preset_into_its_transient_dir(tmp_path, cluster):
 
 # -- a job of several runs needs an image that gives each run its directory ----------------------
 
-def _packing_check(tmp_path, env, *, marker, reset_args):
+# A stand-in for scenario-execution's resolve_simulation_class: the check's own handling of what
+# it returns and raises is under test here, the forms of a reference are scenario-execution's.
+_FAKE_RESOLVER = """
+import importlib
+
+
+class SimulationSpecError(ValueError):
+    pass
+
+
+def resolve_simulation_class(spec):
+    module, _, name = spec.partition(":")
+    try:
+        return getattr(importlib.import_module(module), name)
+    except Exception as error:
+        raise SimulationSpecError(f"cannot load {spec}: {error}") from error
+"""
+
+
+def _packing_check(tmp_path, env, *, marker, reset_args, simulation="fakesim:Sim",
+                   runner_base=None, resolver=True):
     """The shipped check, against a fake scenario-execution and simulation on PYTHONPATH."""
     pkg = tmp_path / "scenario_execution"
     pkg.mkdir()
-    (pkg / "__init__.py").write_text("")
-    (pkg / "scenario_execution_base.py").write_text(
-        "RUNNER_RESET_ARGS = ('output_dir',)\n" if marker else "")
+    (pkg / "__init__.py").write_text(_FAKE_RESOLVER if resolver else "")
+    if runner_base is None:
+        runner_base = "RUNNER_RESET_ARGS = ('output_dir',)\n" if marker else ""
+    (pkg / "scenario_execution_base.py").write_text(runner_base)
     (tmp_path / "fakesim.py").write_text(
         f"class Sim:\n    def reset(self, {reset_args}):\n        pass\n")
     rendered = render_entrypoint(cluster=True)
@@ -320,7 +341,7 @@ def _packing_check(tmp_path, env, *, marker, reset_args):
                         "echo PASSED"])
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
                           env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path),
-                               "SIMULATION": "fakesim:Sim", **env})
+                               "SIMULATION": simulation, **env})
 
 
 _PACKED = {"OUTPUT_RESULT_PER_SCENARIO": "true"}
@@ -338,6 +359,48 @@ def test_a_job_of_several_runs_fails_on_an_image_that_cannot(tmp_path, marker, r
     out = _packing_check(tmp_path, _PACKED, marker=marker, reset_args=reset_args)
     assert out.returncode == 1 and "PASSED" not in out.stdout
     assert "cannot give each run its own directory" in out.stdout
+
+
+def test_a_scenario_execution_that_does_not_import_is_named_as_such(tmp_path):
+    """A scenario-execution that fails to import is not one lacking output_dir: the job
+    names the import error."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         runner_base="import a_dependency_that_is_missing\n")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "does not import here" in out.stdout, out.stdout
+    assert "a_dependency_that_is_missing" in out.stdout, out.stdout
+
+
+def test_a_scenario_execution_without_the_resolver_is_named_by_its_version(tmp_path):
+    """The simulation is resolved as the runner resolves it, by scenario-execution itself: one
+    older than the resolver fails the job saying so, not with an import error of its own."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         resolver=False)
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "older than 1.10.0" in out.stdout, out.stdout
+
+
+@pytest.mark.parametrize("simulation", ["missing_module:Sim", "fakesim:Missing"])
+def test_a_simulation_that_does_not_resolve_is_named_as_such(tmp_path, simulation):
+    """A reference that does not resolve is a wrong reference, not an image lacking the
+    capability: the job fails naming the reference and scenario-execution's reason."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation=simulation)
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert f"its simulation {simulation} does not resolve here (cannot load" in out.stdout, \
+        out.stdout
+
+
+@pytest.mark.parametrize("body", ["pass", "reset = 3"])
+def test_a_simulation_without_a_reset_is_named_as_such(tmp_path, body):
+    """A class with no reset() to inspect fails the job in one line naming the simulation,
+    not with a traceback."""
+    (tmp_path / "nosim.py").write_text(f"class Sim:\n    {body}\n")
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation="nosim:Sim")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "has no reset() to inspect" in out.stdout, out.stdout
+    assert "Traceback" not in out.stdout, out.stdout
 
 
 def test_a_job_of_one_run_is_not_checked(tmp_path):

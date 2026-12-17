@@ -1,0 +1,13 @@
+# Input of the v5 -> v6 golden v5_to_v6.packed_default.expected.vast: a v5 file packing runs
+# per job under the default mode, where the step drops the packing.
+version: 5
+metadata:
+  name: ladder_fixture_packed_default
+execution:
+  runs: 40
+  scenario_file: scenario.osc
+  timeout: 600
+  runs_per_job: 20
+  containers:
+    scenario:
+      image: ghcr.io/cps-test-lab/robovast:latest
