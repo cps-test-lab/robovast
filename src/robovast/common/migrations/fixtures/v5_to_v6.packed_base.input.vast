@@ -1,0 +1,14 @@
+# Input of the v5 -> v6 golden v5_to_v6.packed_base.expected.vast: a v5 file packing runs
+# per job under mode: base, where the step keeps the packing.
+version: 5
+metadata:
+  name: ladder_fixture_packed_base
+execution:
+  runs: 40
+  scenario_file: scenario.osc
+  mode: base
+  timeout: 600
+  runs_per_job: 20
+  containers:
+    scenario:
+      image: ghcr.io/cps-test-lab/robovast:latest
