@@ -257,3 +257,51 @@ def test_the_frame_routes_are_registered_on_both_apps(root, tmp_path):
     for path in paths:
         assert list(data[path]) == ["get"] and list(app[path]) == ["get"]
     assert "frames" in json.dumps(app[Routes.campaign_live("{campaign_id}")]["get"]["parameters"])
+
+
+# -- a topic the run's live bag left out ---------------------------------------------------
+
+def _left_out(campaign, topic, given_as):
+    (campaign / "cfg" / "_config").mkdir(parents=True, exist_ok=True)
+    (campaign / "cfg" / "_config" / "recording.config").write_text(yaml.safe_dump({"ros2": {
+        "left_out": [{"topic": topic, "type": "sensor_msgs/msg/Image", "given_as": given_as}]}}))
+
+
+@pytest.mark.parametrize("given_as", ["rebuilt", "on_demand"])
+def test_a_topic_the_live_bag_left_out_says_how_the_whole_bag_is_had(client, root, given_as):
+    campaign = _finished_run(root, _frames(2))
+    _left_out(campaign, "/oakd/rgb/preview/image_raw", given_as)
+    response = _get_frame(client, topic="/oakd/rgb/preview/image_raw")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "left it out" in detail
+    assert f"vast campaign export {_CAMPAIGN} --bags mcap --run cfg/0" in detail
+    index = client.get(Routes.campaign_frame_index(_CAMPAIGN),
+                       params={"run": _RUN, "topic": "/oakd/rgb/preview/image_raw"})
+    assert index.status_code == 409
+
+
+def test_a_topic_the_run_never_had_is_still_a_404(client, root):
+    campaign = _finished_run(root, _frames(2))
+    _left_out(campaign, "/oakd/rgb/preview/image_raw", "rebuilt")
+    assert _get_frame(client, topic="/nothing").status_code == 404
+
+
+def test_a_left_out_topic_the_bag_holds_after_all_is_served(client, root):
+    campaign = _finished_run(root, _frames(2))
+    _left_out(campaign, TOPIC, "rebuilt")
+    assert _get_frame(client).status_code == 200
+
+
+@pytest.mark.parametrize("t", [None, 0.5])
+def test_a_point_cloud_topic_the_live_bag_left_out_is_a_409_at_any_moment(client, root, t):
+    """Asked at a moment or for the last cloud, a cloud topic the run's live bag left out says
+    how the whole bag is had; one the run never had stays a 404."""
+    campaign = _finished_run(root, _frames(2))
+    _left_out(campaign, "/lidar/points", "stored")
+    params = {"run": _RUN, "topic": "/lidar/points", **({} if t is None else {"t": t})}
+    response = client.get(Routes.campaign_points(_CAMPAIGN), params=params)
+    assert response.status_code == 409, response.text
+    assert "--bags mcap" in response.json()["detail"]
+    params["topic"] = "/nothing"
+    assert client.get(Routes.campaign_points(_CAMPAIGN), params=params).status_code == 404

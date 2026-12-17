@@ -297,14 +297,18 @@ class SimulatorBackend:
         return None
 
     def on_demand_streams(self, cfg, execution: dict):
-        """The ROS topics this simulator computes only while something subscribes, and at a cost.
+        """The ROS topics a run's bag leaves out, because the simulator gives them otherwise.
 
-        A rendered camera image, a depth image, their compressed forms: a simulator that renders
-        them lazily spends nothing on them until a subscriber appears -- and a recorder of every
-        topic is such a subscriber. So the run's ROS bag leaves these out unless the campaign
-        names them, and the run does not pay for streams nothing in the stack reads.
+        Two kinds, each row saying which (``given_as``, :data:`GIVEN_AS`). A simulator that
+        records what it published keeps those topics in its own recording, as published
+        (``stored``) or drawn again from the recorded state (``rebuilt``), so the bag need not
+        hold them: their tables are read from the recording, and a whole bag is written from
+        it when one is asked for. And a rendered camera image, a depth image, their compressed
+        forms that a simulator renders lazily spends nothing on until a subscriber appears --
+        and a recorder of every topic is such a subscriber (``on_demand``). The run's ROS bag
+        leaves all of them out, and a rendered one the campaign names stays in.
 
-        ``[{"topic": "/oakd/rgb/preview/image_raw", "type": "sensor_msgs/msg/Image"}, ...]``,
+        ``[{"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}, ...]``,
         each topic fully qualified. Which streams those are is a property of the world and of
         this configuration's overrides, so a backend that has to load the world to know returns
         a :class:`ContainerQuery` instead: answered once per distinct ``sim`` block at
@@ -328,6 +332,24 @@ class SimulatorBackend:
             raise ValueError("the reply does not list the on-demand streams: expected "
                              f"{{\"on_demand\": [...]}}, got {str(reply)[:200]}")
         return rows
+
+    def rebuild_bag(self, cfg, execution: dict, *, state: str, out: str, topics: list,
+                    start: Optional[float] = None, stop: Optional[float] = None):
+        """The command that writes, from a run's own recording, a ROS 2 bag of *topics*.
+
+        A simulator that records everything it published lets a run's bag leave those topics
+        out; when a whole bag is asked for, this writes them back: a rosbag2 directory at *out*
+        (new), of the messages the run published on *topics* between *start* and *stop* (sim
+        seconds), from the recording at *state*. Both paths are as the container sees them.
+
+        A :class:`ContainerQuery`: the command and the image it runs in, which is the run's
+        simulator image, since the recording is that simulator's. Its stdout is one line of
+        JSON, the simulator's record of what it wrote; an exit status other than 0 with that
+        record means some topics were refused, which the record names.
+
+        ``None`` -- the default -- is a simulator that cannot.
+        """
+        del cfg, execution, state, out, topics, start, stop
 
     def default_panels(self, cfg, execution: dict) -> list:
         """Run-view panels this backend contributes, as ``{<type>: <props>}`` entries.
@@ -1141,11 +1163,20 @@ def sim_input_files(execution: dict, block: dict, base_dir: str = "",
 _ROS_TOPIC = re.compile(r"^(/[A-Za-z_][A-Za-z0-9_]*)+$")
 
 
-def checked_streams(rows, who: str) -> list:
-    """*rows* -- ``[{"topic", "type"}, ...]`` -- checked, deduplicated and sorted by topic.
+#: How a simulator gives a stream the run's bag leaves out (``given_as``): ``stored`` and
+#: ``rebuilt`` are in its own recording, kept as published or drawn again from the recorded
+#: state; ``on_demand`` is computed only while subscribed, which a recording of every topic
+#: would make it compute every frame.
+GIVEN_AS = ("stored", "rebuilt", "on_demand")
 
-    Refused rather than repaired when a row names no fully qualified topic: a stream this
-    cannot name is one the run would record while its record says it was left out.
+
+def checked_streams(rows, who: str) -> list:
+    """*rows* -- ``[{"topic", "type", "given_as"}, ...]`` -- checked, deduplicated and sorted
+    by topic; a row without ``given_as`` is ``on_demand``.
+
+    Refused rather than repaired when a row names no fully qualified topic, or says it is
+    given some other way: a stream this cannot name is one the run would record while its
+    record says it was left out.
     """
     if not isinstance(rows, list):
         raise ValueError(f"{who} did not list its on-demand streams; got {str(rows)[:200]}")
@@ -1155,7 +1186,12 @@ def checked_streams(rows, who: str) -> list:
         if not isinstance(topic, str) or not _ROS_TOPIC.match(topic):
             raise ValueError(f"{who} named an on-demand stream that is not a fully qualified "
                              f"ROS 2 topic: {row!r}")
-        streams[topic] = {"topic": topic, "type": str(row.get("type") or "")}
+        given_as = row.get("given_as") or "on_demand"
+        if given_as not in GIVEN_AS:
+            raise ValueError(f"{who} says {topic} is given as {given_as!r}; one of "
+                             f"{', '.join(GIVEN_AS)} is what a run's record can say")
+        streams[topic] = {"topic": topic, "type": str(row.get("type") or ""),
+                          "given_as": given_as}
     return [streams[topic] for topic in sorted(streams)]
 
 
@@ -1186,6 +1222,17 @@ def sim_on_demand_streams(execution: dict, block: dict, base_dir: str = "", run_
             raise ValueError(f"{who} could not say which streams it computes on demand: "
                              f"{exc}") from exc
     return checked_streams(declared, who)
+
+
+def sim_rebuild_bag(execution: dict, block: dict, base_dir: str = "", **kwargs):
+    """:meth:`SimulatorBackend.rebuild_bag` for one resolved ``sim`` block; ``None`` when the
+    campaign has no simulator backend or its backend cannot."""
+    name = backend_name(execution or {})
+    if not name:
+        return None
+    backend = resolve_backend(name, base_dir)
+    cfg = _validated_cfg(backend, dict(block or {}), name)
+    return backend.rebuild_bag(cfg, execution, **kwargs)
 
 
 def declares_on_demand_streams(execution: dict, block: dict, base_dir: str = "") -> bool:
@@ -1314,5 +1361,6 @@ __all__ = [
     "shape_for",
     "sim_job_overlay",
     "sim_on_demand_streams",
+    "sim_rebuild_bag",
     "tap_command",
 ]

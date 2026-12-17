@@ -90,6 +90,11 @@ class Metadata:
     metadata: dict
 
 
+#: The longest record a file is read as having: a length beyond it is damage, not a record
+#: still being written (1 TiB, far above any chunk or attachment a recorder writes).
+MAX_RECORD_BYTES = 1 << 40
+
+
 class McapFormatError(ValueError):
     """The bytes are not an mcap file, or a complete record does not parse."""
 
@@ -309,6 +314,10 @@ class McapTail:
                 while len(buf) - pos >= 9:
                     op = buf[pos]
                     (n,) = struct.unpack_from("<Q", buf, pos + 1)
+                    if n > MAX_RECORD_BYTES:
+                        raise McapFormatError(
+                            f"{self.path}: the record at byte {base + pos} says it is {n} bytes "
+                            "long; the file is damaged there")
                     end = pos + 9 + n
                     if end > len(buf):
                         if n > _READ_SIZE:

@@ -89,6 +89,19 @@ def test_what_is_not_there_is_said(tmp_path):
         c.frames("cfg", 0, TOPIC)
 
 
+def test_a_topic_the_runs_bag_left_out_says_how_its_whole_bag_is_had(tmp_path):
+    import yaml
+    root, _ = _campaign_with_bulk(tmp_path)
+    (root / "cfg" / "_config").mkdir(parents=True, exist_ok=True)
+    (root / "cfg" / "_config" / "recording.config").write_text(yaml.safe_dump({"ros2": {
+        "left_out": [{"topic": "/oakd/rgb/preview/depth", "type": "sensor_msgs/msg/Image",
+                      "given_as": "rebuilt"}]}}))
+    c = Campaign(str(root), workers=1)
+    with pytest.raises(KeyError, match="--bags mcap --run cfg/0"):
+        c.frame("cfg", 0, "/oakd/rgb/preview/depth")
+    assert c.frame("cfg", 0, TOPIC).topic == TOPIC
+
+
 def _export_of(tmp_path, root, contract):
     """An export of *root* holding ``poses``, as ``vast campaign export`` writes one."""
     poses = Campaign(str(root), workers=1).table("poses")
