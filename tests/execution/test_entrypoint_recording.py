@@ -353,6 +353,13 @@ def test_a_simulation_given_as_a_file_is_checked_as_the_runner_loads_it(tmp_path
     assert out.returncode == 0 and "PASSED" in out.stdout, out.stdout + out.stderr
 
 
+def test_a_module_with_an_empty_class_takes_its_single_class_as_the_runner_does(tmp_path):
+    """scenario-execution takes `module:` as the module's single class, as it does a file."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation="fakesim:")
+    assert out.returncode == 0 and "PASSED" in out.stdout, out.stdout + out.stderr
+
+
 @pytest.mark.parametrize("simulation", ["{tmp}/missing.py:Sim", "missing_module:Sim",
                                         "fakesim:Missing", "fakesim"])
 def test_a_simulation_that_does_not_resolve_is_named_as_such(tmp_path, simulation):

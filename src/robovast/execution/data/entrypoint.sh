@@ -349,7 +349,7 @@ try:
             raise FileNotFoundError(path)
         module = importlib.util.module_from_spec(loader)
         loader.loader.exec_module(module)
-    elif name:
+    elif ":" in spec:
         module = importlib.import_module(target)
     else:
         raise ValueError("expected module:Class or a path to a .py file")
