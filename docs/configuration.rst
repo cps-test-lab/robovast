@@ -75,10 +75,11 @@ act on. The step, applied the same way to ``search.postprocessing``:
 * ``execution.local`` is removed. It held the overrides of a run on a developer's Docker, and a
   campaign runs on a cluster, where the block applied to nothing.
 
-**Version 5 → 6.** A job is one run, so ``execution.runs_per_job`` is gone and
-``execution.timeout`` is the budget of one run. A file that packed ``k`` runs behind
-``timeout: T`` gets ``ceil(T / k)`` per run, the share it allotted each; at ``runs_per_job: 1``
-the key is dropped and ``timeout`` is left as written.
+**Version 5 → 6.** ``execution.timeout`` is the budget of one run, not of a job. A file that
+packed ``k`` runs behind ``timeout: T`` gets ``ceil(T / k)`` per run, the share it allotted
+each; at ``runs_per_job: 1`` the timeout is left as written. ``runs_per_job`` is kept under
+``mode: base``, which still packs runs (:ref:`runs_per_job <config-runs-per-job>`), and dropped
+under every other mode, where the current schema refuses packing: there each run is a job.
 
 **Version 6 → 7.** The top-level ``general:`` section is removed: nothing in robovast read it,
 and a variation plugin is constructed without it. The step drops the section, and a current
@@ -966,9 +967,12 @@ Every block takes the same keys:
    included. Declaring this key alone is enough to make RoboVAST build the image. Full story:
    :ref:`ROS packages built from source <ros-packages>`.
 ``command``
-   What the container runs. Omitted for the roles RoboVAST drives itself — the scenario
-   runner, and a sidecar's scenario-execution server (which is what makes it drivable
-   from a scenario with ``remote()``). Required for an ad-hoc container.
+   What the container runs. Omitted for a sidecar RoboVAST drives itself, which then runs a
+   scenario-execution server (what makes it drivable from a scenario with ``remote()``).
+   Required for an ad-hoc container. **Refused on** ``scenario``, which always runs
+   scenario-execution on ``scenario_file``, and on a ``simulation`` stepped inside it
+   (a backend with ``mode: base``): a program a run needs is started from the scenario
+   (``run_process``) or given a container of its own.
 ``resources``
    ``cpu`` / ``memory``, per container. See :ref:`resources <config-resources>`.
 ``backend``
@@ -1175,7 +1179,10 @@ simulator is built once per job rather than once per run.
 - **It needs an image that gives each run its own directory:** a scenario-execution that
   hands the simulation's ``reset()`` each scenario's ``output_dir``, and a simulation whose
   ``reset()`` takes it. A job of several runs on any other image fails at its start, saying
-  so, rather than putting every run's recording into the job's directory.
+  so, rather than putting every run's recording into the job's directory. The check resolves
+  ``simulation`` with the image's scenario-execution, as its runner does, without instantiating
+  it, which takes scenario-execution 1.10.0 or later; a reference that does not resolve fails
+  the job naming the reference.
 
 Every other per-run artifact is written per run by the process that owns it -- ``test.xml``,
 the behaviour log, the simulator's recording -- so results are keyed by configuration name and
@@ -1234,11 +1241,16 @@ Path to the OpenSCENARIO 2 scenario file (``.osc``), relative to the ``.vast`` c
 simulation
 ^^^^^^^^^^
 
-**Type:** String (``module:Class``)
+**Type:** String (``module:Class``, or ``path/to/file.py`` with or without ``:Class``)
 
 **Required:** No
 
-Simulation backend passed to scenario-execution as ``--simulation <module:Class>``. Required by scenarios that use ``wait_for_simulation_end()`` (e.g. MagBotSim); omit it for ROS/Gazebo scenarios that bring their own simulation.
+Simulation backend passed to scenario-execution as ``--simulation``, in either form it accepts: an
+importable ``module:Class``, or a Python file in the container (``/config/<path>`` for a file
+staged with ``run_files``), whose single class is taken when no ``:Class`` names one. Set it
+when scenario-execution is to step the simulation itself; a simulator backend supplies its own
+where it is stepped, and a scenario whose simulator runs on its own (a ROS stack with Gazebo)
+omits it.
 
 .. code-block:: yaml
 
