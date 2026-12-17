@@ -107,8 +107,9 @@ def test_a_command_on_a_simulation_stepped_in_the_scenario_container_is_refused(
     would land there and never run."""
     cfg = _cfg(simulation={"backend": "roqsim", "command": ["sim"]})
     cfg["execution"]["mode"] = "base"
-    with pytest.raises(ValueError, match="simulation sets 'command' with mode: base"):
+    with pytest.raises(ValueError, match="simulation sets 'command' with mode: base") as refused:
         validate_config(cfg)
+    assert "mode: ros2" not in str(refused.value)   # a backend there may set its own command
 
 
 def test_a_simulation_in_its_own_container_keeps_its_command():

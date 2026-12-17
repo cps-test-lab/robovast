@@ -1410,8 +1410,8 @@ class ExecutionConfig(BaseModel):
             raise ValueError(
                 f"execution.containers.{SIMULATION_CONTAINER} sets 'command' with "
                 "mode: base, where the backend steps the simulator inside the "
-                f"{SCENARIO_CONTAINER} container and the command is never run. Use mode: "
-                "ros2 for a simulator that runs as its own process, or drop the command.")
+                f"{SCENARIO_CONTAINER} container and the command is never run. Drop it: "
+                "the backend starts the simulator.")
         return self
 
     @model_validator(mode='after')
