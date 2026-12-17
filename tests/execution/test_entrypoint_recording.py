@@ -304,13 +304,15 @@ def test_a_campaign_stages_the_preset_into_its_transient_dir(tmp_path, cluster):
 
 # -- a job of several runs needs an image that gives each run its directory ----------------------
 
-def _packing_check(tmp_path, env, *, marker, reset_args, simulation="fakesim:Sim"):
+def _packing_check(tmp_path, env, *, marker, reset_args, simulation="fakesim:Sim",
+                   runner_base=None):
     """The shipped check, against a fake scenario-execution and simulation on PYTHONPATH."""
     pkg = tmp_path / "scenario_execution"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("")
-    (pkg / "scenario_execution_base.py").write_text(
-        "RUNNER_RESET_ARGS = ('output_dir',)\n" if marker else "")
+    if runner_base is None:
+        runner_base = "RUNNER_RESET_ARGS = ('output_dir',)\n" if marker else ""
+    (pkg / "scenario_execution_base.py").write_text(runner_base)
     (tmp_path / "fakesim.py").write_text(
         f"class Sim:\n    def reset(self, {reset_args}):\n        pass\n")
     rendered = render_entrypoint(cluster=True)
@@ -338,6 +340,16 @@ def test_a_job_of_several_runs_fails_on_an_image_that_cannot(tmp_path, marker, r
     out = _packing_check(tmp_path, _PACKED, marker=marker, reset_args=reset_args)
     assert out.returncode == 1 and "PASSED" not in out.stdout
     assert "cannot give each run its own directory" in out.stdout
+
+
+def test_a_scenario_execution_that_does_not_import_is_named_as_such(tmp_path):
+    """A scenario-execution that fails to import is not one lacking output_dir: the job
+    names the import error."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         runner_base="import a_dependency_that_is_missing\n")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "does not import here" in out.stdout, out.stdout
+    assert "a_dependency_that_is_missing" in out.stdout, out.stdout
 
 
 @pytest.mark.parametrize("simulation", ["{sims}/fakesim.py:Sim", "{sims}/fakesim.py"])

@@ -331,10 +331,10 @@ else
         if ! reason=$(python3 -c '
 import importlib, importlib.util, inspect, os, sys
 try:
-    from scenario_execution.scenario_execution_base import RUNNER_RESET_ARGS
-except ImportError:
-    RUNNER_RESET_ARGS = ()
-if "output_dir" not in RUNNER_RESET_ARGS:
+    import scenario_execution.scenario_execution_base as runner
+except ImportError as error:
+    sys.exit(f"its scenario-execution does not import here ({type(error).__name__}: {error})")
+if "output_dir" not in getattr(runner, "RUNNER_RESET_ARGS", ()):
     sys.exit("its scenario-execution does not hand reset() an output_dir")
 spec = sys.argv[1]
 if not spec:
