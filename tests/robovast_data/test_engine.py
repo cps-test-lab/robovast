@@ -320,3 +320,20 @@ def test_a_table_laid_out_under_another_contract_is_built_again_not_described(ca
     engine.ensure(["poses"])
     assert all(e["contract"] == DATA_CONTRACT
                for e in read_manifest(str(campaign))["tables"]["poses"]["runs"].values())
+
+
+def test_a_query_for_one_run_looks_at_no_other_configuration(tmp_path, monkeypatch):
+    """Reading one run's tables costs the same in a campaign of any size: neither the engine
+    nor the decoder lists another configuration's runs to find it."""
+    campaign = nav_campaign(tmp_path / "nav-2026-01-01-00000000",
+                            runs=(("cfg-a", 0), ("cfg-b", 0), ("cfg-b", 1)))
+    listed = []
+    real = decode_build.os.listdir
+    monkeypatch.setattr(decode_build.os, "listdir",
+                        lambda p=".": listed.append(str(p)) or real(p))
+    engine = Engine([Scope(str(campaign), "cfg-a", 0)])
+    assert engine.catalog()
+    with engine.execute("SELECT count(*) FROM runs") as (con, _problems):
+        assert con.fetchone()[0] == 1
+    assert not [p for p in listed if p.rstrip("/") in (str(campaign), str(campaign / "cfg-b"))], \
+        listed

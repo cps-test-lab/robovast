@@ -407,7 +407,7 @@ class DataPlane:
         campaign_dir = self.campaign_dir(campaign_id)
         config_name, run_id = parse_run(run)
         key = f"{config_name}/{run_id}"
-        match = [r for r in find_runs(str(campaign_dir)) if r.key == key]
+        match = find_runs(str(campaign_dir), keys=[key])
         bag_dir = scenario_recording(match[0]) if match else None
         if bag_dir is None:
             raise KeyError(f"run {run!r} of campaign {campaign_id!r} has no scenario recording")
@@ -463,7 +463,7 @@ def _frame_index(campaign_dir: Path, run: str, topic: str):
         if index is not None:
             _indexes.move_to_end(key)
     if index is None:
-        match = [r for r in find_runs(str(campaign_dir)) if r.key == run]
+        match = find_runs(str(campaign_dir), keys=[run])
         bag_dir = scenario_recording(match[0]) if match else None
         if bag_dir is None:
             raise KeyError(f"run {run!r} has no scenario recording")

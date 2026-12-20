@@ -263,3 +263,36 @@ def test_the_last_attempt_of_a_restarted_recorder_is_the_latest_started(campaign
     (earlier / "metadata.yaml").write_text(yaml.safe_dump(meta))
     (found,) = find_runs(str(campaign))
     assert scenario_recording(found) == str(run / "rosbag2")
+
+
+def test_selected_runs_are_those_of_the_whole_listing(tmp_path):
+    """Runs selected by key or by configuration are found as the whole listing finds them --
+    a shared job's runs included, each with its share decided against every run of the job."""
+    campaign = make_campaign(tmp_path / "c-2026-01-01-00000000",
+                             runs=(("a", 0), ("a", 1), ("b", 0)), shared_job=True)
+    whole = {r.key: r for r in find_runs(str(campaign))}
+    for keys in (["a/1"], ["b/0", "a/0"], ["a/0", "a/1", "b/0"]):
+        assert {r.key: r for r in find_runs(str(campaign), keys=keys)} == {
+            k: whole[k] for k in keys}
+    assert [r.key for r in find_runs(str(campaign), config_name="a")] == ["a/0", "a/1"]
+    assert find_runs(str(campaign), keys=["a/7", "c/0", "nonsense"]) == []
+    with pytest.raises(ValueError):
+        find_runs(str(campaign), keys=["a/0"], config_name="a")
+
+
+def test_selecting_one_run_looks_at_no_other_run_directory(tmp_path, monkeypatch):
+    """What finding one run costs does not grow with the campaign: no configuration's
+    directory is listed, and of the runs only the selected one is looked at."""
+    campaign = make_campaign(tmp_path / "c-2026-01-01-00000000",
+                             runs=tuple(("a", i) for i in range(5)) + (("b", 0),))
+    looked = []
+    real_listdir, real_isdir = build_module.os.listdir, build_module.os.path.isdir
+    monkeypatch.setattr(build_module.os, "listdir",
+                        lambda p=".": looked.append(("listdir", str(p))) or real_listdir(p))
+    monkeypatch.setattr(build_module.os.path, "isdir",
+                        lambda p: looked.append(("isdir", str(p))) or real_isdir(p))
+    assert [r.key for r in find_runs(str(campaign), keys=["a/3"])] == ["a/3"]
+    run_dirs_seen = {p for _, p in looked if p.startswith(str(campaign / "a"))
+                     or p.startswith(str(campaign / "b"))}
+    assert all(p.startswith(str(campaign / "a" / "3")) for p in run_dirs_seen), run_dirs_seen
+    assert not any(kind == "listdir" for kind, _ in looked), looked

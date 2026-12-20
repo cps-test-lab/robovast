@@ -19,6 +19,10 @@
 from __future__ import annotations
 
 import os
+import threading
+from collections import OrderedDict
+from types import MappingProxyType
+from typing import Callable, Dict, List, Mapping, Optional, Tuple, TypeVar
 
 import yaml
 
@@ -50,13 +54,108 @@ INTERVENTIONS = os.path.join("_execution", "interventions.json")
 DECODER_CONFIG = os.path.join("_execution", "tables.yaml")
 
 
-def job_links(campaign_dir: str) -> dict:
-    """The job-link manifest; ``{}`` for a campaign that has none."""
+_JOB_LINKS: Dict[str, Tuple[tuple, dict, Mapping[str, Tuple[Tuple[str, int], ...]]]] = {}
+_JOB_LINKS_LOCK = threading.Lock()
+
+
+def _read_links(campaign_dir: str) -> Tuple[dict, Mapping[str, Tuple[Tuple[str, int], ...]]]:
+    """The job-link manifest and, by job directory, the runs that link it.
+
+    It holds one line per run, and a query over one run reads it several times, so it is parsed
+    once per version of the file: its identity, size and modification time, taken before it is
+    read, name the version, and a write after that changes them.
+    """
     path = os.path.join(campaign_dir, JOB_LINKS)
-    if not os.path.isfile(path):
-        return {}
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return {}, MappingProxyType({})
+    key = (st.st_ino, st.st_size, st.st_mtime_ns)
+    with _JOB_LINKS_LOCK:
+        held = _JOB_LINKS.get(path)
+        if held is not None and held[0] == key:
+            return held[1], held[2]
     with open(path, encoding="utf-8") as fh:
-        return yaml.load(fh, Loader=YAML_LOADER) or {}
+        links = yaml.load(fh, Loader=YAML_LOADER) or {}
+    by_job: Dict[str, List[Tuple[str, int]]] = {}
+    for link, target in links.items():
+        config, run, rest = (str(link).split("/", 2) + ["", ""])[:3]
+        if rest != "job" or not run.isdigit() or not target:
+            continue
+        job = os.path.normpath(os.path.join(campaign_dir, config, run, target))
+        by_job.setdefault(job, []).append((config, int(run)))
+    index = MappingProxyType({job: tuple(runs) for job, runs in by_job.items()})
+    with _JOB_LINKS_LOCK:
+        _JOB_LINKS[path] = (key, links, index)
+    return links, index
+
+
+def job_links(campaign_dir: str) -> dict:
+    """The job-link manifest; ``{}`` for a campaign that has none. The caller's own copy."""
+    return dict(_read_links(campaign_dir)[0])
+
+
+def runs_of_jobs(campaign_dir: str) -> Mapping[str, Tuple[Tuple[str, int], ...]]:
+    """``{job directory: ((config_name, run_id), ...)}``: the runs the job-link manifest links
+    to each job, the directory normalised as joined from ``<campaign_dir>/<config>/<run>``."""
+    return _read_links(campaign_dir)[1]
+
+
+#: How many reads of campaign stores are held at once: a postprocessing pass reads one
+#: campaign, a service reads many, and each held read is a campaign's whole record.
+_STORE_READS_HELD = 8
+_STORE_READS: "OrderedDict[Tuple[str, str], Tuple[tuple, object]]" = OrderedDict()
+_STORE_READS_LOCK = threading.Lock()
+_T = TypeVar("_T")
+
+
+def store_version(campaign_dir: str) -> Optional[tuple]:
+    """What changes with every commit to the campaign's store; ``None`` when it has none.
+
+    The file, its rollback journal and its write-ahead log, each by identity, size and
+    modification time, and the change counter SQLite keeps in the file's header, which every
+    commit outside WAL mode increments: a commit within the file system's time resolution that
+    leaves the size alone still changes the version.
+    """
+    path = os.path.join(campaign_dir, STORE)
+    parts = []
+    for suffix in ("", "-journal", "-wal"):
+        try:
+            st = os.stat(path + suffix)
+        except FileNotFoundError:
+            parts.append(None)
+            continue
+        parts.append((st.st_ino, st.st_size, st.st_mtime_ns))
+    if parts[0] is None:
+        return None
+    with open(path, "rb") as fh:
+        parts.append(fh.read(28)[24:28])
+    return tuple(parts)
+
+
+def read_store_once(campaign_dir: str, what: str, read: Callable[[], _T]) -> _T:
+    """``read()``, done once per version of the campaign's store (:func:`store_version`).
+
+    Reading one run's tables reads the store's whole record, so a pass over a campaign's runs
+    would read it once per run. The value is shared between callers: one that changes it takes
+    a copy first. A campaign without a store is read every time, and fails as *read* fails.
+    """
+    version = store_version(campaign_dir)
+    if version is None:
+        return read()
+    key = (os.path.abspath(campaign_dir), what)
+    with _STORE_READS_LOCK:
+        held = _STORE_READS.get(key)
+        if held is not None and held[0] == version:
+            _STORE_READS.move_to_end(key)
+            return held[1]
+    value = read()
+    with _STORE_READS_LOCK:
+        _STORE_READS[key] = (version, value)
+        _STORE_READS.move_to_end(key)
+        while len(_STORE_READS) > _STORE_READS_HELD:
+            _STORE_READS.popitem(last=False)
+    return value
 
 
 def decoder_config(campaign_dir: str) -> dict:
@@ -71,10 +170,12 @@ def decoder_config(campaign_dir: str) -> dict:
     return config
 
 
-def run_dirs(campaign_dir: str):
-    """``[(config_name, run_id)]`` of every ``<config>/<numeric run>`` directory, in order."""
+def run_dirs(campaign_dir: str, config_name: Optional[str] = None):
+    """``[(config_name, run_id)]`` of every ``<config>/<numeric run>`` directory, in order;
+    of configuration *config_name* only, when it is given."""
     out = []
-    for config in sorted(os.listdir(campaign_dir)):
+    configs = sorted(os.listdir(campaign_dir)) if config_name is None else [config_name]
+    for config in configs:
         path = os.path.join(campaign_dir, config)
         if config.startswith(("_", ".")) or not os.path.isdir(path):
             continue
@@ -85,4 +186,5 @@ def run_dirs(campaign_dir: str):
 
 
 __all__ = ["DECODER_CONFIG", "INTERVENTIONS", "JOB_LINKS", "MAIN_CONTAINER", "STORE",
-           "decoder_config", "job_links", "run_dirs"]
+           "decoder_config", "job_links", "read_store_once", "run_dirs", "runs_of_jobs",
+           "store_version"]

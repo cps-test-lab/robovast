@@ -3,6 +3,7 @@
 """The ``runs`` table: one row per run and per run-less unit, from ``campaign.db``."""
 
 import json
+import os
 import sqlite3
 
 import pyarrow as pa
@@ -259,3 +260,57 @@ def test_a_run_less_row_and_a_run_with_no_directory_are_not_live(tmp_path):
     shutil.rmtree(tree / "goal-1" / "0")
     assert [(r["config_name"], r["live"]) for r in _rows(tree)] == [
         ("goal-1", False), ("ps-2", False)]
+
+
+def test_the_rows_of_a_configuration_or_a_run_are_those_of_the_whole_table(tmp_path):
+    """A scope's rows are the whole table's rows of that scope, with the whole table's
+    columns, so the rows of several scopes stack."""
+    tree = _campaign(tmp_path,
+                     units=[("cfg-a", {"speed": 0.5}, 1.0, "ok", "cfg-a"),
+                            ("cfg-b", {"load": 2}, 2.0, "ok", "cfg-b"),
+                            ("cfg-c", {}, None, "missing", "cfg-c")],
+                     runs=[(1, 0, "passed", 1, 0, 0, 1.0, None),
+                           (1, 1, "failed", 0, 0, 1, 2.0, None),
+                           (2, 0, "passed", 1, 0, 0, 3.0, None)])
+    whole = build_runs(str(tree))
+    rows = whole.to_pylist()
+    for config, run in (("cfg-a", None), ("cfg-a", 1), ("cfg-b", 0), ("cfg-c", None),
+                        ("cfg-c", 0), ("cfg-z", None)):
+        part = build_runs(str(tree), config, run)
+        assert part.schema == whole.schema
+        assert part.to_pylist() == [
+            r for r in rows if r["config_name"] == config and (run is None or r["run_id"] == run)]
+    with pytest.raises(ValueError):
+        build_runs(str(tree), run_id=0)
+
+
+def test_the_store_is_read_once_until_a_commit_changes_it(tmp_path, monkeypatch):
+    """Reading the runs again reads nothing while the store is unchanged, and a commit is seen
+    even when it leaves the file's size and modification time as they were."""
+    tree = _campaign(tmp_path)
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a) or real(*a, **k))
+    first = build_runs(str(tree)).to_pylist()
+    assert build_runs(str(tree)).to_pylist() == first
+    assert len(opened) == 1
+
+    store = tree / "campaign.db"
+    before = store.stat()
+    db = real(store)
+    db.execute("UPDATE run SET status = 'passed', passed = 1 WHERE run_id = 1")
+    db.commit()
+    db.close()
+    os.utime(store, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert store.stat().st_size == before.st_size
+    assert [r["status"] for r in build_runs(str(tree)).to_pylist()] == ["passed", "passed"]
+    assert len(opened) == 2
+
+
+def test_building_a_runs_table_leaves_the_store_read_as_it_was(tmp_path):
+    """A sim/sut destination is folded into the parameters the table is built from; the store
+    as read, shared with the next caller, keeps its own."""
+    tree = _campaign(tmp_path, units=[("goal-1", {"speed": 0.5}, 1.0, "ok", "ps-1",
+                                       {"sim": {"friction": 0.8}})])
+    first = build_runs(str(tree))
+    assert build_runs(str(tree)).equals(first)

@@ -47,7 +47,7 @@ from typing import Dict, List
 
 import pyarrow as pa
 
-from robovast_decode.layout import STORE
+from robovast_decode.layout import STORE, read_store_once
 from robovast_decode.types import json_text
 
 #: The tables the record is made of, parents before children. Named, because which tables are
@@ -67,7 +67,16 @@ def _castable(column: str, value):
 
 
 def read_record(campaign_dir: str, campaign_id: str) -> Dict[str, pa.Table]:
-    """``{table: rows}`` of *campaign_dir*'s ``campaign.db``; a table the file lacks is absent."""
+    """``{table: rows}`` of *campaign_dir*'s ``campaign.db``; a table the file lacks is absent.
+
+    Every query reads the whole record, whatever its scope, so it is read once per version of
+    the store: a pass over a campaign's runs does not read it once per run.
+    """
+    return dict(read_store_once(campaign_dir, f"record:{campaign_id}",
+                                lambda: _read_record(campaign_dir, campaign_id)))
+
+
+def _read_record(campaign_dir: str, campaign_id: str) -> Dict[str, pa.Table]:
     path = os.path.join(campaign_dir, STORE)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{campaign_dir} has no {STORE}: not a campaign directory")

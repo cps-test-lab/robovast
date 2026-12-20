@@ -66,7 +66,7 @@ from .framing import (Channel, McapFormatError, McapTail, Message, has_footer,
                       summary_channels)
 from .ground_truth import GROUND_TRUTH
 from .handlers import HandlerError, Videos
-from .layout import YAML_LOADER, job_links, run_dirs
+from .layout import YAML_LOADER, job_links, run_dirs, runs_of_jobs
 from .recording_topics import (UNREADABLE, BagClock, bridge_topics, decode_recording,
                                promised_topics)
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
@@ -122,19 +122,51 @@ class BuildReport:
     notes: List[str] = field(default_factory=list)
 
 
-def find_runs(campaign_dir: str) -> List[Run]:
+def find_runs(campaign_dir: str, keys: Optional[Iterable[str]] = None,
+              config_name: Optional[str] = None) -> List[Run]:
     """Every run directory of *campaign_dir*: ``<config>/<numeric run>``, with its job.
+
+    *keys* (``config/run``) or *config_name* selects runs, and then only their directories
+    are looked at, with those of the runs that share a job with them: what a query over one
+    run costs does not grow with the campaign. A key without a run directory is left out.
 
     A job linked by several runs held them one after another (``execution.runs_per_job``);
     each is marked :attr:`Run.shared_job`, so its derivation takes its own share of the
     job's records and nothing of its neighbours'.
     """
+    if keys is not None and config_name is not None:
+        raise ValueError("find_runs selects by keys or by config_name, not both")
     links = job_links(campaign_dir)
-    runs = []
-    for config, run_id in run_dirs(campaign_dir):
-        path = os.path.join(campaign_dir, config, str(run_id))
+
+    def job_of(config: str, run_id: int) -> Optional[str]:
         target = links.get(f"{config}/{run_id}/job")
-        job = os.path.normpath(os.path.join(path, target)) if target else None
+        if not target:
+            return None
+        return os.path.normpath(os.path.join(campaign_dir, config, str(run_id), target))
+
+    wanted: Optional[set] = None
+    if keys is None and config_name is None:
+        pairs = run_dirs(campaign_dir)
+    else:
+        if config_name is not None:
+            selected = run_dirs(campaign_dir, config_name)
+        else:
+            selected = []
+            for key in keys:
+                config, _, run = key.partition("/")
+                if run.isdigit() and os.path.isdir(os.path.join(campaign_dir, config, run)):
+                    selected.append((config, int(run)))
+        wanted = {f"{config}/{run_id}" for config, run_id in selected}
+        # A shared job's share is decided against every run linked to it: they come too.
+        linking = runs_of_jobs(campaign_dir)
+        neighbours = [pair for config, run_id in selected
+                      for pair in linking.get(job_of(config, run_id), ())]
+        pairs = sorted({pair for pair in selected + neighbours
+                        if os.path.isdir(os.path.join(campaign_dir, pair[0], str(pair[1])))})
+    runs = []
+    for config, run_id in pairs:
+        path = os.path.join(campaign_dir, config, str(run_id))
+        job = job_of(config, run_id)
         runs.append(Run(config, run_id, path, job if job and os.path.isdir(job) else None))
     linked: Dict[str, int] = {}
     for run in runs:
@@ -151,6 +183,8 @@ def find_runs(campaign_dir: str) -> List[Run]:
         in_order.sort(key=lambda pair: pair[0])
         for (_, run), (next_start, _) in zip(in_order, in_order[1:]):
             run.claim_end_epoch = next_start
+    if wanted is not None:
+        return [run for run in runs if run.key in wanted]
     return runs
 
 
@@ -355,8 +389,7 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
             wanted_tables += truth_inputs
     groups = plugin_groups(config)
     report = BuildReport()
-    all_runs = find_runs(campaign_dir)
-    selected = [r for r in all_runs if wanted_runs is None or r.key in wanted_runs]
+    selected = find_runs(campaign_dir, keys=wanted_runs)
     if wanted_runs is not None:
         missing = wanted_runs - {r.key for r in selected}
         if missing:
@@ -818,12 +851,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
     groups = plugin_groups(config)
     truth = ground_truth.source_of(config)
     manifest = read_manifest(campaign_dir)
-    wanted = set(runs) if runs is not None else None
-    all_runs = find_runs(campaign_dir)
     keys: Dict[str, set] = {}
-    for run in all_runs:
-        if wanted is not None and run.key not in wanted:
-            continue
+    for run in find_runs(campaign_dir, keys=runs):
         bag_tables = set()
         held: Dict[str, str] = {}
         promised = promised_topics(campaign_dir, run.config_name)
