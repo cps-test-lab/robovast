@@ -94,7 +94,7 @@ def run_recording(campaign_dir: str, config_name: str, run_id: int) -> str:
     which is where a frame would come from and nothing else can stand in for.
     """
     key = f"{config_name}/{run_id}"
-    matching = [r for r in find_runs(campaign_dir) if r.key == key]
+    matching = find_runs(campaign_dir, keys=[key])
     if not matching:
         raise KeyError(f"{os.path.basename(campaign_dir)} has no run {key}")
     bag_dir = scenario_recording(matching[0])

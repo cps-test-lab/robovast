@@ -116,7 +116,9 @@ recording's message definitions from the recording itself. A table is built in a
 pool, so a plain script (not a notebook) does its work under ``if __name__ == "__main__":``.
 ``open_data(DATA_DIR)`` walks up from the path to the campaign (the directory holding ``campaign.db``) and **scopes
 everything to the node the path names** — a run directory gives that run's rows, a
-configuration directory that configuration's, the campaign root everything. The same cell
+configuration directory that configuration's, the campaign root everything. Only the run
+directories in scope are looked at: a postprocessing plugin that opens each run in turn does
+not list the whole campaign once per run. The same cell
 therefore serves all three notebook scopes, and no notebook names a file.
 
 .. code-block:: python

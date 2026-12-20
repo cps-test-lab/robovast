@@ -272,8 +272,13 @@ class Engine:
     # -- which runs ------------------------------------------------------------------------
 
     def _runs(self, scope: Scope) -> List[Run]:
-        return [r for r in find_runs(scope.campaign_dir)
-                if scope.admits(r.config_name, r.run_id)]
+        """The runs in *scope*, from their own directories: a scope of one run or one
+        configuration costs the same in a campaign of any size."""
+        if scope.whole:
+            return find_runs(scope.campaign_dir)
+        if scope.run_id is None:
+            return find_runs(scope.campaign_dir, config_name=scope.config_name)
+        return find_runs(scope.campaign_dir, keys=[f"{scope.config_name}/{scope.run_id}"])
 
     # -- building ------------------------------------------------------------------------
 
@@ -521,13 +526,9 @@ class Engine:
         parts = []
         for scope in self.scopes:
             try:
-                rows = build_runs(scope.campaign_dir)
+                rows = build_runs(scope.campaign_dir, scope.config_name, scope.run_id)
             except StoreError as exc:
                 raise QueryError(f"the runs of {scope.campaign_id} cannot be read: {exc}") from exc
-            if not scope.whole:
-                keep = [scope.admits(c, r) for c, r in zip(rows.column("config_name").to_pylist(),
-                                                           rows.column("run_id").to_pylist())]
-                rows = rows.filter(pa.array(keep, type=pa.bool_()))
             parts.append(rows)
         self._materialise(con, RUNS_TABLE, pa.concat_tables(parts, promote_options="default"))
 
