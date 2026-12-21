@@ -1394,6 +1394,26 @@ def read_campaign_mode(campaign_dir: str | Path) -> Optional[str]:
     return row[0] if row else None
 
 
+def read_search_ended(campaign_dir: str | Path) -> Optional[bool]:
+    """Whether the search in ``campaign.db`` recorded its ending, read-only and best-effort.
+
+    ``campaign.stop_kind`` is written once, when the search ends however it ends, so a
+    search row without one is a search that was still running. ``None`` when there is no
+    search to ask: no store, an unreadable one, or a batch campaign.
+    """
+    db = Path(campaign_dir) / STORE_FILENAME
+    if not db.is_file():
+        return None
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            row = conn.execute("SELECT mode, stop_kind FROM campaign LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] != "search":
+        return None
+    return row[1] is not None
+
+
 def read_campaign_created_at(campaign_dir: str | Path) -> Optional[str]:
     """Best-effort read of the campaign's start time as an ISO-8601 UTC string.
 

@@ -265,6 +265,40 @@ def test_a_strategy_that_declares_itself_unresumable_is_left_alone(tmp_path, mon
     assert "not resumable" in refusal and "random" in refusal
 
 
+def _staged_search(seed=7):
+    """A search in stages: each stage names its strategy, and ``search.strategy`` is absent."""
+    search = _search(seed=seed)
+    del search["strategy"]
+    search.pop("budget")
+    search["stages"] = [
+        {"name": "first", "over": ["a"], "strategy": "random", "budget": [{"batches": 2}]},
+        {"name": "second", "over": ["a"], "strategy": "grid"}]
+    return search
+
+
+def test_a_seeded_search_in_stages_is_picked_up(tmp_path):
+    """Each stage replays its own recorded batches, so the line resumes as one search does."""
+    root = _campaign(tmp_path, _A, launch=_launch(runs=2),
+                     vast=_vast(search=_staged_search()))
+
+    target, _, refusal = campaign_resume.plan_for(_FakeService(tmp_path), _A, root)
+
+    assert refusal is None
+    assert target.campaign_id == _A
+
+
+def test_a_stage_whose_strategy_is_unresumable_is_left_alone_naming_it(tmp_path, monkeypatch):
+    """Every stage's strategy is asked, not only the first's: a later stage replays too."""
+    from robovast.search.strategies import grid as grid_search
+
+    monkeypatch.setattr(grid_search.GridSearch, "RESUMABLE", False, raising=False)
+    root = _campaign(tmp_path, _A, launch={"runs": 2}, vast=_vast(search=_staged_search()))
+
+    _, _, refusal = campaign_resume.plan_for(_FakeService(tmp_path), _A, root)
+
+    assert "not resumable" in refusal and "'grid'" in refusal and "second" in refusal
+
+
 # -- the same decision, asked before a deliberate roll ------------------------------------
 
 def test_a_live_campaign_with_its_records_is_not_lost_by_a_roll(tmp_path):
