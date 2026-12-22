@@ -42,7 +42,8 @@ Precedence, loud and fixed:
    Deriving ``finished`` unconditionally reported a campaign whose service had just
    been restarted out from under it — jobs still running, half its runs missing — as
    finished, which is the answer that stops a reader from ever looking again. Nothing
-   may claim an ending it has no evidence for.
+   may claim an ending it has no evidence for. A search's verdicts are complete at every
+   batch boundary, so a search is ``finished`` only once its store records how it ended.
 3. A campaign directory that does not exist is ``unknown`` — genuinely
    unrecoverable, reported as such rather than guessed.
 
@@ -67,7 +68,8 @@ from typing import Optional
 from robovast.common.campaign_data import (campaign_has_derived_data,
                                            get_vast_configuration_info, read_execution_outcome,
                                            read_import_marker, write_execution_outcome)
-from robovast.common.store import read_campaign_mode, read_run_counts
+from robovast.common.store import (read_campaign_mode, read_run_counts,
+                                   read_search_ended)
 from robovast.execution.control_server import Phase, Status, is_terminal
 
 logger = logging.getLogger(__name__)
@@ -206,7 +208,10 @@ def reconstruct_status_from_disk(campaign_dir: str | Path,
     # driver had just been restarted out from under it — jobs still running, half its
     # runs missing — as a finished campaign, which is the answer that stops a reader
     # (and a waiter) from ever looking again.
-    complete = runs["completed"] > 0 and runs["no_result"] == 0
+    # A search's verdicts are complete at every batch boundary, so for a search they are
+    # evidence only that its last batch ended; its own record says whether it did.
+    complete = (runs["completed"] > 0 and runs["no_result"] == 0
+                and read_search_ended(campaign_dir) is not False)
     return _with_stage_end(Status(phase=Phase.FINISHED if complete else Phase.CRASHED,
                                   campaign_id=campaign_id,
                                   mode=read_campaign_mode(campaign_dir),

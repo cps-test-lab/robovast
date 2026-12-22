@@ -1758,7 +1758,8 @@ evaluations -- every strategy shipped here. That is why ``campaign.db`` is writt
 at each batch boundary: those rows *are* the checkpoint. Two conditions are checked before the
 campaign is re-launched rather than discovered halfway through its second half:
 ``search.seed`` is set (an unseeded strategy re-seeds from entropy, so the replay would
-rebuild a different search) and the strategy does not declare ``RESUMABLE = False``.
+rebuild a different search) and the strategy -- in a search in stages, every stage's -- does
+not declare ``RESUMABLE = False``.
 
 A re-launched campaign runs the digests its launch record holds for every image -- its
 containers, the sidecar and the auxiliary helpers -- and resolves none of them from the new
