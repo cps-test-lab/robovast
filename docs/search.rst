@@ -776,7 +776,8 @@ Two conditions, both checked before the campaign is re-launched:
   replay would rebuild a *different* search rather than continue this one. This is the same
   seed that makes a search reproducible at all — a search without one is not resumable, and
   the service says so instead of resuming it into something else.
-* **The strategy must not declare** ``RESUMABLE = False``. Every strategy here is a
+* **No strategy may declare** ``RESUMABLE = False``, in a search in stages the strategy
+  of any stage. Every strategy here is a
   function of its seed and the evaluations it was told, so the default replay is exact for
   all of them. A custom strategy that depends on something a seed cannot fix — the wall
   clock, state outside the process — sets that class attribute and opts out.
