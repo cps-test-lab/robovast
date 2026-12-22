@@ -1,0 +1,181 @@
+# Copyright (C) 2026 Frederik Pasch
+# SPDX-License-Identifier: Apache-2.0
+"""A search's batch has the tables its steps read built before they run, and only its own.
+
+Built where the runs ran (the backend's ``table_builder``) or by worker processes -- never in
+the controller's thread, where every campaign's controller shares one interpreter -- and what
+a batch's build costs per run is the same in the last batch as in the first.
+"""
+
+# pylint: disable=protected-access
+
+import builtins
+import os
+import textwrap
+
+import pytest
+
+from robovast.common.config import SearchConfig
+from robovast.common.store import STORE_FILENAME, CampaignStore
+from robovast.execution.backends import CampaignStopped, ExecutionBackend, RunOptions
+from robovast.execution.control_server import ControllerState, Phase
+from robovast.execution.controller import CampaignController
+from robovast.results_processing.campaign_tables import build_batch_tables
+from robovast.search.evaluator import Evaluator
+from robovast.search.stopping import build_stop_conditions
+from robovast.search.strategy import build_strategy
+from robovast_decode.build import build
+from robovast_decode.tables import read_manifest
+from tests.robovast_decode.test_catalog_cost import _Counting, is_catalog
+
+PLUGIN = textwrap.dedent('''\
+    from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+    class Reads(BasePostprocessingPlugin):
+        tables = ("metrics",)
+
+        def __call__(self, results_dir, config_dir, **kwargs):
+            return True, "read"
+    ''')
+
+
+def _cfg(batches=3, per_batch=2):
+    return SearchConfig(
+        strategy="random", search_space={"x": {"type": "float", "low": 0, "high": 1}},
+        extract={"plugin": "failure_rate"},
+        objectives=[{"name": "failure_rate", "direction": "maximize"}],
+        per_batch=per_batch, budget=[{"batches": batches}], seed=1)
+
+
+class _Compose:
+    def compose(self, param_sets, output_dir):
+        name_by_id = {ps.id: f"c{ps.id}" for ps in param_sets}
+        return ({"execution": {"containers": {"scenario": {"image": "img"}}, "runs": 1},
+                 "configs": [{"name": n} for n in name_by_id.values()]}, name_by_id)
+
+
+class _Backend(ExecutionBackend):
+    """Runs that leave a verdict and one authored table; a builder that records what it was
+    asked to build and builds it, as Jobs would."""
+
+    def __init__(self, with_builder=True, on_build=None):
+        self.calls = []
+        self.with_builder = with_builder
+        self.on_build = on_build
+
+    def run_batch(self, campaign_data, *, campaign_root, batch_tag, runs, options):
+        for cfg in campaign_data["configs"]:
+            for run in range(runs):
+                run_dir = os.path.join(campaign_root, cfg["name"], str(run))
+                os.makedirs(run_dir, exist_ok=True)
+                with open(os.path.join(run_dir, "test.xml"), "w", encoding="utf-8") as fh:
+                    fh.write('<testsuite errors="0" failures="0" tests="1">'
+                             '<testcase name="t" time="1.0"/></testsuite>')
+                with open(os.path.join(run_dir, "metrics.csv"), "w", encoding="utf-8") as fh:
+                    fh.write(f"value\n{run}\n")
+
+    def table_builder(self, campaign_root, should_stop=None):
+        if not self.with_builder:
+            return None
+
+        def builder(tables, runs=None):
+            self.calls.append((tables, sorted(runs)))
+            if self.on_build:
+                self.on_build()
+            build(campaign_root, tables=tables, runs=runs)
+            return runs
+        return builder
+
+
+def _controller(tmp_path, backend, state=None, batches=3):
+    cfg = _cfg(batches=batches)
+    (tmp_path / "plug.py").write_text(PLUGIN)
+    store = CampaignStore(tmp_path / "camp" / STORE_FILENAME)
+    controller = CampaignController(
+        campaign_id="camp", results_dir=str(tmp_path), runs=2, backend=backend,
+        options=RunOptions(), store=store, campaign_config_dump={"version": 1},
+        vast_dir=str(tmp_path), strategy=build_strategy(cfg),
+        evaluator=Evaluator(cfg, str(tmp_path)), compose=_Compose(),
+        per_batch=cfg.per_batch, stop_conditions=build_stop_conditions(cfg),
+        postprocessing=["./plug.py:Reads"], state=state)
+    return controller
+
+
+def test_each_batch_builds_the_tables_its_steps_read_for_its_own_runs(tmp_path):
+    backend = _Backend()
+    _controller(tmp_path, backend).run()
+    assert len(backend.calls) == 3
+    assert all(tables == ["metrics"] for tables, _runs in backend.calls)
+    batches = [set(runs) for _tables, runs in backend.calls]
+    assert all(len(runs) == 4 for runs in batches), "two configurations of two runs each"
+    assert not set.intersection(*batches), "no batch builds another batch's runs"
+    built = read_manifest(str(tmp_path / "camp"))["tables"]["metrics"]["runs"]
+    assert set(built) == set.union(*batches)
+
+
+def test_a_batch_resumed_mid_way_builds_what_is_missing_and_no_more(tmp_path):
+    backend = _Backend()
+    _Backend().run_batch({"configs": [{"name": "a"}, {"name": "b"}]},
+                         campaign_root=str(tmp_path), batch_tag="b", runs=2, options=None)
+    builder = backend.table_builder(str(tmp_path))
+    build(str(tmp_path), tables=["metrics"], runs=["a/0", "a/1"])
+    keys = ["a/0", "a/1", "b/0", "b/1"]
+    assert build_batch_tables(str(tmp_path), keys, ["metrics"], table_builder=builder) == [
+        "b/0", "b/1"]
+    assert build_batch_tables(str(tmp_path), keys, ["metrics"], table_builder=builder) == []
+    assert backend.calls == [(["metrics"], ["b/0", "b/1"])]
+
+
+def test_without_a_builder_the_batch_is_built_by_worker_processes(tmp_path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a batch's tables were decoded in the calling process")
+
+    monkeypatch.setattr("robovast_data.engine.build", refuse)
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=1, options=None)
+    assert build_batch_tables(str(tmp_path), ["a/0"], ["metrics"]) == ["a/0"]
+    entry = read_manifest(str(tmp_path), keys=["a/0"])["tables"]["metrics"]["runs"]["a/0"]
+    assert entry["rows"] == 1 and entry["complete"]
+
+
+def test_a_stop_during_the_build_stops_the_batch_before_its_steps_run(tmp_path, monkeypatch):
+    state = ControllerState()
+    state.set_phase(Phase.RUNNING)
+    backend = _Backend(on_build=state.request_stop)
+    controller = _controller(tmp_path, backend, state=state, batches=1)
+    ran = []
+    monkeypatch.setattr(controller, "_run_postprocessing", lambda tag="": ran.append(tag))
+    with pytest.raises(CampaignStopped, match="during the table build of batch"):
+        controller.run()
+    assert len(backend.calls) == 1 and not ran
+
+
+def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(
+        tmp_path, monkeypatch):
+    backend = _Backend()
+    controller = _controller(tmp_path, backend, batches=4)
+    cache = str(tmp_path / "camp" / ".cache")
+    per_batch = []
+    real_build = CampaignController._build_batch_tables
+    real_open = builtins.open
+
+    def measured(self, tag, config_names):
+        tally = {"read": 0, "written": 0}
+
+        def counting_open(file, mode="r", *args, **kwargs):
+            fh = real_open(file, mode, *args, **kwargs)
+            if isinstance(file, (str, bytes, os.PathLike)) and is_catalog(file, cache):
+                return _Counting(fh, tally)
+            return fh
+
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, "open", counting_open)
+            real_build(self, tag, config_names)
+        per_batch.append(tally["read"] + tally["written"])
+
+    monkeypatch.setattr(CampaignController, "_build_batch_tables", measured)
+    controller.run()
+    assert len(per_batch) == 4
+    first, last = per_batch[0], per_batch[-1]
+    assert last <= first * 1.10 + 64, (
+        f"a batch's build moved {last} catalog bytes in the last batch and {first} in the first")

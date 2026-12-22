@@ -47,6 +47,8 @@ def _metrics_for_run(run_dir: Path, trajectory: str) -> dict | None:
 
 
 class QuadMetrics(BasePostprocessingPlugin):
+    tables = ()  # reads each run's trajectory file, no table
+
     def __call__(self, results_dir: str, config_dir: str,
                  trajectory: str = "trajectory.csv", file: str = "metrics.csv",
                  force: bool = False, **kwargs) -> Tuple[bool, str]:

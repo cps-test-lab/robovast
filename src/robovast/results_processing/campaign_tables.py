@@ -41,7 +41,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import pyarrow as pa
 import yaml
@@ -240,6 +240,59 @@ def build_tables(campaign_dir: str, tables: List[str], *,
     """
     engine = Engine([Scope(campaign_dir)], progress=progress, **query_limits())
     return engine.ensure(engine.tables_for(tables))
+
+
+def build_batch_tables(campaign_dir: str, runs: Iterable[str],
+                       tables: Optional[List[str]], *, table_builder=None,
+                       output: Callable[[str], None] = logger.info) -> List[str]:
+    """Build *tables* for *runs* (``config/run`` keys) -- every table their records give,
+    for ``None`` -- before a search's steps read them; the runs something was built for.
+
+    Only the runs some of the tables is not yet settled for are built, so a batch resumed
+    mid-way builds what is missing and no more. *table_builder* is the backend's
+    (:meth:`~robovast.execution.backends.ExecutionBackend.table_builder`), which builds them
+    where the runs ran and enters them as segments of their own; without one they are built
+    by worker processes, never in the calling thread. A builder that fails is reported and
+    the runs are built by worker processes instead, as the campaign-end pass does.
+    """
+    from robovast_decode.build import unsettled  # noqa: PLC0415
+
+    def scopes(keys):
+        out = []
+        for key in keys:
+            config_name, _, run_id = key.rpartition("/")
+            out.append(Scope(campaign_dir, config_name, int(run_id)))
+        return out
+
+    runs = sorted(set(runs))
+    if not runs:
+        return []
+    names = None
+    if tables is not None:
+        # A view a step reads is the tables it reads.
+        names = Engine(scopes(runs)).tables_for(tables)
+    todo = unsettled(campaign_dir, runs, names, decoder_config(campaign_dir))
+    if not todo:
+        output("The batch's tables are built already")
+        return []
+    what = "every table" if names is None else f"{len(names)} table(s)"
+    if table_builder is not None:
+        output(f"Building {what} of {len(todo)} run(s) on the cluster")
+        try:
+            table_builder(names, runs=todo)
+        except Exception as exc:  # pylint: disable=broad-except
+            output(f"✗ the batch's tables could not be built on the cluster, so they are "
+                   f"built here by worker processes: {exc}")
+        else:
+            return todo
+    output(f"Building {what} of {len(todo)} run(s) in worker processes")
+    built = Engine(scopes(todo), in_process=0, **query_limits()).build(names, compact=False)
+    if built.problems:
+        shown = "; ".join(str(p) for p in built.problems[:3])
+        more = f" (+{len(built.problems) - 3} more)" if len(built.problems) > 3 else ""
+        output(f"  {len(built.problems)} table(s) could not be built for some runs: "
+               f"{shown}{more}")
+    return todo
 
 
 def replay_tables(campaign_dir: str, *,

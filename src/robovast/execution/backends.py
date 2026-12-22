@@ -195,12 +195,17 @@ class ExecutionBackend(ABC):
         """
 
     def table_builder(self, campaign_root: str, should_stop=None):  # noqa: ARG002
-        """What builds the campaign-end pass's tables where the runs ran, or ``None``.
+        """What builds a campaign's tables where the runs ran, or ``None``.
 
-        ``None`` by default: the tables are built in the process that postprocesses. The
-        :class:`KubernetesBackend` answers with a builder that builds them in parts, one Job
-        each, sized like the system under test (``cluster_execution.table_jobs``). Asked
-        before :meth:`finalize_campaign`, while the campaign's calibration is still held.
+        The builder is called as ``build(tables, runs=None)``: *tables* ``None`` is every
+        table the records give; *runs* (``config/run`` keys) builds those runs and enters
+        what they built as it is -- a search's batch before its steps read it, the runs a
+        campaign's end still lacks -- and ``None`` builds every run, compacted.
+
+        ``None`` by default: the tables are built by worker processes of the process that
+        asks. The :class:`KubernetesBackend` answers with a builder that builds them in parts,
+        one Job each, sized like the system under test (``cluster_execution.table_jobs``).
+        Asked before :meth:`finalize_campaign`, while the campaign's calibration is still held.
         """
         return None
 

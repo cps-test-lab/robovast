@@ -476,5 +476,36 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     return report
 
 
-__all__ = ["CompactReport", "ROW_GROUP_ROWS", "SAMPLE_ROWS", "ZSTD_LEVEL", "compact",
+def adopt(campaign_dir: str, roots: Iterable[str]) -> List[str]:
+    """Enter caches built for some of the campaign's runs elsewhere as they are: each
+    delivered cache's run files move to their place, and its entries become one segment of the
+    campaign's catalog. Nothing of the campaign is compacted or written again, so what this
+    costs is the delivered runs', whatever the campaign holds. The run keys entered.
+
+    Each of *roots* (relative to the campaign's cache root) must hold run files only, as a
+    build that did not compact leaves them; a compacted file in one is refused, because
+    adopting it whole would make it the campaign's.
+    """
+    campaign_dir = os.path.abspath(campaign_dir)
+    root = cache_root(campaign_dir)
+    adopted: List[str] = []
+    for rel in roots:
+        delivered = read_cache(os.path.join(root, rel))
+        segment = {"schemas": dict(delivered.get("schemas", {})), "tables": {}}
+        for table, entry in delivered.get("tables", {}).items():
+            if entry.get("campaign"):
+                raise ValueError(f"{rel} holds a compacted file of {table}: a delivered "
+                                 "part is adopted as run files, built without compacting")
+            for key, run in entry.get("runs", {}).items():
+                for file_rel in run.get("files") or []:
+                    target = os.path.join(root, file_rel)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    os.replace(os.path.join(root, rel, file_rel), target)
+                segment["tables"].setdefault(table, {"runs": {}})["runs"][key] = run
+        commit_segment(campaign_dir, segment)
+        adopted += sorted({k for e in segment["tables"].values() for k in e["runs"]})
+    return sorted(set(adopted))
+
+
+__all__ = ["CompactReport", "ROW_GROUP_ROWS", "SAMPLE_ROWS", "ZSTD_LEVEL", "adopt", "compact",
            "compacted_path", "merge"]

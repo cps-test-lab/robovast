@@ -45,7 +45,20 @@ class BasePostprocessingPlugin:
     signature.  Override :meth:`get_files_to_copy` to declare additional files
     that should be copied into the campaign ``_config/`` directory before
     execution (e.g. helper scripts referenced by the plugin).
+
+    :attr:`tables` names the tables the step reads. A search builds them for a batch's runs
+    before its steps run (:func:`~robovast.results_processing.campaign_tables.build_batch_tables`),
+    where the runs ran, so a step reads tables already built. ``None`` says nothing about it,
+    and a search then builds every table the batch's runs' records give. A step whose
+    tables depend on its parameters answers :meth:`tables_for` instead.
     """
+
+    #: The tables the step reads; ``None`` for a step that does not say.
+    tables: Optional[Tuple[str, ...]] = None
+
+    def tables_for(self, params: dict) -> Optional[List[str]]:  # noqa: ARG002
+        """The tables the step reads with *params*; :attr:`tables` unless overridden."""
+        return None if self.tables is None else list(self.tables)
 
     def __call__(
         self,

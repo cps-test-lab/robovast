@@ -908,7 +908,10 @@ reference — via one shared resolver/runner. They are configured in two places:
 * ``results_processing.postprocessing`` — runs when the campaign ends, and again on a
   re-run (``vast campaign postprocess``, or the web UI's retrigger).
 * ``search.postprocessing`` — runs over each batch's results during a search,
-  before ``extract``.
+  before ``extract``. The tables its steps say they read are built for the batch's runs
+  first, where the runs ran -- in Jobs on a cluster -- and only for runs that lack them, so
+  a batch resumed mid-way builds what is missing (:ref:`extending-postprocessing`). A stop
+  during that build stops the batch.
 
 So a SUT writes **one** metrics plugin (e.g. ``./search/metrics.py:QuadMetrics``
 turning ``trajectory.csv`` into per-run ``metrics.csv``) and lists it in either or

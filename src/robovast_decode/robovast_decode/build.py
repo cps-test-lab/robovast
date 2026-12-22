@@ -834,20 +834,11 @@ def _write_recording(campaign_dir: str, campaign_id: str, run: Run, buf: TableBu
                          schema=arrow.schema, sources=sizes, complete=True)
 
 
-def available_tables(campaign_dir: str, config: Optional[dict] = None,
-                     runs: Optional[Iterable[str]] = None) -> Dict[str, dict]:
-    """``{table: {"runs": n, "built": n, "failed": {run: reason}}}`` without building anything.
-
-    ``runs`` counts the runs whose records can yield the table, ``built`` those it is built
-    for. ``failed`` names the runs it has no rows for and why, and those whose rows stop
-    where a topic stopped decoding -- built, and incomplete. *runs* limits all three to those
-    ``config/run`` keys.
-    """
-    campaign_dir = os.path.abspath(campaign_dir)
+def _tables_of_runs(campaign_dir: str, config: Optional[dict],
+                    runs: Optional[List[str]]) -> Dict[str, set]:
+    """``{table: {run key}}`` of the tables each run's records can give, building nothing."""
     groups = plugin_groups(config)
     truth = ground_truth.source_of(config)
-    runs = list(runs) if runs is not None else None
-    manifest = read_manifest(campaign_dir, keys=runs)
     keys: Dict[str, set] = {}
     for run in find_runs(campaign_dir, keys=runs):
         bag_tables = set()
@@ -867,6 +858,48 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
             keys.setdefault(table, set()).add(run.key)
         if run.key in keys.get(truth["table"], ()):
             keys.setdefault(GROUND_TRUTH, set()).add(run.key)
+    return keys
+
+
+def unsettled(campaign_dir: str, runs: Iterable[str], tables: Optional[Iterable[str]] = None,
+              config: Optional[dict] = None) -> List[str]:
+    """The runs among *runs* (``config/run`` keys) that some of *tables* is not settled for
+    (:func:`settled`) -- every table the run's records can give, for ``None``: what a build of
+    those runs would do something for. Costs what those runs cost."""
+    campaign_dir = os.path.abspath(campaign_dir)
+    runs = sorted(set(runs))
+    manifest = read_manifest(campaign_dir, keys=runs)
+    if tables is None:
+        wanted = {key: set() for key in runs}
+        for table, keys in _tables_of_runs(campaign_dir, config, runs).items():
+            for key in keys:
+                wanted[key].add(table)
+    else:
+        names = set(tables) - CAMPAIGN_TABLES
+        wanted = {key: names for key in runs}
+    out = []
+    for key in runs:
+        for table in sorted(wanted[key]):
+            entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key)
+            if not settled(campaign_dir, table, entry):
+                out.append(key)
+                break
+    return out
+
+
+def available_tables(campaign_dir: str, config: Optional[dict] = None,
+                     runs: Optional[Iterable[str]] = None) -> Dict[str, dict]:
+    """``{table: {"runs": n, "built": n, "failed": {run: reason}}}`` without building anything.
+
+    ``runs`` counts the runs whose records can yield the table, ``built`` those it is built
+    for. ``failed`` names the runs it has no rows for and why, and those whose rows stop
+    where a topic stopped decoding -- built, and incomplete. *runs* limits all three to those
+    ``config/run`` keys.
+    """
+    campaign_dir = os.path.abspath(campaign_dir)
+    runs = list(runs) if runs is not None else None
+    manifest = read_manifest(campaign_dir, keys=runs)
+    keys = _tables_of_runs(campaign_dir, config, runs)
     out: Dict[str, dict] = {}
     for table, table_keys in keys.items():
         entries = manifest.get("tables", {}).get(table, {}).get("runs", {})
@@ -883,4 +916,4 @@ __all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "
            "derived_sources", "find_runs", "recorded_topics", "recording_clock",
            "recording_closed", "run_clock", "topics_of",
            "recordings_closed",
-           "roqsim_recording", "scenario_recording", "settled", "source_size"]
+           "roqsim_recording", "scenario_recording", "settled", "source_size", "unsettled"]

@@ -224,13 +224,17 @@ class Engine:
 
     *workers* builds that many runs' tables at once in separate processes (``1`` builds in
     this process); *threads* and *memory_limit* bound what one query may use; *progress* is
-    called with ``(done, total)`` while tables are built.
+    called with ``(done, total)`` while tables are built. *in_process* is how many runs'
+    builds at most are done in this process rather than in worker processes: few runs build
+    faster without starting workers, and a caller whose thread must not decode -- a search's
+    controller -- asks for none.
     """
 
     def __init__(self, scopes: Iterable[Scope], *, workers: Optional[int] = None,
                  threads: Optional[int] = None, memory_limit: Optional[str] = None,
                  timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
-                 progress: Optional[Callable[[int, int], None]] = None):
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 in_process: int = _IN_PROCESS):
         self.scopes = list(scopes)
         if not self.scopes:
             raise ValueError("a query needs at least one campaign")
@@ -242,6 +246,7 @@ class Engine:
         self.memory_limit = memory_limit
         self.timeout_s = timeout_s
         self.progress = progress
+        self.in_process = in_process
 
     # -- which runs ------------------------------------------------------------------------
 
@@ -300,7 +305,7 @@ class Engine:
         total = len(work)
         if not total:
             return
-        if self.workers <= 1 or total <= _IN_PROCESS:
+        if self.in_process and (self.workers <= 1 or total <= self.in_process):
             for done, (scope, config, key, todo, _) in enumerate(work, 1):
                 build(scope.campaign_dir, tables=list(todo), runs=[key], config=config)
                 if self.progress:
@@ -337,8 +342,9 @@ class Engine:
         else:
             names = set()
             for scope in self.scopes:
+                keys = None if scope.whole else [r.key for r in self._runs(scope)]
                 names |= set(available_tables(scope.campaign_dir,
-                                              decoder_config(scope.campaign_dir)))
+                                              decoder_config(scope.campaign_dir), runs=keys))
         saved = self.progress
         self.progress = (lambda done, total: progress("build", done, total)) if progress else None
         try:
