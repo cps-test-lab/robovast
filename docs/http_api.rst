@@ -76,7 +76,7 @@ Large uploads take the side channel instead: ``POST /uploads`` grants a token, a
 The **data plane** is the third namespace, ``/data``: every route that moves a campaign's
 or a staged slot's bytes as one tar stream. ``GET /data/campaigns/{id}/archive`` is the
 whole campaign as a tar.gz -- its records, what postprocessing derived, and its built
-tables (the ``.cache/`` manifest and table files) -- and ``?raw=true`` the records alone,
+tables (the ``.cache/`` catalog and table files) -- and ``?raw=true`` the records alone,
 without the tables and what postprocessing recorded producing;
 ``GET /data/campaigns/{id}/exports/{export_id}`` is
 a finished export's tar.gz (:ref:`results-export`), a ``404`` until it is done and a ``409``

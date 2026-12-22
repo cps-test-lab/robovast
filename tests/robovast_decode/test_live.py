@@ -23,7 +23,7 @@ from robovast_decode.framing import (MAGIC, OP_CHANNEL, OP_DATA_END, OP_SCHEMA, 
 from robovast_decode.handlers import Videos
 from robovast_decode.live import Batch, LostOwnership, PartWriter, Session, Watcher
 from robovast_decode.registry import SCENARIO_BAG, plan_for
-from robovast_decode.tables import CONTEXT_COLUMNS
+from robovast_decode.tables import CONTEXT_COLUMNS, live_update, read_manifest
 
 from .conftest import FIXTURE, NAV_CONFIG, make_campaign
 
@@ -33,7 +33,7 @@ TABLES = ["poses", "rosbag2_collision", "nav2_behavior_tree", "costmaps",
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def _entry(campaign, table, key="cfg/0"):
@@ -274,9 +274,8 @@ def test_a_table_that_came_out_empty_or_failed_is_recorded_at_the_end(tmp_path):
 
 def _abandon(campaign, table, key="cfg/0"):
     """Age the entry's stamp past staleness, as a session that died leaves it."""
-    manifest = _manifest(campaign)
-    manifest["tables"][table]["runs"][key]["live"] -= 1000
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    with live_update(str(campaign), key) as live:
+        live["tables"][table]["runs"][key]["live"] -= 1000
 
 
 def test_a_build_leaves_a_live_entry_alone_and_takes_a_stale_one_whole(tmp_path):

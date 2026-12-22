@@ -358,8 +358,8 @@ compared with a run that kept one instance throughout.
 Tables
 ------
 
-A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged by
-``.cache/MANIFEST.json``: one file per run as it is built, and one file for the whole table once it
+A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged beside them in
+``.cache/``: one file per run as it is built, and one file for the whole table once it
 is compacted (:ref:`compacted tables <results-tables-compacted>`). Every table carries
 ``campaign_id``, ``config_name`` and ``run_id`` in its own rows, so it joins to ``runs`` and to
 every other table on ``(config_name, run_id)``.
@@ -511,7 +511,7 @@ The build is done by ``robovast-decode``, a pure-Python distribution (mcap, rosb
 no ROS install, no execution image, no container. The service, a notebook on a laptop and the
 ``robovast-decode`` command line build the same rows from the same records.
 
-``.cache/MANIFEST.json`` records, per table and run, the files that make it up, their schema,
+The catalog records, per table and run, the files that make it up, their schema,
 the source bytes they were built from, the decoder version that built them — and, for a run that
 has no rows for a table or only part of them, the reason. A compacted run's entry keeps all of
 that and names no file of its own: its rows are in the table's compacted file.

@@ -14,7 +14,8 @@ which never reach the AST at all.
 
 The questions such a predicate would ask are answered by
 ``common.campaign_data.campaign_has_derived_data`` ("has postprocessing finished?", from its
-provenance record) and by the campaign's ``.cache/MANIFEST.json`` ("which tables are built?").
+provenance record) and by the campaign's table catalog (``robovast_decode.tables.read_manifest``, "which tables are
+built?").
 """
 
 from __future__ import annotations

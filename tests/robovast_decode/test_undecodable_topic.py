@@ -7,12 +7,12 @@ decode gives the rows before it. Either way the entry carries the reason, so a r
 take an empty or cut-off table for the whole recording. A build and a live session agree.
 """
 
-import json
 import os
 import shutil
 
 from robovast_decode.build import available_tables, build
 from robovast_decode.live import Watcher
+from robovast_decode.tables import read_manifest
 
 from .conftest import UNDECODABLE_TOPICS, make_campaign, write_bag
 
@@ -26,7 +26,7 @@ def _campaign(root, verdict=True):
 
 
 def _entries(campaign, key="cfg/0"):
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     return {t: manifest["tables"][t]["runs"][key] for t in TABLES}
 
 
@@ -59,7 +59,7 @@ def test_a_live_session_records_the_same_reasons_as_a_build(tmp_path):
     watcher = Watcher(str(campaign), None, part_s=0.0)
     watcher.demand("cfg/0", TABLES)
     watcher.changed([str(bag_dir / "rosbag2_0.mcap")])
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     live = manifest["tables"]["rosbag2_torn"]["runs"]["cfg/0"]
     assert "live" in live and "/torn" in live["reason"], "a query during the run sees it"
     (campaign / "cfg" / "0" / "test.xml").write_text("<testsuite/>")
@@ -85,7 +85,7 @@ def test_an_absent_table_of_a_run_with_two_recordings_is_current_on_the_next_bui
     report = build(str(campaign), tables=["rosbag2_opaque"])
     assert report.skipped.get("rosbag2_opaque") == ["cfg/0"]
     assert "rosbag2_opaque" not in report.built and "rosbag2_opaque" not in report.failed
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     absent = manifest["tables"]["rosbag2_opaque"]["runs"]["cfg/0"]
     assert list(absent["sources"]) == [os.path.relpath(bag_dir, campaign)]
     assert "/opaque" in absent["reason"], "the reason stays with the entry"

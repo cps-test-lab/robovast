@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from robovast_decode.build import build
 from robovast_decode.definitions import SIDECAR_NAME
 from robovast_decode.live import Watcher
+from robovast_decode.tables import read_manifest
 
 from .conftest import make_campaign, string_cdr, write_bag
 
@@ -31,7 +32,7 @@ def _campaign(root, verdict=True):
 
 
 def _entry(campaign):
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     return manifest["tables"][TABLE]["runs"]["cfg/0"]
 
 

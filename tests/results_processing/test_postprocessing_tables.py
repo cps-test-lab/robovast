@@ -7,7 +7,6 @@ table could not be built would make the two differ, and the difference is invisi
 somebody asks a question and gets less than the campaign recorded.
 """
 
-import json
 
 import pytest
 
@@ -15,6 +14,7 @@ from robovast.common.campaign_data import POSTPROCESSING_RECORD
 from robovast.results_processing import postprocessing
 from robovast.results_processing.data_query import query_data_db
 from robovast_data import Problem
+from robovast_decode.tables import read_manifest
 
 from .conftest import write_campaign_db
 
@@ -35,7 +35,7 @@ def _campaign_tree(tmp_path):
 
 
 def _manifest(root):
-    return json.loads((root / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(root))
 
 
 def test_a_successful_postprocess_leaves_the_campaign_queryable(tmp_path):

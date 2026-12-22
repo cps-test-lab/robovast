@@ -56,8 +56,8 @@ from robovast_decode.derived import DERIVED
 from robovast_decode.layout import DECODER_CONFIG, MAIN_CONTAINER, decoder_config
 from robovast_decode.compact import CompactReport, compact
 from robovast_decode.tables import (CACHE_DIR, TABLES_DIR, cache_root, campaign_table_path,
-                                    manifest_lock, read_manifest, record_campaign_table,
-                                    write_manifest, write_table)
+                                    clear_catalog, commit_segment, manifest_lock, read_manifest,
+                                    record_campaign_table, write_table)
 
 logger = logging.getLogger(__name__)
 
@@ -281,10 +281,8 @@ def clear_tables(campaign_dir: str) -> int:
         return 0
     with manifest_lock(campaign_dir):
         freed = table_cache_bytes(campaign_dir)
-        shutil.rmtree(os.path.join(root, TABLES_DIR), ignore_errors=True)
+        clear_catalog(campaign_dir)
         shutil.rmtree(exports_root(campaign_dir), ignore_errors=True)
-        write_manifest(campaign_dir, {"version": read_manifest(campaign_dir)["version"],
-                                      "tables": {}})
     return freed
 
 
@@ -298,11 +296,10 @@ def table_cache_bytes(campaign_dir: str) -> int:
 def _write_campaign_table(campaign_dir: str, table: str, rows: pa.Table, sources: dict) -> None:
     rel = campaign_table_path(table)
     write_table(campaign_dir, rel, rows)
-    with manifest_lock(campaign_dir):
-        manifest = read_manifest(campaign_dir)
-        record_campaign_table(manifest, table, files=[rel], rows=rows.num_rows,
-                              schema=rows.schema, sources=sources)
-        write_manifest(campaign_dir, manifest)
+    segment = {"schemas": {}, "tables": {}}
+    record_campaign_table(segment, table, files=[rel], rows=rows.num_rows,
+                          schema=rows.schema, sources=sources)
+    commit_segment(campaign_dir, segment)
 
 
 def write_run_health(campaign_dir: str, vast_path: str) -> int:

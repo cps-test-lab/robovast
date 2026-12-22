@@ -364,9 +364,10 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
     decoder configuration (``{"groups": [...]}``). A table already built for a run from the
     same source bytes by this decoder version is left alone unless *force*.
 
-    *catalog* holds the manifest the build reads and records into: the campaign's file
-    (:class:`~robovast_decode.tables.FileCatalog`, the default), or one run's entries in
-    memory (:class:`~robovast_decode.tables.RunCatalog`) for a bulk build that merges them.
+    *catalog* holds the entries the build reads and records into: the campaign's catalog,
+    one segment committed per run (:class:`~robovast_decode.tables.FileCatalog`, the
+    default), or one run's entries in memory (:class:`~robovast_decode.tables.RunCatalog`)
+    for a bulk build that commits them together.
     """
     campaign_dir = os.path.abspath(campaign_dir)
     catalog = catalog or FileCatalog(campaign_dir)
@@ -396,18 +397,23 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
             raise KeyError(f"no such run in {campaign_id}: {', '.join(sorted(missing))}")
 
     known_tables: set = set()
+    # Each run whole under its lock -- its recordings, its derived tables, its ground truth
+    # -- and what it recorded committed before the lock is let go, so a second build of the
+    # run finds it current.
     for run in selected:
         with run_lock(campaign_dir, run.key):
-            _build_run(campaign_dir, campaign_id, run, groups, wanted_tables, force, report,
-                       known_tables, catalog)
-    if derived_wanted:
-        _build_derived(campaign_dir, campaign_id, selected, derived_wanted,
-                       (config or {}).get("containers"), force, report, catalog)
-    if truth is not None:
-        for run in selected:
-            with run_lock(campaign_dir, run.key):
-                _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
-                                    catalog, demanded=tables is not None)
+            catalog.focus(run.key)
+            try:
+                _build_run(campaign_dir, campaign_id, run, groups, wanted_tables, force,
+                           report, known_tables, catalog)
+                if derived_wanted:
+                    _derive_run(campaign_dir, campaign_id, run, derived_wanted,
+                                (config or {}).get("containers"), force, report, catalog)
+                if truth is not None:
+                    _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
+                                        catalog, demanded=tables is not None)
+            finally:
+                catalog.commit()
     if wanted_tables is not None:
         report.unknown = [t for t in wanted_tables
                           if t not in known_tables and t not in truth_inputs]
@@ -692,16 +698,6 @@ def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: d
             report.failed.setdefault(GROUND_TRUTH, {})[run.key] = reason
 
 
-def _build_derived(campaign_dir: str, campaign_id: str, selected: List[Run],
-                   tables: List[str], containers, force: bool, report: BuildReport,
-                   catalog) -> None:
-    """The derived tables of every selected run, from its job's records."""
-    for run in selected:
-        with run_lock(campaign_dir, run.key):
-            _derive_run(campaign_dir, campaign_id, run, tables, containers, force, report,
-                        catalog)
-
-
 def _build_files(campaign_dir: str, campaign_id: str, run: Run, wanted_tables, force: bool,
                  report: BuildReport, known_tables: set, reserved, catalog) -> set:
     """The run's own ``*.csv``/``*.jsonl`` files as tables (:mod:`robovast_decode.authored`);
@@ -850,7 +846,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
     campaign_dir = os.path.abspath(campaign_dir)
     groups = plugin_groups(config)
     truth = ground_truth.source_of(config)
-    manifest = read_manifest(campaign_dir)
+    runs = list(runs) if runs is not None else None
+    manifest = read_manifest(campaign_dir, keys=runs)
     keys: Dict[str, set] = {}
     for run in find_runs(campaign_dir, keys=runs):
         bag_tables = set()

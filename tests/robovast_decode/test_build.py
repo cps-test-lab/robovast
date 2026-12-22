@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A table is built for a run when something names it, once, and says what it could not do."""
 
-import json
 import shutil
 
 import pyarrow.parquet as pq
@@ -16,10 +15,11 @@ from robovast_decode.build import (available_tables, bag_information, build, fin
 from robovast_decode.cli import main
 
 from .conftest import make_campaign
+from robovast_decode.tables import commit_segment, read_manifest
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def test_every_recorded_topic_is_a_table_unless_there_is_a_reason(campaign):
@@ -64,8 +64,9 @@ def test_a_table_laid_out_under_another_contract_is_built_again(campaign):
     manifest = _manifest(campaign)
     entry = manifest["tables"]["rosbag2_collision"]["runs"]["cfg/0"]
     assert entry["contract"] == DATA_CONTRACT
-    entry["contract"] = DATA_CONTRACT - 1                # the same decoder version wrote it
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    # The same decoder version wrote it, under another contract.
+    commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {
+        "rosbag2_collision": {"runs": {"cfg/0": {**entry, "contract": DATA_CONTRACT - 1}}}}})
     report = build(str(campaign), tables=["rosbag2_collision"])
     assert report.built == {"rosbag2_collision": ["cfg/0"]}
     assert report.skipped == {"_recording": ["cfg/0"]}, "the report's own entry is current"

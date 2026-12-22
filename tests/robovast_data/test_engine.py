@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SQL over campaign directories: tables built when named, answered by a locked connection."""
 
-import json
 
 import pytest
 import yaml
@@ -12,10 +11,11 @@ from robovast_data import Engine, QueryError, Scope
 from robovast_decode import build as decode_build
 
 from .conftest import nav_campaign, write_store
+from robovast_decode.tables import clear_catalog, live_update, manifest_lock, read_manifest
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def _built(campaign, table):
@@ -217,9 +217,8 @@ def _two_parts(campaign, key="cfg-a/0"):
 
     decode_build.build(str(campaign), tables=["poses"], runs=[key])
     rows = pq.read_table(campaign / ".cache" / "tables" / "poses" / "cfg-a" / "0.parquet")
-    manifest = _manifest(campaign)
-    del manifest["tables"]["poses"]["runs"][key]
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    with manifest_lock(str(campaign)):
+        clear_catalog(str(campaign))                # the run as a live session finds it
     (run,) = [r for r in find_runs(str(campaign)) if r.key == key]
     writer = PartWriter(str(campaign), run)
     half = rows.num_rows // 2
@@ -247,9 +246,8 @@ def test_a_live_entry_is_read_from_its_parts_and_not_rebuilt(campaign, monkeypat
 
 def test_a_stale_live_entry_is_rebuilt_whole_and_its_parts_removed(campaign):
     total = _two_parts(campaign)
-    manifest = _manifest(campaign)
-    manifest["tables"]["poses"]["runs"]["cfg-a/0"]["live"] -= 1000
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    with live_update(str(campaign), "cfg-a/0") as live:
+        live["tables"]["poses"]["runs"]["cfg-a/0"]["live"] -= 1000
     engine = Engine([Scope(str(campaign), "cfg-a", 0)], workers=1)
     assert engine.arrow("SELECT count(*) AS n FROM poses").column("n")[0].as_py() == total
     entry = _manifest(campaign)["tables"]["poses"]["runs"]["cfg-a/0"]
@@ -308,13 +306,13 @@ def test_threads_and_memory_limit_bound_the_connection(campaign):
 
 def test_a_table_laid_out_under_another_contract_is_built_again_not_described(campaign):
     from robovast_decode import DATA_CONTRACT
-    from robovast_decode.tables import read_manifest, write_manifest
+    from robovast_decode.tables import commit_segment, read_manifest
     engine = Engine([Scope(str(campaign))], workers=1)
     assert engine.ensure(["poses"]) == []
     manifest = read_manifest(str(campaign))
-    for entry in manifest["tables"]["poses"]["runs"].values():
-        entry["contract"] = DATA_CONTRACT - 1
-    write_manifest(str(campaign), manifest)
+    commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {"poses": {"runs": {
+        key: {**entry, "contract": DATA_CONTRACT - 1}
+        for key, entry in manifest["tables"]["poses"]["runs"].items()}}}})
     catalog = engine.catalog()["poses"]
     assert (catalog["built"], catalog["rows"], catalog["columns"]) == (0, 0, None)
     engine.ensure(["poses"])

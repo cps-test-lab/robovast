@@ -51,7 +51,6 @@ manifest is on disk; a query that read the manifest before reads the run files i
 from __future__ import annotations
 
 import io
-import json
 import multiprocessing
 import os
 import uuid
@@ -63,9 +62,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .tables import (CONTEXT_COLUMNS, MANIFEST, TABLES_DIR, _incoming, cache_root, compacted_runs,
-                     manifest_lock, merge_fragments, read_manifest, record_campaign_table,
-                     remove_files, write_manifest, written_here)
+from .tables import (CONTEXT_COLUMNS, TABLES_DIR, _incoming, cache_root, commit_segment,
+                     compacted_runs, drop_superseded, manifest_lock, merge_fragments, read_cache,
+                     read_manifest, record_campaign_table, remove_files, written_here)
 
 #: zstd level of a compacted file. A compaction is written once and read many times; past this level
 #: the files shrink by little and the writing takes several times as long.
@@ -313,16 +312,26 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
             _commit(campaign_dir, plan, _compact_table(campaign_dir, plan, level), report)
             if progress:
                 progress(done, total)
-        return report
-    with ProcessPoolExecutor(max_workers=min(workers, total),
-                             mp_context=multiprocessing.get_context("spawn")) as pool:
-        futures = {pool.submit(_compact_table, campaign_dir, plan, level): plan
-                   for plan in plans}
-        for done, future in enumerate(as_completed(futures), 1):
-            _commit(campaign_dir, futures[future], future.result(), report)
-            if progress:
-                progress(done, total)
+    else:
+        with ProcessPoolExecutor(max_workers=min(workers, total),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            futures = {pool.submit(_compact_table, campaign_dir, plan, level): plan
+                       for plan in plans}
+            for done, future in enumerate(as_completed(futures), 1):
+                _commit(campaign_dir, futures[future], future.result(), report)
+                if progress:
+                    progress(done, total)
+    if report.compacted:
+        drop_superseded(campaign_dir)
     return report
+
+
+def _carry_schemas(segment: dict, manifest: dict) -> None:
+    """The schemas *segment*'s run entries name, from *manifest*."""
+    for entry in segment["tables"].values():
+        for run in entry.get("runs", {}).values():
+            if run.get("schema") and run["schema"] not in segment["schemas"]:
+                segment["schemas"][run["schema"]] = manifest["schemas"][run["schema"]]
 
 
 def _commit(campaign_dir: str, plan: _Plan, out: _Written, report: CompactReport) -> None:
@@ -342,14 +351,20 @@ def _commit(campaign_dir: str, plan: _Plan, out: _Written, report: CompactReport
             discard = [out.rel]
             report.skipped[plan.table] = "its entries changed while it was compacted"
         else:
-            record_campaign_table(manifest, plan.table, files=[out.rel], rows=out.rows,
+            # One segment: the table's campaign entry, and every run it holds marked as
+            # read from it -- the carried ones too, so no earlier segment is read for them.
+            segment = {"schemas": {}, "tables": {}}
+            record_campaign_table(segment, plan.table, files=[out.rel], rows=out.rows,
                                   schema=out.schema, sources={}, runs=len(out.keys),
                                   compacted=out.keys)
             runs = manifest["tables"][plan.table]["runs"]
+            held = segment["tables"][plan.table]["runs"]
             for key in plan.runs:
-                runs[key]["files"] = []
-                runs[key]["compacted"] = True
-            write_manifest(campaign_dir, manifest)
+                held[key] = {**runs[key], "files": [], "compacted": True}
+            for key in plan.carried:
+                held[key] = runs[key]
+            _carry_schemas(segment, manifest)
+            commit_segment(campaign_dir, segment)
             discard = out.replaced
             report.compacted[plan.table] = len(out.keys)
             report.bytes_before += out.bytes_before
@@ -380,10 +395,7 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     """
     campaign_dir = os.path.abspath(campaign_dir)
     root = cache_root(campaign_dir)
-    parts = []
-    for rel in roots:
-        with open(os.path.join(root, rel, MANIFEST), encoding="utf-8") as fh:
-            parts.append((rel, json.load(fh)))
+    parts = [(rel, read_cache(os.path.join(root, rel))) for rel in roots]
     for rel, manifest in parts:
         for entry in manifest.get("tables", {}).values():
             for run in entry.get("runs", {}).values():
@@ -434,19 +446,33 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
             if ours and was.get("files") != ours:
                 raise RuntimeError(f"the compacted file of {plan.table} changed while its parts "
                                    "were merged; merge again")
-        merge_fragments(manifest, (m for _, m in parts))
+        segment = {"schemas": {}, "tables": {}}
+        merge_fragments(segment, (m for _, m in parts))
         for plan, out in written:
             if out.error:
                 raise RuntimeError(f"the parts of {plan.table} cannot be merged: {out.error}")
-            record_campaign_table(manifest, plan.table, files=[out.rel], rows=out.rows,
+            entry = segment["tables"].setdefault(plan.table, {"runs": {}})
+            entry.pop("campaign", None)
+            record_campaign_table(segment, plan.table, files=[out.rel], rows=out.rows,
                                   schema=out.schema, sources={}, runs=len(out.keys),
                                   compacted=out.keys)
+            # The runs an earlier compaction held and no part built again stay in this file.
+            for key in out.keys:
+                if key not in entry["runs"]:
+                    entry["runs"][key] = manifest["tables"][plan.table]["runs"][key]
             discard += [f for f in plan.previous
                         if not f.startswith(tuple(r + "/" for r, _ in parts))]
             report.compacted[plan.table] = len(out.keys)
             report.bytes_after += os.path.getsize(os.path.join(root, out.rel))
-        write_manifest(campaign_dir, manifest)
+        # A part's own compacted file is not the campaign's: its entry goes with the part.
+        merged = {plan.table for plan, _ in written}
+        for table, entry in segment["tables"].items():
+            if table not in merged:
+                entry.pop("campaign", None)
+        _carry_schemas(segment, manifest)
+        commit_segment(campaign_dir, segment)
     remove_files(campaign_dir, discard)
+    drop_superseded(campaign_dir)
     return report
 
 

@@ -78,9 +78,14 @@ WITH_TABLES = "tables"
 RAW = "raw"
 CONTENTS = (WITH_TABLES, RAW)
 
-#: What of a campaign's top-level ``.cache`` a download with its tables carries: the
-#: catalogue and the table files. Its exports, locks and anything else stay behind.
-_TABLE_CACHE = (".cache/MANIFEST.json", ".cache/tables")
+def _table_cache() -> tuple:
+    """What of a campaign's top-level ``.cache`` a download with its tables carries: the
+    catalog and the table files. Its exports, locks, a live run's entries and anything else
+    stay behind. Imported here, not at the module's top: the decoder brings pyarrow, which a
+    plain ``vast`` start does not pay for."""
+    from robovast_decode.tables import (  # pylint: disable=import-outside-toplevel
+        CACHE_DIR, CATALOG_DIRS, TABLES_DIR)
+    return tuple(f"{CACHE_DIR}/{name}" for name in CATALOG_DIRS + (TABLES_DIR,))
 
 #: What postprocessing writes whatever its steps are, relative to the campaign directory:
 #: its own record, the campaign's metadata and provenance, and the providers it recorded.
@@ -127,6 +132,7 @@ def download_skip(campaign_root: str, contents: str):
         raise ValueError(f"a campaign download is one of {', '.join(CONTENTS)}, "
                          f"not {contents!r}")
     derived = postprocessing_outputs(campaign_root) if contents == RAW else frozenset()
+    table_cache = _table_cache()
 
     def skip(rel: str) -> bool:
         parts = rel.split("/")
@@ -134,7 +140,7 @@ def download_skip(campaign_root: str, contents: str):
             if contents == RAW or parts[0] != ".cache" or ".cache" in parts[1:]:
                 return True
             return not (rel == ".cache" or any(rel == keep or rel.startswith(keep + "/")
-                                               for keep in _TABLE_CACHE))
+                                               for keep in table_cache))
         return any(rel == out or rel.startswith(out + "/") for out in derived)
 
     return skip

@@ -4,7 +4,6 @@
 fails the run's tables built from it, whole or followed live, and leaves everything else as it was.
 """
 
-import json
 import shutil
 
 import pyarrow.parquet as pq
@@ -12,6 +11,7 @@ import pytest
 
 from robovast_decode.build import available_tables, build, find_runs
 from robovast_decode.live import Session, Watcher
+from robovast_decode.tables import read_manifest
 
 from .conftest import (ROQSIM_BODIES, ROQSIM_SAMPLES, make_campaign, make_roqsim_campaign,
                        string_cdr, write_bag, write_roqsim_mcap)
@@ -28,7 +28,7 @@ def _bag(campaign, run_id=0):
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def _second_file(campaign, run_id=0):
