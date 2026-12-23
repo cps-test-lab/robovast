@@ -1629,6 +1629,7 @@ class CampaignController:
             self.campaign_root, runs, tables,
             table_builder=self.backend.table_builder(self.campaign_root,
                                                      should_stop=should_stop),
+            should_stop=should_stop,
             output=lambda line: logger.info("Batch %s: %s", tag, line))
         if self.state is not None:
             self.state.raise_if_stopped(f"stopped during the table build of batch {tag}")

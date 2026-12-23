@@ -138,7 +138,8 @@ def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(
 def test_a_part_that_runs_out_of_memory_is_built_again_smaller(campaign, tmp_path,
                                                                monkeypatch):
     want = _reference(campaign, tmp_path)
-    cluster = _Cluster(campaign, tmp_path, oom=lambda part, level: level == 0 and part.endswith("-g0-p1"))
+    cluster = _Cluster(campaign, tmp_path,
+                       oom=lambda part, level: level == 0 and part.endswith("-g0-p1"))
     pods = _pods(campaign, cluster, monkeypatch, runs_per_part=4)
     pods.run(None)
     levels = [int(re.search(r"-g(\d+)-", m["metadata"]["name"]).group(1))

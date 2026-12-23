@@ -244,6 +244,7 @@ def build_tables(campaign_dir: str, tables: List[str], *,
 
 def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                        tables: Optional[List[str]], *, table_builder=None,
+                       should_stop: Optional[Callable[[], bool]] = None,
                        output: Callable[[str], None] = logger.info) -> List[str]:
     """Build *tables* for *runs* (``config/run`` keys) -- every table their records give,
     for ``None`` -- before a search's steps read them; the runs something was built for.
@@ -253,7 +254,8 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     (:meth:`~robovast.execution.backends.ExecutionBackend.table_builder`), which builds them
     where the runs ran and enters them as segments of their own; without one they are built
     by worker processes, never in the calling thread. A builder that fails is reported and
-    the runs are built by worker processes instead, as the campaign-end pass does.
+    the runs are built by worker processes instead, as the campaign-end pass does; one that
+    stops because *should_stop* says so is not, and nothing is built after it.
     """
     from robovast_decode.build import unsettled  # noqa: PLC0415
 
@@ -281,6 +283,9 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
         try:
             table_builder(names, runs=todo)
         except Exception as exc:  # pylint: disable=broad-except
+            if should_stop is not None and should_stop():
+                output(f"The batch's table build stopped: {exc}")
+                return []
             output(f"✗ the batch's tables could not be built on the cluster, so they are "
                    f"built here by worker processes: {exc}")
         else:
