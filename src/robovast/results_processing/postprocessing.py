@@ -825,15 +825,22 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
             output(f"  built {done}/{total} run(s)")
 
     problems = []
+    def cluster_failed(exc: Exception) -> Tuple[bool, str]:
+        # A stop that ended the builder is a stop; anything else fails the pass by name, never
+        # falling back to decoding every missing run in this process.
+        if should_stop is not None and should_stop():
+            output(f"⏹  {POSTPROCESSING_CANCELLED}")
+            return False, POSTPROCESSING_CANCELLED
+        output(f"✗ the tables could not be built on the cluster: {exc}")
+        return False, "; ".join(failures + [f"tables: the cluster build failed: {exc}"])
+
     if table_builder is not None and replay:
         output("Building every table in parts on the cluster")
         try:
             built = table_builder(None)
         except Exception as exc:  # pylint: disable=broad-except
-            output(f"✗ the tables could not be built on the cluster, so they are built here: "
-                   f"{exc}")
-        else:
-            output(f"✓ {len(built.compacted)} table(s) built on the cluster, one file each")
+            return cluster_failed(exc)
+        output(f"✓ {len(built.compacted)} table(s) built on the cluster, one file each")
     elif table_builder is not None:
         # The runs a search's batches built already are not built again: only those some
         # declared table is missing for go to the cluster.
@@ -851,10 +858,8 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
             try:
                 table_builder(names, runs=missing)
             except Exception as exc:  # pylint: disable=broad-except
-                output(f"✗ the tables could not be built on the cluster, so they are built "
-                       f"here: {exc}")
-            else:
-                output(f"✓ the tables of {len(missing)} run(s) built on the cluster")
+                return cluster_failed(exc)
+            output(f"✓ the tables of {len(missing)} run(s) built on the cluster")
     if replay:
         output("Replaying every table the records can give, for every run")
         problems = replay_tables(campaign_dir, progress=_progress)

@@ -264,7 +264,7 @@ class TablePods:
                 logger.warning("tables of %s: %s", self.campaign_id, line)
             parts = sorted(self.parts[n] for n in delivered)
             if not whole:
-                return adopt_parts(self.campaign_dir, parts)
+                return adopt_parts(self.campaign_dir, parts, only=runs)
             return merge_parts(self.campaign_dir, parts,
                                workers=min(MERGE_WORKERS, os.cpu_count() or 1))
         finally:

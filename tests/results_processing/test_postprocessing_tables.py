@@ -243,3 +243,37 @@ def test_a_step_that_hands_rows_over_leaves_each_run_its_table_at_the_campaigns_
     assert not (root / "cfg-a" / "0" / "doubled.csv").exists(), "a run with no row has none"
     skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
     assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")
+
+
+def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
+                                                                           monkeypatch):
+    root = _campaign_tree(tmp_path)
+    stopped = []
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        stopped.append(1)
+        raise RuntimeError("the build was stopped")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder,
+        should_stop=lambda: bool(stopped))
+    assert not ok and message == postprocessing.POSTPROCESSING_CANCELLED
+    assert not decoded
+
+
+def test_a_failing_cluster_build_at_the_end_fails_the_pass_by_name(tmp_path, monkeypatch):
+    root = _campaign_tree(tmp_path)
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        raise RuntimeError("no node could take a part")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
+    assert not ok and "no node could take a part" in message
+    assert not decoded and not (root / POSTPROCESSING_RECORD).exists()

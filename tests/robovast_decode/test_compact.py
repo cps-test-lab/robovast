@@ -67,8 +67,9 @@ def test_compacting_keeps_every_row_and_leaves_one_file_per_table(campaign):
     manifest = read_manifest(str(campaign))
     for table in report.compacted:
         entry = manifest["tables"][table]
-        assert entry["campaign"]["compacted"] == sorted(k for k, run in entry["runs"].items()
-                                                     if run.get("compacted"))
+        assert entry["campaign"]["compacted"] is True
+        assert compacted_runs(manifest, table) == {
+            k for k, run in entry["runs"].items() if run.get("compacted")}
         assert all(run["files"] == [] for run in entry["runs"].values() if run.get("compacted"))
         files = [f for f in _parquet_files(campaign) if f.startswith(f".cache/tables/{table}/")]
         assert files == [os.path.join(".cache", entry["campaign"]["files"][0])], table

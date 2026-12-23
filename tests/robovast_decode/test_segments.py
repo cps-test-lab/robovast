@@ -69,7 +69,9 @@ def test_compaction_folds_the_segments_and_drops_those_nothing_is_read_from(tmp_
     assert len(_segments(campaign)) == 5
     report = compact(str(campaign))
     assert report.compacted == {"metrics": 5}
-    assert len(_segments(campaign)) == 1, "the run segments it superseded are dropped"
+    # The campaign-wide entry, and one segment per run: the run segments it superseded are
+    # dropped.
+    assert len(_segments(campaign)) == 6
     entry = read_manifest(str(campaign), keys=["cfg/12"])["tables"]["metrics"]
     assert entry["runs"]["cfg/12"]["compacted"] and entry["campaign"]["rows"] == 5
 
@@ -242,3 +244,164 @@ def test_a_part_adopted_into_an_earlier_cache_is_kept(tmp_path):
     assert adopt(str(campaign), ["parts/0/p0"]) == ["cfg/10"]
     entry = read_manifest(str(campaign))["tables"]["metrics"]["runs"]["cfg/10"]
     assert all((root / rel).is_file() for rel in entry["files"])
+
+
+def test_a_carried_run_built_again_while_its_table_is_compacted_is_not_lost(tmp_path,
+                                                                            monkeypatch):
+    """A run an earlier compaction holds is folded into the next one's file as it is; built
+    again meanwhile, it is read from its own file, not from the file it was carried into."""
+    from robovast_decode import compact as compact_module
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    make_runs(campaign, [12])
+    build(str(campaign), tables=["metrics"], runs=["cfg/12"])
+    real = compact_module._still_as_planned
+
+    def then_a_build(manifest, origin, plan):
+        ok = real(manifest, origin, plan)
+        (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+        build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+        return ok
+
+    monkeypatch.setattr(compact_module, "_still_as_planned", then_a_build)
+    report = compact(str(campaign))
+    assert report.compacted == {"metrics": 3}
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2 and not entry.get("compacted")
+    assert (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
+
+
+def test_a_build_named_before_a_compaction_and_marked_after_it_is_not_lost(tmp_path,
+                                                                           monkeypatch):
+    """A build names its segment before it marks its run; a compaction that checked before
+    the segment existed and commits before the mark holds the run as it was. Once marked,
+    the build commits again, above it, and its file stays."""
+    import threading
+
+    from robovast_decode import compact as compact_module
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    named, marked = threading.Event(), threading.Event()
+    real_touch, real_check = tables._touch, compact_module._still_as_planned
+    builder = []
+
+    def touch(path):
+        if threading.current_thread() in builder and not marked.is_set():
+            named.set()
+            marked.wait(30)
+        real_touch(path)
+
+    def checked(manifest, origin, plan):
+        ok = real_check(manifest, origin, plan)
+        (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+        thread = threading.Thread(target=build, args=(str(campaign),),
+                                  kwargs={"tables": ["metrics"], "runs": ["cfg/10"]})
+        builder.append(thread)
+        thread.start()
+        named.wait(30)                          # the build's segment is in place, unmarked
+        return ok
+
+    monkeypatch.setattr(tables, "_touch", touch)
+    monkeypatch.setattr(compact_module, "_still_as_planned", checked)
+    compact(str(campaign))
+    marked.set()
+    builder[0].join(30)
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2 and not entry.get("compacted")
+    assert (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
+
+
+def test_a_segment_held_in_memory_is_not_read_once_compaction_dropped_it(tmp_path):
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = cache_root(str(campaign))
+    (seq,) = tables._listing(os.path.join(root, SEGMENTS_DIR))
+    assert tables._segment(root, seq) is not None              # held now
+    compact(str(campaign))
+    assert tables._segment(root, seq) is None
+
+
+def test_compaction_keeps_a_segment_whose_replacement_is_not_marked_yet(tmp_path):
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = cache_root(str(campaign))
+    (old,) = tables._listing(os.path.join(root, SEGMENTS_DIR))
+    fragment = {"schemas": {}, "tables": {"metrics": {"runs": {"cfg/10": dict(
+        read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"],
+        rows=1)}}}}
+    newer = tables._new_seq([old])
+    tables._write_json(os.path.join(root, SEGMENTS_DIR, newer + ".json"),
+                       {"version": tables.CATALOG_VERSION, **fragment})   # renamed, not marked
+    tables.drop_superseded(str(campaign))
+    assert tables._listing(tables._run_marks(root, "cfg/10")) == [old]
+    assert read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]
+
+
+def test_a_run_built_again_while_parts_are_being_merged_is_not_lost(tmp_path, monkeypatch):
+    from robovast_decode import compact as compact_module
+    from robovast_decode.compact import merge
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [12])
+    build(str(part_runs), tables=["metrics"])
+    compact(str(part_runs))
+    make_runs(campaign, [12])
+    root = Path(cache_root(str(campaign)))
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    real_read, real_write = compact_module.read_manifest, compact_module._compact_table
+    written = []
+
+    def writing(campaign_dir, plan, level):
+        written.append(plan.table)
+        return real_write(campaign_dir, plan, level)
+
+    def then_a_build(campaign_dir, *args, **kwargs):
+        # The read under the catalog's lock, after the file is written and before the commit.
+        held = real_read(campaign_dir, *args, **kwargs)
+        if written:
+            (campaign / "cfg" / "10" / "metrics.csv").write_text(
+                "run,value\n10,7.0\n10,8.0\n")
+            build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+        return held
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    monkeypatch.setattr(compact_module, "read_manifest", then_a_build)
+    report = merge(str(campaign), ["parts/0/p0"])
+    assert report.compacted == {"metrics": 3}
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2 and not entry.get("compacted")
+    assert (root / entry["files"][0]).is_file()
+
+
+def test_a_part_adopts_only_the_runs_asked_for_not_their_job_mates(tmp_path):
+    """A part built beside the asked-for runs the runs that share their job; the campaign
+    holds those already, and adopting them again would write over the files it names."""
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10, 11])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+    root = Path(cache_root(str(campaign)))
+    before = (root / "tables" / "metrics" / "cfg" / "11.parquet").stat().st_ino
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"], only=["cfg/10"]) == ["cfg/10"]
+    assert (root / "tables" / "metrics" / "cfg" / "11.parquet").stat().st_ino == before
