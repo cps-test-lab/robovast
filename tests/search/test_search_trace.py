@@ -166,3 +166,15 @@ def test_a_step_that_does_not_hand_its_rows_over_is_refused_for_a_search(tmp_pat
     assert "./steps.py:Files" in str(problems[0]) and "derive" in str(problems[0])
     assert _postprocessing_problems(["./steps.py:Files"], str(tmp_path),
                                     "results_processing.postprocessing") == []
+
+
+def test_a_batch_run_again_keeps_only_what_its_steps_handed_over_this_time(tmp_path):
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    rows = pa.table({"config_name": ["c"], "run_id": [0], "v": [1.0]})
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows, "b": rows}, {"a": "s", "b": "s"})
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"})
+    assert sorted(p.name for p in (tmp_path / "_search" / "batch-0").iterdir()) == [
+        "a.parquet"]

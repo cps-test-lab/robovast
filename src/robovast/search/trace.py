@@ -56,9 +56,15 @@ def write_trace(campaign_dir: str, batch: str, batch_id: int,
     """Keep *rows* (``{table: rows}``) as batch *batch*'s trace; the files written.
 
     *steps* names the step each table came from. Each file is written to a temporary name and
-    renamed into place, so a reader sees a batch's table whole or not at all.
+    renamed into place, so a reader sees a batch's table whole or not at all. A batch run again
+    replaces its trace whole: a table an earlier run of it kept and this one did not hand over
+    is removed, so the trace says what this run scored and nothing else.
     """
     directory = trace_dir(campaign_dir, batch)
+    if os.path.isdir(directory):
+        for name in os.listdir(directory):
+            if name.endswith(".parquet") and name[:-len(".parquet")] not in rows:
+                os.unlink(os.path.join(directory, name))
     written = []
     for table, held in sorted(rows.items()):
         os.makedirs(directory, exist_ok=True)

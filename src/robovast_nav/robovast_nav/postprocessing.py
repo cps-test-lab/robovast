@@ -43,6 +43,7 @@ Config (``results_processing.postprocessing``)::
 ``default_nav_to_pose_bt_xml``), or the tree won't match the log.
 """
 
+import logging
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -52,6 +53,8 @@ import pandas as pd
 
 from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
 from robovast_data import QueryError
+
+logger = logging.getLogger(__name__)
 
 #: The raw transition log this step reads.
 RAW_TABLE = "nav2_behavior_tree"
@@ -172,9 +175,10 @@ class Nav2BtTree(BasePostprocessingPlugin):
     tables = (RAW_TABLE,)
     outputs = (BEHAVIORS_TABLE,)
 
-    def derive(self, data, runs, config_dir: str, bt_xml: Optional[str] = None,
-               **kwargs) -> dict:
-        del kwargs  # passed by postprocessing to every step; unused here
+    def derive(self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:
+        # No **kwargs: a parameter this step does not take (``file``, ``force``) fails by
+        # name instead of being ignored.
+        del runs  # the transition log is read for the runs *data* holds
         if not bt_xml:
             raise ValueError("nav2_bt_tree requires a 'bt_xml' parameter (path to the BT XML)")
         xml_path = Path(config_dir) / bt_xml
@@ -189,13 +193,28 @@ class Nav2BtTree(BasePostprocessingPlugin):
         except QueryError as e:
             raise LookupError(f"nav2_bt_tree: no {RAW_TABLE} table to read ({e}); record "
                               "/behavior_tree_log and declare rosbags_nav2bt_to_csv") from e
-        rows = []
+        node_names = {n.name for n in nodes}
+        rows, drift = [], 0
         for (config_name, run_id), transitions in log.groupby(["config_name", "run_id"],
                                                                 sort=True):
             for row in _behaviors_rows(nodes, transitions.itertuples(index=False)):
                 rows.append({"config_name": str(config_name), "run_id": int(run_id), **row})
+            drift += int((transitions["node_name"].notna()
+                          & (transitions["node_name"] != "")
+                          & ~transitions["node_name"].isin(node_names)).sum())
+        if drift:
+            # Counted and named: a tree whose transitions silently drop reads as a calm run.
+            logger.warning("nav2_bt_tree: %d log rows had no matching XML node (name drift) "
+                           "in %s", drift, xml_path)
         frame = pd.DataFrame(rows, columns=["config_name", "run_id", *_BEHAVIORS_FIELDS])
         # A root's parent is no node: null, and every other an id, as the shared schema has it.
         frame["parent_id"] = pd.array([None if p in ("", None) else int(p)
                                        for p in frame["parent_id"]], dtype="Int64")
         return {BEHAVIORS_TABLE: frame}
+
+    def get_files_to_copy(self, config_dir: str, params: dict) -> List[str]:
+        """Stage the BT XML into ``_config/``, where a campaign's end reads it."""
+        bt_xml = params.get("bt_xml")
+        if bt_xml and (Path(config_dir) / bt_xml).exists():
+            return [bt_xml]
+        return []

@@ -268,7 +268,14 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
         if is_decoder_command(command):
             continue
         plugin_name, params = _name_and_params(command)
-        plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        try:
+            plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        except (KeyError, ValueError, ImportError, FileNotFoundError, AttributeError) as exc:
+            # Reported as the step's failure, as a step that raises is: its tables are absent
+            # and the extractor says so for every cell that needs them.
+            output(f"[{i}/{len(commands)}] ✗ {plugin_name}: {exc}")
+            success = False
+            continue
         if not hands_rows_over(plugin):
             raise ValueError(
                 f"{plugin_name} does not hand its rows over, and a search's postprocessing "

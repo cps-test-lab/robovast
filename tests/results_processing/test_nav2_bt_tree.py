@@ -42,10 +42,12 @@ def _derive(root, config, **params):
     return handed["nav2_behaviors"].to_pandas()
 
 
-def test_each_run_gets_its_tree_as_the_nav2_behaviors_table(campaign):
+def test_each_run_gets_its_tree_as_the_nav2_behaviors_table(campaign, caplog):
     root, config = campaign
-    rows = _derive(root, config, bt_xml="files/bt.xml")
+    with caplog.at_level("WARNING", logger="robovast_nav.postprocessing"):
+        rows = _derive(root, config, bt_xml="files/bt.xml")
     assert sorted(set(rows["run_id"])) == [0, 1]
+    assert "name drift" in caplog.text
 
     behaviors = rows[(rows["config_name"] == "cfg") & (rows["run_id"] == 0)]
     raw = Campaign(str(root)).table("nav2_behavior_tree", config="cfg", run=0)
@@ -72,3 +74,17 @@ def test_bt_xml_is_required(campaign):
     root, config = campaign
     with pytest.raises(ValueError, match="bt_xml"):
         _derive(root, config)
+
+
+@pytest.mark.parametrize("param", ["file", "force"])
+def test_a_parameter_the_step_does_not_take_is_refused_by_name(campaign, param):
+    root, config = campaign
+    with pytest.raises(TypeError, match=param):
+        _derive(root, config, bt_xml="files/bt.xml", **{param: "x"})
+
+
+def test_the_bt_xml_is_staged_where_the_campaigns_end_reads_it(campaign):
+    _root, config = campaign
+    assert Nav2BtTree().get_files_to_copy(str(config), {"bt_xml": "files/bt.xml"}) == [
+        "files/bt.xml"]
+    assert Nav2BtTree().get_files_to_copy(str(config), {"bt_xml": "missing.xml"}) == []

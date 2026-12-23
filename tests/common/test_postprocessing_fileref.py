@@ -71,3 +71,17 @@ def test_a_batch_runs_file_ref_steps_and_hands_their_rows_over(tmp_path):
     assert rows["marks"].column("tag").to_pylist() == ["v2", "v2"]
     assert rows["marks"].column("campaign_id").to_pylist() == ["campaign-x"] * 2
     assert not list(campaign.rglob("*.csv"))
+
+
+def test_a_step_that_cannot_be_resolved_fails_the_step_not_the_batch(tmp_path):
+    _write_plugin(tmp_path)
+    campaign = tmp_path / "campaign-x"
+    (campaign / "ca" / "0").mkdir(parents=True)
+    (campaign / "ca" / "0" / "test.xml").write_text("<testsuite/>")
+    (campaign / "_transient").mkdir()
+    (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
+    said = []
+    ok, rows, _steps = derive_batch(["missing.py:Nope", "myplugin.py:MarkRuns"],
+                                    str(campaign), str(tmp_path), ["ca/0"], output=said.append)
+    assert not ok and "marks" in rows
+    assert any("missing.py:Nope" in line and "✗" in line for line in said)
