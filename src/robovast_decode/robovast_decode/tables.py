@@ -32,8 +32,9 @@ reader of one run reads those and the few that hold campaign-wide entries -- not
 Schemas are stored once by content. Readers build their views from the catalog and never from
 a directory listing of tables, so a reader that arrives while a table is being rewritten sees
 the old set or the new one, never a mixture: files are written first, then the segment that
-names them is renamed into place. Compaction folds the segments into one and drops those
-nothing is read from any more (:func:`drop_superseded`).
+names them is renamed into place. Compaction commits a table's file in a campaign-wide segment
+and each run's entries in a segment of the run's own, then drops those nothing is read from any
+more (:func:`drop_superseded`).
 
 **A table being written while its run records** is a list of parts. A session following the
 recording appends a part per batch and stamps the entry ``live``, in a file of that run's own
@@ -378,7 +379,13 @@ def _segment(root: str, seq: str) -> Optional[dict]:
         held = _SEGMENTS.get(path)
         if held is not None:
             _SEGMENTS.move_to_end(path)
+    if held is not None:
+        # Kept, but only while it exists: one compaction dropped is not read from memory.
+        if os.path.exists(path):
             return held
+        with _HELD_LOCK:
+            _SEGMENTS.pop(path, None)
+        return None
     data = _read_json(path)
     if data is None:
         return None
@@ -542,15 +549,15 @@ def read_manifest_with_origin(campaign_dir: str) -> Tuple[dict, Dict[tuple, str]
 
 
 def entries_after(campaign_dir: str, table: str, since: Dict[str, str],
-                  skip: str) -> Dict[str, Tuple[str, dict]]:
+                  skip: Dict[str, str]) -> Dict[str, Tuple[str, dict]]:
     """``{run key: (segment, entry)}`` of the newest entry of *table* each run of *since*
     (``{run key: segment its entry came from}``) got in a segment committed after that one,
-    other than *skip*: what a build committed meanwhile."""
+    other than the run's segment in *skip*: what a build committed meanwhile."""
     root = cache_root(campaign_dir)
     out: Dict[str, Tuple[str, dict]] = {}
     for key, then in since.items():
         for seq in reversed(_listing(_run_marks(root, key))):
-            if seq == skip or seq <= then:
+            if seq == skip.get(key) or seq <= then:
                 continue
             entry = ((_segment(root, seq) or {}).get("tables", {}).get(table, {})
                      .get("runs", {}).get(key))
@@ -621,7 +628,43 @@ def commit_segment(campaign_dir: str, fragment: dict) -> Optional[str]:
     for key in keys:
         _retire_abandoned(campaign_dir, key, [t for t, e in tables.items()
                                               if key in e.get("runs", {})])
+    _commit_over_compaction(campaign_dir, tables, seq)
     return seq
+
+
+def _same_build(compacted: dict, built: dict) -> bool:
+    """Whether a compacted run entry is *built*'s, folded into a campaign file."""
+    ignore = ("files", "compacted")
+    return ({k: v for k, v in compacted.items() if k not in ignore}
+            == {k: v for k, v in built.items() if k not in ignore})
+
+
+def _commit_over_compaction(campaign_dir: str, tables: dict, seq: str) -> None:
+    """Commit again what segment *seq* holds for a run that a compaction committed above it
+    without having seen it.
+
+    A segment is named before its runs are marked, and a compaction names its own above the
+    marks it finds, so one that ran between the two holds the run as it was before this build
+    and is read in its place. Once marked, this build looks: a newer segment holding the run
+    compacted, from another build than this one, is such a compaction, and this build's entry
+    is committed once more, above it.
+    """
+    root = cache_root(campaign_dir)
+    again: Dict[str, dict] = {}
+    for table, entry in tables.items():
+        for key, run in entry.get("runs", {}).items():
+            if run.get("compacted"):
+                continue
+            for newer in _listing(_run_marks(root, key)):
+                if newer <= seq:
+                    continue
+                held = ((_segment(root, newer) or {}).get("tables", {}).get(table, {})
+                        .get("runs", {}).get(key))
+                if held is not None and held.get("compacted") and not _same_build(held, run):
+                    again.setdefault(table, {"runs": {}})["runs"][key] = run
+                    break
+    if again:
+        commit_segment(campaign_dir, {"schemas": {}, "tables": again})
 
 
 def _retire_abandoned(campaign_dir: str, run_key: str, tables: List[str]) -> None:
@@ -656,6 +699,9 @@ def drop_superseded(campaign_dir: str) -> int:
             if seq in winning:
                 continue
             segment = _segment(root, seq)
+            if segment is not None and (_not_marked(root, seq, segment)
+                                        or _replacement_unmarked(root, segment, origin)):
+                continue
             if segment is not None:
                 for entry in segment.get("tables", {}).values():
                     for key in entry.get("runs", {}):
@@ -664,6 +710,56 @@ def drop_superseded(campaign_dir: str) -> int:
             _unlink(os.path.join(root, SEGMENTS_DIR, seq + ".json"))
             dropped += 1
     return dropped
+
+
+def _not_marked(root: str, seq: str, segment: dict) -> bool:
+    """Whether segment *seq* is still being committed: renamed into place, its runs not yet
+    all marked. Its build has yet to look whether something newer holds them."""
+    for entry in segment.get("tables", {}).values():
+        for key in entry.get("runs", {}):
+            if not os.path.exists(os.path.join(_run_marks(root, key), seq)):
+                return True
+    return False
+
+
+def _replacement_unmarked(root: str, segment: dict, origin: Dict[tuple, str]) -> bool:
+    """Whether a run *segment* holds is taken from a segment that does not mark the run yet:
+    a build renames its segment into place before it marks its runs, and a reader of one run
+    finds it by the mark, so until then the earlier segment is what that reader reads."""
+    for table, entry in segment.get("tables", {}).items():
+        for key in entry.get("runs", {}):
+            winner = origin.get((table, key))
+            if winner not in (None, LIVE_DIR) and not os.path.exists(
+                    os.path.join(_run_marks(root, key), winner)):
+                return True
+    return False
+
+
+def remove_unchanged(campaign_dir: str, files: Dict[str, int]) -> List[str]:
+    """Remove *files* (``{path relative to the cache root: inode}``) that are still the file of
+    that inode; the ones left. A build takes no lock of the catalog's, so one can write a run's
+    file at the same path after compaction read it: that file is a new one, and stays.
+    """
+    root = cache_root(campaign_dir)
+    kept = []
+    for rel, inode in files.items():
+        path = os.path.join(root, rel)
+        aside = f"{path}.{uuid.uuid4().hex[:8]}.dropping"
+        try:
+            os.rename(path, aside)
+        except FileNotFoundError:
+            continue
+        if os.stat(aside).st_ino == inode:
+            os.unlink(aside)
+            continue
+        # A build's file: put back unless a newer one took its place meanwhile.
+        try:
+            os.link(aside, path)
+        except FileExistsError:
+            pass
+        os.unlink(aside)
+        kept.append(rel)
+    return kept
 
 
 def _unlink(path: str) -> None:
@@ -942,17 +1038,18 @@ def campaign_table_path(table: str) -> str:
 
 def record_campaign_table(manifest: dict, table: str, *, files: List[str], rows: int,
                           schema: pa.Schema, sources: dict, runs: Optional[int] = None,
-                          compacted: Optional[List[str]] = None) -> None:
+                          compacted: bool = False) -> None:
     """Enter a table written for the whole campaign at once in *manifest* (in memory).
 
     Its rows carry ``config_name`` and ``run_id`` like any table's, so a reader scoped to one
     run reads that run's rows of it. Such a table is served whole and never built per run.
     *runs* is how many runs it holds rows for, where the writer knows.
 
-    *compacted* are the run keys whose per-run files were merged into it
-    (:mod:`robovast_decode.compact`); their run entries stay, marked ``compacted``, and keep saying
-    what was built from what. A run whose entry is written again after that has its own
-    files, and a reader takes that run's rows from them rather than from this file.
+    *compacted* says it holds runs' files merged into it (:mod:`robovast_decode.compact`); those
+    runs' entries stay, marked ``compacted``, and keep saying what was built from what -- they,
+    not a list here, say which runs it holds, so the entry's size does not grow with the
+    campaign. A run whose entry is written again after that has its own files, and a reader
+    takes that run's rows from them rather than from this file.
     """
     entry = manifest["tables"].setdefault(table, {"runs": {}})
     entry["campaign"] = {
@@ -965,8 +1062,8 @@ def record_campaign_table(manifest: dict, table: str, *, files: List[str], rows:
         "decoder": __version__,
         "contract": DATA_CONTRACT,
     }
-    if compacted is not None:
-        entry["campaign"]["compacted"] = sorted(compacted)
+    if compacted:
+        entry["campaign"]["compacted"] = True
 
 
 def read_run_table(campaign_dir: str, manifest: dict, table: str,
@@ -993,9 +1090,9 @@ def compacted_runs(manifest: dict, table: str) -> set:
     """The run keys whose rows of *table* are read from its campaign file: compacted into it,
     and not written again since."""
     entry = manifest.get("tables", {}).get(table, {})
-    runs = entry.get("runs", {})
-    return {key for key in (entry.get("campaign") or {}).get("compacted") or []
-            if (runs.get(key) or {}).get("compacted")}
+    if not (entry.get("campaign") or {}).get("compacted"):
+        return set()
+    return {key for key, run in entry.get("runs", {}).items() if run.get("compacted")}
 
 
 def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict,
@@ -1037,5 +1134,5 @@ __all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION",
            "compacted_runs", "drop_superseded", "entries_after", "fixed", "leading_then_sorted", "live_owned",
            "live_update", "manifest_lock", "merge_fragments", "read_cache", "read_live",
            "read_manifest", "record_campaign_table", "record_run_absent", "record_run_table",
-           "read_manifest_with_origin", "remove_files", "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path",
+           "read_manifest_with_origin", "remove_files", "remove_unchanged", "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path",
            "run_table_path", "schema_of", "write_table", "written_here"]

@@ -17,6 +17,7 @@ import pytest
 
 from robovast_decode import tables as tables_module
 from robovast_decode.build import build
+from robovast_decode.compact import compact
 
 #: Runs already built in the smaller and the larger campaign. Ids are of one length in both,
 #: so an entry's bytes are the same wherever it is.
@@ -104,18 +105,16 @@ def make_runs(campaign: Path, ids) -> None:
 def forget_what_was_read() -> None:
     """Be a process that has not read the campaign's catalog yet: what a process keeps of a
     catalog it read is not what a fresh build or a fresh reader pays."""
-    from robovast_data import engine as engine_module
-    for module in (engine_module, tables_module):
-        for name in ("_MANIFESTS", "_SEGMENTS", "_SCHEMAS", "_VIEWS"):
-            held = getattr(module, name, None)
-            if held is not None:
-                held.clear()
+    for name in ("_SEGMENTS", "_SCHEMAS", "_VIEWS"):
+        getattr(tables_module, name).clear()
 
 
-def cost_of_one_new_run(tmp_path: Path, built: int, monkeypatch) -> dict:
+def cost_of_one_new_run(tmp_path: Path, built: int, monkeypatch, compacted: bool) -> dict:
     campaign = tmp_path / f"camp-{built}"
     make_runs(campaign, range(100, 100 + built))
     build(str(campaign), tables=["metrics"])
+    if compacted:
+        compact(str(campaign))
     make_runs(campaign, [999])
     forget_what_was_read()
     with monkeypatch.context() as patch:
@@ -124,11 +123,12 @@ def cost_of_one_new_run(tmp_path: Path, built: int, monkeypatch) -> dict:
     return tally
 
 
+@pytest.mark.parametrize("compacted", [False, True], ids=["built", "compacted"])
 @pytest.mark.parametrize("direction", ["read", "written"])
 def test_a_runs_build_costs_the_same_catalog_bytes_in_a_larger_campaign(tmp_path, monkeypatch,
-                                                                         direction):
-    small = cost_of_one_new_run(tmp_path, SMALL, monkeypatch)
-    large = cost_of_one_new_run(tmp_path, LARGE, monkeypatch)
+                                                                         direction, compacted):
+    small = cost_of_one_new_run(tmp_path, SMALL, monkeypatch, compacted)
+    large = cost_of_one_new_run(tmp_path, LARGE, monkeypatch, compacted)
     if direction == "written":
         assert small[direction] > 0, "the build entered nothing in the catalog"
     assert large[direction] <= small[direction] * SLACK + FLOOR, (
