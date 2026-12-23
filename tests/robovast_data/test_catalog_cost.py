@@ -10,21 +10,10 @@ read the catalog before. Its cost must be the run's, not the campaign's.
 from pathlib import Path
 
 from robovast_data import Engine, Scope
-from robovast_data import engine as engine_module
-from robovast_decode import tables as tables_module
 from robovast_decode.build import build
 from tests.robovast_data.conftest import write_store
 from tests.robovast_decode.test_catalog_cost import (FLOOR, LARGE, SLACK, SMALL, catalog_bytes,
-                                                     make_runs)
-
-
-def forget_what_was_read() -> None:
-    """Be a process that has not read the campaign's catalog yet."""
-    for module in (engine_module, tables_module):
-        for name in ("_MANIFESTS", "_SEGMENTS", "_SCHEMAS", "_VIEWS"):
-            held = getattr(module, name, None)
-            if held is not None:
-                held.clear()
+                                                     forget_what_was_read, make_runs)
 
 
 def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch) -> dict:

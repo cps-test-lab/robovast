@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """SQL over campaign directories: tables built when named, answered by a locked connection."""
 
-
 import pytest
 import yaml
 
 import robovast_decode
 from robovast_data import Engine, QueryError, Scope
 from robovast_decode import build as decode_build
+from robovast_decode.tables import clear_catalog, live_update, manifest_lock, read_manifest
 
 from .conftest import nav_campaign, write_store
-from robovast_decode.tables import clear_catalog, live_update, manifest_lock, read_manifest
 
 
 def _manifest(campaign):
