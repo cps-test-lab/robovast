@@ -191,19 +191,44 @@ def test_a_stop_that_ends_the_builder_builds_nothing_after_it(tmp_path, monkeypa
     assert not built, "the batch was built by worker processes after the stop"
 
 
-def test_a_failing_builder_is_reported_and_the_batch_built_by_worker_processes(tmp_path,
-                                                                               monkeypatch):
+def test_a_failing_builder_fails_the_batch_by_name_and_builds_nothing_here(tmp_path,
+                                                                          monkeypatch):
+    """Building the batch in the controller's process instead would put the decoding back
+    where the builder exists to keep it off."""
+    from robovast.results_processing.campaign_tables import TableBuildFailed
+
     backend = _Failing()
     backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
                       batch_tag="b", runs=1, options=None)
     built = _count_worker_builds(monkeypatch)
+    with pytest.raises(TableBuildFailed, match="could not be built on the cluster"):
+        build_batch_tables(str(tmp_path), ["a/0"], ["metrics"],
+                           table_builder=backend.table_builder(str(tmp_path)),
+                           should_stop=lambda: False, output=lambda _line: None)
+    assert not built
+
+
+def test_worker_processes_start_no_run_after_a_stop(tmp_path):
+    from robovast_data import Engine, Scope
+
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=4, options=None)
+    calls = []
+
+    def stop_after_first():
+        calls.append(1)
+        return True
+
+    Engine([Scope(str(tmp_path), "a", i) for i in range(4)], workers=2, in_process=0,
+           should_stop=stop_after_first).build(["metrics"], compact=False)
+    built = read_manifest(str(tmp_path))["tables"].get("metrics", {}).get("runs", {})
+    assert calls and len(built) < 4
+
+
+def test_a_step_that_reads_no_table_has_nothing_built_and_nothing_said(tmp_path):
     lines = []
-    assert build_batch_tables(str(tmp_path), ["a/0"], ["metrics"],
-                              table_builder=backend.table_builder(str(tmp_path)),
-                              should_stop=lambda: False, output=lines.append) == ["a/0"]
-    assert built and any("could not be built on the cluster" in line for line in lines)
-    entry = read_manifest(str(tmp_path), keys=["a/0"])["tables"]["metrics"]["runs"]["a/0"]
-    assert entry["rows"] == 1 and entry["complete"]
+    assert build_batch_tables(str(tmp_path), ["a/0"], [], output=lines.append) == []
+    assert lines == []
 
 
 def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(

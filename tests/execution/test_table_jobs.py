@@ -130,8 +130,8 @@ def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(
     assert report.compacted["poses"] == len(RUNS)
     assert len(cluster.manifests) == 3
     assert compacted_runs(read_manifest(str(campaign)), "poses") == {f"{c}/{r}" for c, r in RUNS}
-    assert not (campaign / ".cache" / "parts").exists()
-    assert not (campaign / "_execution" / "table_parts").exists()
+    assert not [p for p in (campaign / ".cache" / "parts").rglob("*") if p.is_file()]
+    assert not list((campaign / "_execution" / "table_parts").glob("*"))
     assert Campaign(str(campaign), workers=1).sql(QUERY).to_dict("records") == want
 
 
@@ -264,7 +264,7 @@ def test_a_batch_of_runs_is_built_in_jobs_and_entered_as_it_is(campaign, tmp_pat
     rest = [f"{c}/{r}" for c, r in RUNS if f"{c}/{r}" not in first]
     _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(["poses"], runs=rest)
     assert {n: (segments / n).stat().st_mtime_ns for n in before} == before
-    assert not (campaign / ".cache" / "parts").exists()
+    assert not [p for p in (campaign / ".cache" / "parts").rglob("*") if p.is_file()]
     assert Campaign(str(campaign), workers=1).sql(QUERY).to_dict("records") == want
 
 

@@ -153,12 +153,7 @@ def clear_parts(campaign_dir: str, build: str) -> None:
         for name in os.listdir(os.path.join(delivered, generation)):
             if name.startswith(prefix):
                 shutil.rmtree(os.path.join(delivered, generation, name), ignore_errors=True)
-    for directory in (planned, *(os.path.join(delivered, g) for g in (
-            os.listdir(delivered) if os.path.isdir(delivered) else [])), delivered):
-        try:
-            os.rmdir(directory)
-        except OSError:
-            pass                                  # another build's parts are in it
+    # The directories the builds share stay: another build may be about to write into one.
 
 
 def part_name(build: str, level: int, index: int) -> str:
@@ -251,31 +246,26 @@ def merge_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]], *,
     return report
 
 
-def adopt_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]]) -> List[str]:
+def adopt_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]],
+                only: Optional[Iterable[str]] = None) -> List[str]:
     """Enter the delivered *parts*, built without compacting, as segments of the campaign's
     catalog; the run keys entered. Nothing of the campaign is written again, so this costs
     the parts' runs, whatever the campaign holds (:func:`robovast_decode.compact.adopt`).
+    *only* enters those runs and leaves the job-mates a part built beside them.
     The parts' deliveries are removed."""
     from robovast_decode.compact import adopt  # pylint: disable=import-outside-toplevel
     roots = _delivered(campaign_dir, parts)
-    adopted = adopt(campaign_dir, roots)
+    adopted = adopt(campaign_dir, roots, only=only)
     _remove_delivered(campaign_dir, roots)
     return adopted
 
 
 def _remove_delivered(campaign_dir: str, roots: List[str]) -> None:
-    """Remove delivered caches (relative to the campaign's cache) and the directories they
-    leave empty."""
+    """Remove delivered caches (relative to the campaign's cache). The directories the builds
+    share stay: another build may be about to deliver into one."""
     cache = os.path.join(campaign_dir, CACHE_DIR)
     for rel in roots:
         shutil.rmtree(os.path.join(cache, rel), ignore_errors=True)
-        parent = os.path.dirname(os.path.join(cache, rel))
-        while parent != cache:
-            try:
-                os.rmdir(parent)
-            except OSError:
-                break
-            parent = os.path.dirname(parent)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

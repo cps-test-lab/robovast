@@ -208,3 +208,37 @@ def test_the_campaign_end_builds_on_the_cluster_only_the_runs_still_missing_a_ta
         force=False)
     assert ok, message
     assert asked == [["cfg-b/1"]], "nothing is missing the second time"
+
+
+def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
+                                                                           monkeypatch):
+    root = _campaign_tree(tmp_path)
+    stopped = []
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        stopped.append(1)
+        raise RuntimeError("the build was stopped")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder,
+        should_stop=lambda: bool(stopped))
+    assert not ok and message == postprocessing.POSTPROCESSING_CANCELLED
+    assert not decoded
+
+
+def test_a_failing_cluster_build_at_the_end_fails_the_pass_by_name(tmp_path, monkeypatch):
+    root = _campaign_tree(tmp_path)
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        raise RuntimeError("no node could take a part")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
+    assert not ok and "no node could take a part" in message
+    assert not decoded and not (root / POSTPROCESSING_RECORD).exists()

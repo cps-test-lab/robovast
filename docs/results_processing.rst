@@ -1355,9 +1355,10 @@ postprocessing started later, or after a restart, builds its parts as the campai
 have. A part that runs out of memory takes every part of its size back with it, and what was not
 delivered is built again in parts of half the runs with half the workers, asking for no more CPU
 than those use; memory never grows past the SUT's, and a part of one job's runs with one worker
-that still runs out names that job and ends the attempt. Whatever the Jobs did not build -- a
-failed attempt, or a record that says nothing about how large a part may be -- is built by this
-pass in the service's own process, and the pass says so.
+that still runs out names that job and ends the attempt, and the pass fails, naming why: it does
+not decode those runs in the service's own process instead. A stop that ends the Jobs is a stop,
+not a failure. A campaign whose record says nothing about how large a part may be has no Jobs,
+and this pass builds its tables in the service's own process.
 
 Then it writes two campaign-level tables:
 

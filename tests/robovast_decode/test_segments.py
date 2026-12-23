@@ -387,3 +387,21 @@ def test_a_run_built_again_while_parts_are_being_merged_is_not_lost(tmp_path, mo
     entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert (root / entry["files"][0]).is_file()
+
+
+def test_a_part_adopts_only_the_runs_asked_for_not_their_job_mates(tmp_path):
+    """A part built beside the asked-for runs the runs that share their job; the campaign
+    holds those already, and adopting them again would write over the files it names."""
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10, 11])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+    root = Path(cache_root(str(campaign)))
+    before = (root / "tables" / "metrics" / "cfg" / "11.parquet").stat().st_ino
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"], only=["cfg/10"]) == ["cfg/10"]
+    assert (root / "tables" / "metrics" / "cfg" / "11.parquet").stat().st_ino == before

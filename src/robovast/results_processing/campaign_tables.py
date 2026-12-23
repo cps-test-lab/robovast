@@ -242,6 +242,10 @@ def build_tables(campaign_dir: str, tables: List[str], *,
     return engine.ensure(engine.tables_for(tables))
 
 
+class TableBuildFailed(RuntimeError):
+    """The backend's table builder failed: what was asked of it is not built."""
+
+
 def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                        tables: Optional[List[str]], *, table_builder=None,
                        should_stop: Optional[Callable[[], bool]] = None,
@@ -253,9 +257,11 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     mid-way builds what is missing and no more. *table_builder* is the backend's
     (:meth:`~robovast.execution.backends.ExecutionBackend.table_builder`), which builds them
     where the runs ran and enters them as segments of their own; without one they are built
-    by worker processes, never in the calling thread. A builder that fails is reported and
-    the runs are built by worker processes instead, as the campaign-end pass does; one that
-    stops because *should_stop* says so is not, and nothing is built after it.
+    by worker processes, never in the calling thread. A builder that fails fails the batch,
+    raising :class:`TableBuildFailed` with its reason: building the batch here instead would
+    put the decoding back on the service that the builder exists to keep it off. One that stops
+    because *should_stop* says so builds nothing more, and nor do the worker processes, which
+    finish the runs they have and start no other.
     """
     from robovast_decode.build import unsettled  # noqa: PLC0415
 
@@ -273,6 +279,8 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     if tables is not None:
         # A view a step reads is the tables it reads.
         names = Engine(scopes(runs)).tables_for(tables)
+    if names == []:
+        return []                   # the steps read no table
     todo = unsettled(campaign_dir, runs, names, decoder_config(campaign_dir))
     if not todo:
         output("The batch's tables are built already")
@@ -286,14 +294,17 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
             if should_stop is not None and should_stop():
                 output(f"The batch's table build stopped: {exc}")
                 return []
-            logger.warning("the batch's tables of %s could not be built on the cluster, so "
-                           "they are built by worker processes: %s", campaign_dir, exc)
-            output(f"✗ the batch's tables could not be built on the cluster, so they are "
-                   f"built here by worker processes: {exc}")
-        else:
-            return todo
+            logger.warning("the batch's tables of %s could not be built on the cluster: %s",
+                           campaign_dir, exc)
+            raise TableBuildFailed(
+                f"the batch's tables could not be built on the cluster: {exc}") from exc
+        return todo
     output(f"Building {what} of {len(todo)} run(s) in worker processes")
-    built = Engine(scopes(todo), in_process=0, **query_limits()).build(names, compact=False)
+    built = Engine(scopes(todo), in_process=0, should_stop=should_stop,
+                   **query_limits()).build(names, compact=False)
+    if should_stop is not None and should_stop():
+        output("The batch's table build stopped")
+        return todo
     if built.problems:
         shown = "; ".join(str(p) for p in built.problems[:3])
         more = f" (+{len(built.problems) - 3} more)" if len(built.problems) > 3 else ""

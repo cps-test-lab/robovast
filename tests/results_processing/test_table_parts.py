@@ -113,7 +113,7 @@ def test_parts_built_apart_and_merged_answer_as_the_whole(campaign, tmp_path):
     assert report.compacted["poses"] == len(RUNS)
     manifest = read_manifest(str(campaign))
     assert compacted_runs(manifest, "poses") == {f"{c}/{r}" for c, r in RUNS}
-    assert not (campaign / ".cache" / "parts" / "0").exists()
+    assert not list((campaign / ".cache" / "parts" / "0").glob("*"))
     assert _answers(campaign) == _answers(whole)
 
 
