@@ -60,4 +60,5 @@ visualization:
           campaign: analysis/analysis_qd.ipynb
 results_processing:
   postprocessing:
+  - search/metrics.py:QuadMetrics  # each run's metrics.csv, the table the notebooks read
   - analysis/render.py:DescentVideo
