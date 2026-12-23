@@ -41,11 +41,11 @@ A ``search:`` section is self-contained: its configurations are synthesized from
        thrust_gain:   {type: float, low: 0.3, high: 3.0}
        mass:          {type: int,   low: 1,   high: 3}
        mode:          {type: choice, values: [a, b, c]}
-     postprocessing:            # write per-run metrics from raw results (same
+     postprocessing:            # hand over per-run metrics from raw results (same
      - ./search/metrics.py:QuadMetrics   #   format/loader as results_processing
      extract:                   # read those metrics -> {objectives, measures}
        plugin: ./search/extract.py:QuadExtract   # entry-point name OR file ref
-       params: {metrics: metrics.csv}            # parameterize from the .vast
+       params: {metrics: metrics}                # parameterize from the .vast
      objectives:                # what to optimize (>=1 entries)
      - {name: failure_rate, direction: maximize}
      per_batch: 16              # parameter sets proposed per batch
@@ -74,9 +74,13 @@ categorical). Malformed domains are rejected at config-validation time. A
 variable either maps directly to a scenario parameter (the simple-sweep case) or
 feeds a ``variations:`` template — see `Searching complex variations`_.
 
-**postprocessing** — a list of postprocessing plugins run over each batch's
-results *before* scoring (e.g. to write per-run ``metrics.csv`` from raw
-artifacts). Same format and loader as ``results_processing.postprocessing``: each
+**postprocessing** — a list of postprocessing steps run over each batch's runs
+*before* scoring, each handing its rows over (e.g. a ``metrics`` row per run, from raw
+artifacts). What a batch's steps handed over is kept as the search's **trace**, under
+``_search/<batch>/<table>.parquet`` beside the campaign's record and read as
+``search.<table>`` (``SELECT * FROM search.metrics``): which values the extractor scored, batch
+by batch, and from what. It is never written into the runs' own directories, and a download,
+an export and a share carry it with the record. Same format and loader as ``results_processing.postprocessing``: each
 entry is an entry-point name, a ``./path.py:Class`` local file ref, or a
 ``{name: {params}}`` dict — so the **same SUT plugin feeds both** the search and
 the batch analysis notebooks (one place computes metrics).
@@ -85,7 +89,7 @@ the batch analysis notebooks (one place computes metrics).
 into named **objectives** (optimized) and **measures** (quality-diversity behavior
 axes). ``plugin`` is an entry-point name (built-in ``failure_rate``) or a **local
 file relative to the .vast** (``./search/x.py:Cls``); ``params`` is passed to it.
-It reads what postprocessing produced (e.g. ``metrics.csv``) plus ``test.xml`` and
+It reads the rows the batch's postprocessing handed over (e.g. ``metrics``) plus ``test.xml`` and
 aggregates over a config's runs; the framework records how many samples backed
 each result. Metric *computation* lives in a postprocessing plugin; the extractor
 just reads, aggregates and names.
@@ -913,10 +917,11 @@ reference — via one shared resolver/runner. They are configured in two places:
   a batch resumed mid-way builds what is missing (:ref:`extending-postprocessing`). A stop
   during that build stops the batch.
 
-So a SUT writes **one** metrics plugin (e.g. ``./search/metrics.py:QuadMetrics``
-turning ``trajectory.csv`` into per-run ``metrics.csv``) and lists it in either or
-both places: the analysis notebooks and the search extractor then read the same
-``metrics.csv`` — one source of truth, no duplicated metric logic.
+So a SUT writes **one** metrics step (e.g. ``./search/metrics.py:QuadMetrics``
+turning ``trajectory.csv`` into a ``metrics`` row per run) and lists it in either or
+both places: the search extractor scores its rows batch by batch, and at the campaign's end
+it leaves each run its ``metrics.csv`` -- the ``metrics`` table the analysis notebooks read --
+one source of truth, no duplicated metric logic.
 
 Running a search
 ----------------

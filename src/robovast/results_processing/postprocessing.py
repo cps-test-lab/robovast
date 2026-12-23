@@ -37,6 +37,8 @@ from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import pandas as pd
+import pyarrow as pa
 import yaml
 
 from robovast.common.common import load_config
@@ -50,6 +52,9 @@ from robovast.results_processing.campaign_tables import (_name_and_params, build
                                                          write_postprocessing_steps,
                                                          write_run_health)
 from robovast.results_processing.metadata import generate_campaign_metadata
+from robovast.results_processing.postprocessing_plugins import hands_rows_over
+from robovast_data import Data, Scope
+from robovast_decode.build import find_runs
 
 POSTPROCESSING_GROUP = "robovast.postprocessing_commands"
 
@@ -161,59 +166,156 @@ def tables_read(commands, config_dir: str) -> Tuple[Optional[List[str]], List[st
     return (None if undeclared else sorted(names)), undeclared
 
 
-def run_postprocessing_commands(commands, results_dir: str, config_dir: str,
-                                output=print, debug: bool = False, force: bool = False,
-                                should_stop=None) -> Tuple[bool, List[dict]]:
-    """Resolve and run a list of postprocessing commands over *results_dir*.
+class StepData(Data):
+    """What a step that hands rows over reads: the runs' tables, and what an earlier step of
+    the same pass produced, under its table's name (``table()``, ``sql()`` and ``tables``)."""
 
-    Shared by ``run_postprocessing`` (the ``results_processing.postprocessing``
-    path) and the campaign controller (the ``search.postprocessing`` path), so
-    both load plugins identically (entry-point name or local file ref) and apply
-    the same execution contract. Returns ``(success, provenance_entries)``.
+    def __init__(self, scopes, earlier: Dict[str, pd.DataFrame], **engine_options):
+        super().__init__(scopes, **engine_options)
+        self.earlier = earlier
+        self._options = engine_options
 
-    *should_stop* is read between commands and handed to each plugin that accepts it,
-    exactly as in :func:`run_postprocessing`, so what a cancelled pass leaves is whole steps,
-    never half of one. Decoder entries (``rosbags_*``) configure how tables are built rather
-    than naming a step, and are passed over here.
+    def _frame(self, sql: str, params=None, tables=None) -> pd.DataFrame:
+        return super()._frame(sql, params, {**self.earlier, **(tables or {})} or None)
+
+    @property
+    def tables(self) -> pd.DataFrame:
+        frame = super().tables
+        listed = set(frame["name"]) if len(frame) else set()
+        extra = [{"name": name, "kind": "table",
+                  "runs": len(rows[["config_name", "run_id"]].drop_duplicates()),
+                  "built": len(rows[["config_name", "run_id"]].drop_duplicates()),
+                  "failed": 0, "columns": len(rows.columns)}
+                 for name, rows in sorted(self.earlier.items()) if name not in listed]
+        return pd.concat([frame, pd.DataFrame(extra)], ignore_index=True) if extra else frame
+
+    def of_run(self, run) -> "StepData":
+        """The same, narrowed to one of the runs."""
+        earlier = {name: rows[(rows["config_name"] == run.config_name)
+                              & (rows["run_id"] == run.run_id)]
+                   for name, rows in self.earlier.items()}
+        return StepData([Scope(self.scopes[0].campaign_dir, run.config_name, run.run_id)],
+                        earlier, **self._options)
+
+
+def _row_scopes(campaign_dir: str, runs) -> list:
+    """The scopes of *runs*: a configuration whose runs are all of them is one scope."""
+    by_config: Dict[str, set] = {}
+    for run in runs:
+        by_config.setdefault(run.config_name, set()).add(run.run_id)
+    scopes = []
+    for config_name, ids in sorted(by_config.items()):
+        if {r.run_id for r in find_runs(campaign_dir, config_name=config_name)} == ids:
+            scopes.append(Scope(campaign_dir, config_name))
+        else:
+            scopes.extend(Scope(campaign_dir, config_name, i) for i in sorted(ids))
+    return scopes
+
+
+def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
+                config_dir: str, campaign_id: str) -> Dict[str, pa.Table]:
+    """Run a step that hands rows over and check what it handed: every table it names, each
+    row naming its run; ``{table: rows}`` with ``campaign_id`` first. Raises naming the step
+    and what is wrong."""
+    handed = plugin.derive(data, runs, config_dir, **params)
+    declared = list(plugin.outputs)
+    missing = [t for t in declared if t not in handed]
+    unknown = sorted(set(handed) - set(declared))
+    if missing or unknown:
+        raise ValueError(f"{plugin_name} names the tables {declared} and handed over "
+                         f"{sorted(handed)}")
+    out = {}
+    for table in declared:
+        rows = handed[table]
+        if isinstance(rows, pd.DataFrame):
+            rows = pa.Table.from_pandas(rows, preserve_index=False)
+        absent = [c for c in ("config_name", "run_id") if c not in rows.column_names]
+        if absent:
+            raise ValueError(f"{plugin_name}: the rows of {table} carry no {', '.join(absent)}; "
+                             "every row names its run")
+        rows = rows.drop([c for c in ("campaign_id",) if c in rows.column_names])
+        out[table] = rows.add_column(0, "campaign_id",
+                                     pa.array([campaign_id] * rows.num_rows, pa.string()))
+    return out
+
+
+def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
+                 output=print, should_stop=None
+                 ) -> Tuple[bool, Dict[str, pa.Table], Dict[str, str]]:
+    """Run a search's ``postprocessing:`` over a batch's runs; ``(success, rows, steps)``.
+
+    Each step hands its rows over (:meth:`~.postprocessing_plugins.BasePostprocessingPlugin.derive`)
+    and reads the batch's runs' tables -- built already, so nothing is decoded here -- and
+    what the steps before it handed over. *rows* is ``{table: rows}`` of every step that
+    succeeded, *steps* the step each table came from. A step that fails is reported and its
+    tables are absent, which the extractor then reports for every cell that needs them. A step
+    that does not hand rows over is refused, naming it.
+
+    *should_stop* is read before each step, as in :func:`run_postprocessing`.
     """
+    campaign_id = os.path.basename(os.path.normpath(campaign_dir))
+    runs = find_runs(campaign_dir, keys=sorted(set(run_keys)))
+    scopes = _row_scopes(campaign_dir, runs)
     plugins = load_postprocessing_plugins()
     success = True
-    entries: List[dict] = []
-    with tempfile.TemporaryDirectory(prefix="robovast_provenance_") as temp_dir:
-        for i, command in enumerate(commands, 1):
-            if should_stop is not None and should_stop():
-                output(f"⏹  {POSTPROCESSING_CANCELLED}")
-                return False, entries
-            if is_decoder_command(command):
+    rows: Dict[str, pa.Table] = {}
+    steps: Dict[str, str] = {}
+    earlier: Dict[str, pd.DataFrame] = {}
+    for i, command in enumerate(commands, 1):
+        if should_stop is not None and should_stop():
+            output(f"⏹  {POSTPROCESSING_CANCELLED}")
+            return False, rows, steps
+        if is_decoder_command(command):
+            continue
+        plugin_name, params = _name_and_params(command)
+        plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        if not hands_rows_over(plugin):
+            raise ValueError(
+                f"{plugin_name} does not hand its rows over, and a search's postprocessing "
+                "keeps what each batch derived as its trace: name the tables it produces "
+                "(outputs) and return their rows from derive()")
+        output(f"[{i}/{len(commands)}] Deriving: {plugin_name}")
+        data = StepData(scopes, earlier, in_process=0) if scopes else None
+        try:
+            handed = derive_step(plugin, plugin_name, params, data, runs, config_dir,
+                                 campaign_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            output(f"✗ {plugin_name}: {type(exc).__name__}: {exc}")
+            success = False
+            continue
+        for table, held in handed.items():
+            rows[table], steps[table] = held, plugin_name
+            earlier[table] = held.to_pandas()
+        output(f"✓ {plugin_name}: " + ", ".join(f"{t} ({h.num_rows} row(s))"
+                                               for t, h in sorted(handed.items())))
+    return success, rows, steps
+
+
+def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
+                     rows: Dict[str, pa.Table], runs) -> List[dict]:
+    """Keep what a step handed over at the campaign's end as each run's own file,
+    ``<run>/<table>.csv``, which is the run's table of that name; the provenance entries.
+
+    A run with no row has no file, and one an earlier pass wrote is removed.
+    """
+    results_dir = os.path.dirname(os.path.normpath(campaign_dir))
+    entries = []
+    for table, held in sorted(rows.items()):
+        frame = held.to_pandas()
+        for run in runs:
+            mine = frame[(frame["config_name"] == run.config_name)
+                         & (frame["run_id"] == run.run_id)]
+            path = os.path.join(run.path, f"{table}.csv")
+            if mine.empty:
+                if os.path.exists(path):
+                    os.unlink(path)
                 continue
-            if isinstance(command, str):
-                plugin_name, params = command, {}
-            elif isinstance(command, dict) and len(command) == 1:
-                plugin_name = next(iter(command))
-                params = command[plugin_name] or {}
-            else:
-                output(f"[{i}/{len(commands)}] ✗ Invalid command format: {command!r}")
-                success = False
-                continue
-            try:
-                plugin_func = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
-            except (KeyError, ValueError, ImportError, FileNotFoundError, AttributeError) as e:
-                output(f"[{i}/{len(commands)}] ✗ {e}")
-                success = False
-                continue
-            output(f"[{i}/{len(commands)}] Executing: {plugin_name}")
-            ok, message, prov = execute_postprocessing_plugin(
-                plugin_name=plugin_name, plugin_func=plugin_func, params=params,
-                results_dir=results_dir, config_dir=config_dir,
-                provenance_file=os.path.join(temp_dir, f"{i}_provenance.json"),
-                debug=debug, force=force, should_stop=should_stop)
-            entries.extend(prov)
-            if not ok:
-                output(f"✗ {message}")
-                success = False
-            else:
-                output(f"✓ {message.splitlines()[0] if message else 'done'}")
-    return success, entries
+            tmp = f"{path}.incoming"
+            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(tmp, index=False)
+            os.replace(tmp, path)
+            entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
+                            "plugin": plugin_name, "params": params})
+    return entries
 
 
 def _accepts(plugin_func: callable, name: str) -> bool:
@@ -646,6 +748,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
     # (``postprocessing_error``, the campaign view's failure box) is read from.
     failures: List[str] = []
     all_provenance_entries: List[dict] = []
+    # What steps that hand rows over handed, for the steps after them; the campaign's runs.
+    earlier: Dict[str, pd.DataFrame] = {}
+    runs = None
     with tempfile.TemporaryDirectory(prefix="robovast_provenance_") as temp_dir:
         for i, command in enumerate(commands, 1):
             if should_stop is not None and should_stop():
@@ -667,11 +772,28 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                 success = False
                 continue
             output(f"[{i}/{len(commands)}] Executing: {display_cmd}")
-            plugin_success, message, entries = execute_postprocessing_plugin(
-                plugin_name=plugin_name, plugin_func=plugin_func, params=params,
-                results_dir=campaign_dir, config_dir=config_dir,
-                provenance_file=os.path.join(temp_dir, f"{plugin_name}_provenance.json"),
-                debug=debug, force=force, should_stop=should_stop)
+            if hands_rows_over(plugin_func):
+                # Every run's rows, kept as each run's own file: the campaign's tables.
+                runs = runs if runs is not None else find_runs(campaign_dir)
+                try:
+                    handed = derive_step(
+                        plugin_func, plugin_name, params,
+                        StepData([Scope(campaign_dir)], earlier), runs, config_dir,
+                        os.path.basename(campaign_dir))
+                    entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs)
+                except Exception as exc:  # pylint: disable=broad-except
+                    plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []
+                else:
+                    earlier.update({t: h.to_pandas() for t, h in handed.items()})
+                    plugin_success = True
+                    message = (f"{plugin_name} wrote {', '.join(sorted(handed))} for the "
+                               f"runs it measured ({len(entries)} file(s))")
+            else:
+                plugin_success, message, entries = execute_postprocessing_plugin(
+                    plugin_name=plugin_name, plugin_func=plugin_func, params=params,
+                    results_dir=campaign_dir, config_dir=config_dir,
+                    provenance_file=os.path.join(temp_dir, f"{plugin_name}_provenance.json"),
+                    debug=debug, force=force, should_stop=should_stop)
             all_provenance_entries.extend(entries)
             if not plugin_success:
                 output(f"✗ {message}")
@@ -708,8 +830,8 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
     elif table_builder is not None:
         # The runs a search's batches built already are not built again: only those some
         # declared table is missing for go to the cluster.
-        from robovast_data import Engine, Scope  # noqa: PLC0415
-        from robovast_decode.build import find_runs, unsettled  # noqa: PLC0415
+        from robovast_data import Engine  # noqa: PLC0415
+        from robovast_decode.build import unsettled  # noqa: PLC0415
         from robovast_decode.layout import decoder_config  # noqa: PLC0415
         names = Engine([Scope(campaign_dir)]).tables_for(tables)
         missing = unsettled(campaign_dir, [r.key for r in find_runs(campaign_dir)], names,

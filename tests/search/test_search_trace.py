@@ -1,0 +1,168 @@
+# Copyright (C) 2026 Frederik Pasch
+# SPDX-License-Identifier: Apache-2.0
+"""What a search derived per batch is kept once, in its own place, and is what it scored.
+
+The rows a search's steps hand over for a batch are its trace: written under ``_search/``,
+never into the runs' own directories, read by a query as the ``search`` schema, handed to the
+extractor as they are kept, and carried by every surface that hands a campaign over.
+"""
+
+# pylint: disable=protected-access
+
+import io
+import os
+import tarfile
+import textwrap
+
+import pyarrow.parquet as pq
+import pytest
+
+from robovast.common.config import SearchConfig
+from robovast.common.store import STORE_FILENAME, CampaignStore
+from robovast.execution import campaign_archive
+from robovast.execution.backends import ExecutionBackend, RunOptions
+from robovast.execution.controller import CampaignController
+from robovast.search.evaluator import Evaluator
+from robovast.search.stopping import build_stop_conditions
+from robovast.search.strategy import build_strategy
+from robovast.service.exports import add_records
+from robovast_data import Engine, Scope
+
+STEP = textwrap.dedent('''\
+    from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+    class Speeds(BasePostprocessingPlugin):
+        tables = ("samples",)
+        outputs = ("speeds",)
+
+        def derive(self, data, runs, config_dir):
+            rows = data.table("samples")
+            rows = rows.groupby(["config_name", "run_id"], as_index=False)["v"].max()
+            return {"speeds": rows.rename(columns={"v": "top_speed"})}
+
+    class Files(BasePostprocessingPlugin):
+        def __call__(self, results_dir, config_dir, **kwargs):
+            return True, "wrote nothing"
+    ''')
+
+
+def _cfg(batches):
+    return SearchConfig(
+        strategy="random", search_space={"x": {"type": "float", "low": 0, "high": 1}},
+        extract={"plugin": "failure_rate"},
+        objectives=[{"name": "failure_rate", "direction": "maximize"}],
+        per_batch=2, budget=[{"batches": batches}], seed=1)
+
+
+class _Compose:
+    def compose(self, param_sets, output_dir):
+        name_by_id = {ps.id: f"c{ps.id}" for ps in param_sets}
+        return ({"execution": {"containers": {"scenario": {"image": "img"}}, "runs": 1},
+                 "configs": [{"name": n} for n in name_by_id.values()]}, name_by_id)
+
+
+class _Backend(ExecutionBackend):
+    """Runs that leave a verdict and the samples a step reads."""
+
+    def run_batch(self, campaign_data, *, campaign_root, batch_tag, runs, options):
+        for cfg in campaign_data["configs"]:
+            for run in range(runs):
+                run_dir = os.path.join(campaign_root, cfg["name"], str(run))
+                os.makedirs(run_dir, exist_ok=True)
+                with open(os.path.join(run_dir, "test.xml"), "w", encoding="utf-8") as fh:
+                    fh.write('<testsuite errors="0" failures="0" tests="1">'
+                             '<testcase name="t" time="1.0"/></testsuite>')
+                with open(os.path.join(run_dir, "samples.csv"), "w", encoding="utf-8") as fh:
+                    fh.write(f"v\n{run}\n{run + 0.5}\n")
+
+
+@pytest.fixture(name="searched")
+def _searched(tmp_path, monkeypatch):
+    """A search of three batches, and the rows its extractor was handed per configuration."""
+    (tmp_path / "steps.py").write_text(STEP)
+    cfg = _cfg(batches=3)
+    handed = {}
+    real = Evaluator.evaluate
+
+    def recording(self, config_dir, params, rows):
+        handed[config_dir.name] = {t: r.copy() for t, r in rows.items()}
+        return real(self, config_dir, params, rows)
+
+    monkeypatch.setattr(Evaluator, "evaluate", recording)
+    controller = CampaignController(
+        campaign_id="camp", results_dir=str(tmp_path), runs=2, backend=_Backend(),
+        options=RunOptions(), store=CampaignStore(tmp_path / "camp" / STORE_FILENAME),
+        campaign_config_dump={"version": 1}, vast_dir=str(tmp_path),
+        strategy=build_strategy(cfg), evaluator=Evaluator(cfg, str(tmp_path)),
+        compose=_Compose(), per_batch=cfg.per_batch,
+        stop_conditions=build_stop_conditions(cfg), postprocessing=["./steps.py:Speeds"])
+    controller.run()
+    return tmp_path / "camp", handed
+
+
+def test_each_batch_keeps_its_trace_under_its_own_place_and_none_in_the_runs(searched):
+    campaign, _handed = searched
+    trace = sorted(p.relative_to(campaign).as_posix() for p in (campaign / "_search").rglob("*"))
+    assert trace == ["_search/batch-0", "_search/batch-0/speeds.parquet",
+                     "_search/batch-1", "_search/batch-1/speeds.parquet",
+                     "_search/batch-2", "_search/batch-2/speeds.parquet"]
+    run_files = sorted(p.name for p in campaign.glob("c*/*/*") if p.is_file())
+    assert set(run_files) == {"samples.csv", "test.xml"}, "a step writes nothing into a run"
+    rows = pq.read_table(campaign / "_search" / "batch-1" / "speeds.parquet")
+    assert rows.column_names[:6] == ["campaign_id", "config_name", "run_id", "batch",
+                                     "batch_id", "step"]
+    assert set(rows.column("batch").to_pylist()) == {"batch-1"}
+    assert set(rows.column("step").to_pylist()) == {"./steps.py:Speeds"}
+
+
+def test_a_query_reads_the_trace_as_the_search_schema_and_the_tables_hold_none_of_it(searched):
+    campaign, _handed = searched
+    engine = Engine([Scope(str(campaign))], workers=1)
+    rows = engine.arrow("SELECT batch, count(*) AS n FROM search.speeds GROUP BY batch "
+                        "ORDER BY batch").to_pylist()
+    assert rows == [{"batch": f"batch-{i}", "n": 4} for i in range(3)]
+    catalog = engine.catalog()
+    assert catalog["search.speeds"]["kind"] == "record"
+    assert "speeds" not in catalog, "the trace is not one of the campaign's tables"
+    first = engine.arrow("SELECT min(config_name) AS c FROM search.speeds").column("c")[0]
+    one = Engine([Scope(str(campaign), first.as_py(), 0)], workers=1).arrow(
+        "SELECT config_name, run_id FROM search.speeds").to_pylist()
+    assert one == [{"config_name": first.as_py(), "run_id": 0}], "a scope narrows the trace"
+
+
+def test_the_extractor_scores_the_rows_the_trace_keeps(searched):
+    campaign, handed = searched
+    engine = Engine([Scope(str(campaign))], workers=1)
+    for config_name, rows in handed.items():
+        kept = engine.arrow(
+            f"SELECT run_id, top_speed FROM search.speeds WHERE config_name = '{config_name}' "
+            "ORDER BY run_id").to_pylist()
+        scored = rows["speeds"].sort_values("run_id")[["run_id", "top_speed"]]
+        assert scored.to_dict("records") == kept
+    assert len(handed) == 6
+
+
+def test_every_surface_that_hands_the_campaign_over_carries_the_trace(searched):
+    campaign, _handed = searched
+    member = "_search/batch-0/speeds.parquet"
+    for contents in campaign_archive.CONTENTS:
+        assert not campaign_archive.download_skip(str(campaign), contents)(member), contents
+    assert "_search" not in campaign_archive.DEFAULT_EXCLUDE
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        add_records(tar, campaign, "camp")
+    with tarfile.open(fileobj=io.BytesIO(buffer.getvalue())) as tar:
+        assert f"camp/{member}" in tar.getnames()
+
+
+def test_a_step_that_does_not_hand_its_rows_over_is_refused_for_a_search(tmp_path):
+    from robovast.common.config_validation import _postprocessing_problems
+
+    (tmp_path / "steps.py").write_text(STEP)
+    problems = _postprocessing_problems(["./steps.py:Files", "./steps.py:Speeds"],
+                                        str(tmp_path), "search.postprocessing",
+                                        rows_only=True)
+    assert len(problems) == 1
+    assert "./steps.py:Files" in str(problems[0]) and "derive" in str(problems[0])
+    assert _postprocessing_problems(["./steps.py:Files"], str(tmp_path),
+                                    "results_processing.postprocessing") == []

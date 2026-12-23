@@ -1500,8 +1500,9 @@ class CampaignController:
                     self.backend.run_batch(
                         campaign_data, campaign_root=self.campaign_root, batch_tag=tag,
                         runs=reps, options=self.options)
-                self._build_batch_tables(tag, sorted(set(name_by_id.values())))
-                self._run_postprocessing(tag)
+                runs = self._batch_runs(sorted(set(name_by_id.values())))
+                self._build_batch_tables(tag, runs)
+                derived = self._run_postprocessing(tag, batch_id, runs)
 
                 for ps in group:
                     if ps.id in recorded:
@@ -1524,7 +1525,8 @@ class CampaignController:
                     config_dir = Path(self.campaign_root) / config_name
                     result_dir = os.path.relpath(config_dir, self.campaign_root)
                     try:
-                        ev = self.evaluator.evaluate(config_dir, ps)
+                        ev = self.evaluator.evaluate(config_dir, ps,
+                                                     _rows_of(derived, config_name))
                     except NoSampleError as exc:
                         # The cell ran but produced nothing measurable -- every run lost to
                         # infrastructure (container bringup, a crash before recording started)
@@ -1597,7 +1599,13 @@ class CampaignController:
         self._empty_batch_reason = _empty_batch_reason(unrunnable)
         return evaluations
 
-    def _build_batch_tables(self, tag: str, config_names) -> None:
+    def _batch_runs(self, config_names) -> list:
+        """The ``config/run`` keys of the runs of the configurations a batch ran."""
+        from robovast_decode.build import find_runs
+        return [run.key for name in config_names
+                for run in find_runs(self.campaign_root, config_name=name)]
+
+    def _build_batch_tables(self, tag: str, runs) -> None:
         """Build the tables the search's steps read for the batch's runs, before they run.
 
         Where the runs ran -- the backend's ``table_builder``, Jobs on a cluster -- or by
@@ -1611,14 +1619,11 @@ class CampaignController:
         from robovast.common.config_plugins import ensure_plugins_importable
         from robovast.results_processing.campaign_tables import build_batch_tables
         from robovast.results_processing.postprocessing import tables_read
-        from robovast_decode.build import find_runs
         ensure_plugins_importable(self.vast_dir)
         tables, undeclared = tables_read(self.postprocessing, self.vast_dir)
         if undeclared:
             logger.info("Batch %s: %s do(es) not say which tables it reads, so every table "
                         "the batch's runs' records give is built", tag, ", ".join(undeclared))
-        runs = [run.key for name in config_names
-                for run in find_runs(self.campaign_root, config_name=name)]
         should_stop = stop_checker(self.state, scope=STOP_RUNS)
         build_batch_tables(
             self.campaign_root, runs, tables,
@@ -1628,43 +1633,41 @@ class CampaignController:
         if self.state is not None:
             self.state.raise_if_stopped(f"stopped during the table build of batch {tag}")
 
-    def _run_postprocessing(self, tag: str = "") -> None:
-        """Run search.postprocessing over the campaign root (no-op if none).
+    def _run_postprocessing(self, tag: str, batch_id: int, runs) -> dict:
+        """Run search.postprocessing over the batch's *runs*; ``{table: rows}`` it derived.
 
-        Runs before each batch is scored, in this process, with the same loader and runner as
-        ``results_processing.postprocessing`` -- so a plugin (entry-point name or local
-        ``./file.py:Class``) that writes per-run ``metrics.csv`` for the extractor runs here
-        exactly as it does at campaign end. The tables it says it reads are built for the
-        batch's runs before it runs (:meth:`_build_batch_tables`); its ``rosbags_*`` entries
-        are the decoder's configuration, recorded when the campaign's config was frozen.
-
-        *tag* names the batch in the log.
+        Each step hands its rows over (``derive``) and reads the batch's tables, built
+        before it (:meth:`_build_batch_tables`); what they handed is kept as the batch's
+        trace (:mod:`robovast.search.trace`) and is what the extractor scores. A step's
+        ``rosbags_*`` entries are the decoder's configuration, recorded when the campaign's
+        config was frozen. *tag* names the batch in the log and in the trace.
         """
         if not self.postprocessing:
-            return
+            return {}
         # Make the workspace's `plugins:` importable here: compose staged them into
         # <vast_dir>/.robovast_plugins/ but only led sys.path in its *subprocess*.
         from robovast.common.config_plugins import ensure_plugins_importable
         ensure_plugins_importable(self.vast_dir)
         # Imported lazily to avoid importing the results_processing stack unless a search
         # actually configures postprocessing.
-        from robovast.results_processing.postprocessing import run_postprocessing_commands
-        ok, _entries = run_postprocessing_commands(
-            self.postprocessing, results_dir=self.campaign_root,
-            config_dir=self.vast_dir, output=logger.info,
+        from robovast.results_processing.postprocessing import derive_batch
+        from robovast.search.trace import write_trace
+        ok, rows, steps = derive_batch(
+            self.postprocessing, self.campaign_root, self.vast_dir, runs,
+            output=logger.info,
             # The RUNS scope: this is part of a batch of the search, so the stop that ends
             # the runs ends it too.
             should_stop=stop_checker(self.state, scope=STOP_RUNS))
         if not ok:
-            logger.warning("Batch postprocessing%s failed; this batch's metrics will be "
-                           "missing and the extractor will say so", f" ({tag})" if tag else "")
+            logger.warning("Batch postprocessing (%s) failed; this batch's metrics will be "
+                           "missing and the extractor will say so", tag)
         # A batch whose scoring was cut is a batch cut mid-way: the same verdict as a run cut
         # mid-batch, and it keeps the loop from scoring a generation whose metrics were never
         # derived.
         if self.state is not None:
-            self.state.raise_if_stopped(
-                f"stopped during the postprocessing of batch {tag}" if tag else
-                "stopped during this batch's postprocessing")
+            self.state.raise_if_stopped(f"stopped during the postprocessing of batch {tag}")
+        write_trace(self.campaign_root, tag, batch_id, rows, steps)
+        return rows
 
 
 
@@ -1790,6 +1793,16 @@ def _finalize(backend: ExecutionBackend, campaign_root: str) -> None:
 #: under it. Folding either into ``failed`` would report an intervention or an
 #: infrastructure fault as evidence against the thing being measured.
 NOT_A_VERDICT = ("killed", "invalid")
+
+
+def _rows_of(derived: dict, config_name: str) -> dict:
+    """``{table: DataFrame}`` of *derived*'s rows for one configuration's runs: what the
+    extractor scores that configuration from."""
+    out = {}
+    for table, rows in derived.items():
+        frame = rows.to_pandas()
+        out[table] = frame[frame["config_name"] == config_name].reset_index(drop=True)
+    return out
 
 
 def _tally_outcomes(outcomes) -> tuple[int, int, int]:

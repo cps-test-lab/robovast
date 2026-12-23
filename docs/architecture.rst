@@ -824,9 +824,10 @@ The campaign directory is the database
 A campaign's **records** are its source of truth: each run's bags under ``<run>/rosbag2/``,
 ``test.xml``, ``behaviors.jsonl`` and the per-run CSV/JSONL files a scenario or a step
 writes; each job's ``logs/rosout_bag/`` (``/rosout`` and ``/clock``), ``system*.log`` and the
-monitor's ``resource_usage_<container>.csv`` / ``system_usage_<container>.csv``; and
-``campaign.db``, the store the controller writes as the campaign runs. There is no second
-database beside them. SQL is answered over the directory itself:
+monitor's ``resource_usage_<container>.csv`` / ``system_usage_<container>.csv``;
+``campaign.db``, the store the controller writes as the campaign runs; and a search's trace
+under ``_search/``, what each batch's steps handed over and its extractor scored. There is no
+second database beside them. SQL is answered over the directory itself:
 
 * **Tables are parquet files in** ``<campaign>/.cache/``, with a catalog beside them — per
   table and run, the files, their schema, and the reason when a run has none. The decoder distribution ``robovast-decode`` builds them from the records:
@@ -946,6 +947,11 @@ so it is lifted onto the ``campaign`` row. Applied to what a campaign writes:
      - Table — ``campaign.job``; "did the slow runs share a host?" is a join
    * - per-run CSV/JSONL files
      - Table — one per file stem, built for a run when a query names it
+   * - a search's trace, ``_search/<batch>/<table>.parquet``
+     - Table — ``search.<table>``, one view over every batch's file, each row naming its run,
+       its batch and the step that handed it over (:mod:`robovast.search.trace`); written
+       when a batch's steps have run, never into a run's directory, and carried as a record
+       by a download (raw or not), a share and an export
    * - ``_execution/execution.yaml``
      - Table — provenance columns on ``campaign.campaign`` (+ ``execution_json``)
    * - ``_transient/postprocessing.yaml``

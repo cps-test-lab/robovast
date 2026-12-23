@@ -4,23 +4,26 @@
 
 """Quadrotor metrics postprocessing plugin.
 
-Per *run*, derives behaviour metrics from the raw ``trajectory.csv`` the sim
-writes and stores them next to it as ``metrics.csv``. This is the single place
-the SUT-specific metric computation lives; it feeds both the analysis notebooks
-(``analysis_run.ipynb``) and the search (the extractor reads ``metrics.csv``).
+Per *run*, derives behaviour metrics from the raw ``trajectory.csv`` the sim writes and hands
+them over as the run's row of the ``metrics`` table. This is the single place the SUT-specific
+metric computation lives; it feeds both the analysis notebooks (``analysis_run.ipynb``, which
+read each run's ``metrics.csv`` written when the campaign ends) and the search (the extractor
+scores the batch's rows, kept as ``search.metrics``).
 
-Used as a local-file postprocessing plugin (``./search/metrics.py:QuadMetrics``)
-in either ``results_processing.postprocessing`` (batch) or ``search.postprocessing``
-(search). Run discovery is depth-agnostic (globs for ``trajectory.csv``), so it
-works whether pointed at the parent results dir or a single campaign root.
+Used as a local-file postprocessing plugin (``./search/metrics.py:QuadMetrics``) in either
+``results_processing.postprocessing`` (batch) or ``search.postprocessing`` (search).
 """
 
 import csv
 from pathlib import Path
-from typing import Tuple
+
+import pandas as pd
 
 from robovast.results_processing.postprocessing_plugins import \
     BasePostprocessingPlugin
+
+#: The columns of a run's row, in order.
+MEASURES = ("max_tilt", "drift_dist", "landing_speed", "control_effort")
 
 
 def _metrics_for_run(run_dir: Path, trajectory: str) -> dict | None:
@@ -47,27 +50,17 @@ def _metrics_for_run(run_dir: Path, trajectory: str) -> dict | None:
 
 
 class QuadMetrics(BasePostprocessingPlugin):
-    tables = ()  # reads each run's trajectory file, no table
+    """Hand over each run's ``metrics`` row from the trajectory the scenario wrote."""
 
-    def __call__(self, results_dir: str, config_dir: str,
-                 trajectory: str = "trajectory.csv", file: str = "metrics.csv",
-                 force: bool = False, **kwargs) -> Tuple[bool, str]:
-        written = skipped = 0
-        for traj in sorted(Path(results_dir).rglob(trajectory)):
-            out = traj.parent / file
-            # Incremental: skip runs already processed (output newer than input),
-            # so re-running over the whole campaign only writes new runs. ``force``
-            # reprocesses everything.
-            if not force and out.exists() and out.stat().st_mtime >= traj.stat().st_mtime:
-                skipped += 1
-                continue
-            metrics = _metrics_for_run(traj.parent, trajectory)
-            if metrics is None:
-                continue
-            with open(out, "w", newline="") as f:
-                w = csv.writer(f)
-                w.writerow(list(metrics.keys()))
-                w.writerow([metrics[k] for k in metrics])
-            written += 1
-        suffix = f" ({skipped} up-to-date)" if skipped else ""
-        return True, f"QuadMetrics wrote {file} for {written} run(s){suffix}"
+    tables = ()  # reads each run's trajectory file, no table
+    outputs = ("metrics",)
+
+    def derive(self, data, runs, config_dir: str, trajectory: str = "trajectory.csv") -> dict:
+        del data, config_dir  # every input is the run's own file
+        rows = []
+        for run in runs:
+            found = sorted(Path(run.path).rglob(trajectory))
+            metrics = _metrics_for_run(found[0].parent, trajectory) if found else None
+            if metrics is not None:
+                rows.append({"config_name": run.config_name, "run_id": run.run_id, **metrics})
+        return {"metrics": pd.DataFrame(rows, columns=["config_name", "run_id", *MEASURES])}

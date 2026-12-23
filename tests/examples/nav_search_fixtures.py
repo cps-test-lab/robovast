@@ -13,6 +13,7 @@ import csv
 import importlib.util
 import pathlib
 
+import pandas as pd
 import pytest
 import yaml
 
@@ -70,3 +71,32 @@ def write_run(config_dir: pathlib.Path, index: int, *, clearance, duration, to_g
                       collided=collided)
     write_verdict(run_dir, passed=passed)
     return run_dir
+
+
+def rows_of(config_dir: pathlib.Path, filename: str = "nav_metrics.csv",
+            table: str = "nav_metrics") -> dict:
+    """``{table: rows}`` as a batch's step hands them to the extractor, from the per-run files
+    *filename* the fixtures write: a row per run that has one, named by ``run_id``."""
+    frames = []
+    for path in sorted(config_dir.glob(f"*/{filename}")):
+        frame = pd.read_csv(path)
+        frame.insert(0, "run_id", int(path.parent.name))
+        frame.insert(0, "config_name", config_dir.name)
+        frames.append(frame)
+    if not frames:
+        return {}
+    return {table: pd.concat(frames, ignore_index=True)}
+
+
+def derive(plugin, campaign: pathlib.Path, params=None, config_dir=None) -> dict:
+    """``{table: DataFrame}`` *plugin* hands over for every run of *campaign*, called the way
+    a batch's postprocessing calls it."""
+    from robovast.results_processing.postprocessing import StepData, derive_step
+    from robovast_data import Scope
+    from robovast_decode.build import find_runs
+
+    runs = find_runs(str(campaign))
+    handed = derive_step(plugin, type(plugin).__name__, dict(params or {}),
+                         StepData([Scope(str(campaign))], {}), runs,
+                         str(config_dir or EXAMPLE), campaign.name)
+    return {table: rows.to_pandas() for table, rows in handed.items()}

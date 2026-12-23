@@ -6,27 +6,27 @@
 
 Both ``results_processing.postprocessing`` and ``search.postprocessing`` resolve
 a command name as either an entry-point name or a ``./path.py:Class`` local file
-reference, via the shared resolver/runner.
+reference, via the shared resolver.
 """
 
 import textwrap
 
 import pytest
 
-from robovast.results_processing.postprocessing import (resolve_postprocessing_plugin,
-                                                        run_postprocessing_commands)
+from robovast.results_processing.postprocessing import (derive_batch,
+                                                        resolve_postprocessing_plugin)
 
 PLUGIN_SRC = textwrap.dedent("""\
-    from pathlib import Path
+    import pandas as pd
     from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
 
     class MarkRuns(BasePostprocessingPlugin):
-        def __call__(self, results_dir, config_dir, tag="touched", **kwargs):
-            n = 0
-            for test in Path(results_dir).rglob("test.xml"):
-                (test.parent / "metrics.csv").write_text(tag + "\\n")
-                n += 1
-            return True, f"marked {n} run(s)"
+        tables = ()
+        outputs = ("marks",)
+
+        def derive(self, data, runs, config_dir, tag="touched"):
+            return {"marks": pd.DataFrame([{"config_name": r.config_name, "run_id": r.run_id,
+                                            "tag": tag} for r in runs])}
 """)
 
 
@@ -53,19 +53,21 @@ def test_resolve_unknown_raises(tmp_path):
         resolve_postprocessing_plugin("does_not_exist", str(tmp_path))
 
 
-def test_run_commands_with_file_ref(tmp_path):
+def test_a_batch_runs_file_ref_steps_and_hands_their_rows_over(tmp_path):
     _write_plugin(tmp_path)
     campaign = tmp_path / "campaign-x"
     for run in range(2):
         rd = campaign / "ca" / str(run)
         rd.mkdir(parents=True)
         (rd / "test.xml").write_text("<testsuite/>")
+    (campaign / "_transient").mkdir()
+    (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
 
-    ok, _ = run_postprocessing_commands(
+    ok, rows, steps = derive_batch(
         ["myplugin.py:MarkRuns", {"myplugin.py:MarkRuns": {"tag": "v2"}}],
-        results_dir=str(campaign), config_dir=str(tmp_path), output=lambda *_: None)
-    assert ok
-    # Both runs got a metrics.csv, last command's tag wins.
-    for run in range(2):
-        p = campaign / "ca" / str(run) / "metrics.csv"
-        assert p.exists() and p.read_text().strip() == "v2"
+        str(campaign), str(tmp_path), ["ca/0", "ca/1"], output=lambda *_: None)
+    assert ok and steps == {"marks": "myplugin.py:MarkRuns"}
+    # The last step's rows are the table's; nothing is written into the runs.
+    assert rows["marks"].column("tag").to_pylist() == ["v2", "v2"]
+    assert rows["marks"].column("campaign_id").to_pylist() == ["campaign-x"] * 2
+    assert not list(campaign.rglob("*.csv"))

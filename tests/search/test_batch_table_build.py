@@ -33,9 +33,10 @@ PLUGIN = textwrap.dedent('''\
 
     class Reads(BasePostprocessingPlugin):
         tables = ("metrics",)
+        outputs = ("read",)
 
-        def __call__(self, results_dir, config_dir, **kwargs):
-            return True, "read"
+        def derive(self, data, runs, config_dir):
+            return {"read": data.table("metrics")[["config_name", "run_id", "value"]]}
     ''')
 
 

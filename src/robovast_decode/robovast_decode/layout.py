@@ -53,6 +53,11 @@ INTERVENTIONS = os.path.join("_execution", "interventions.json")
 #: controller from the campaign's ``.vast``, so a copy of the campaign carries it.
 DECODER_CONFIG = os.path.join("_execution", "tables.yaml")
 
+#: What a search derived for each of its batches -- the rows its steps handed over and its
+#: extractor scored -- kept with the campaign's record, one parquet file per batch and table
+#: (``<batch>/<table>.parquet``), and read as the ``search`` schema of a query.
+SEARCH_TRACE = "_search"
+
 
 _JOB_LINKS: Dict[str, Tuple[tuple, dict, Mapping[str, Tuple[Tuple[str, int], ...]]]] = {}
 _JOB_LINKS_LOCK = threading.Lock()
@@ -185,6 +190,6 @@ def run_dirs(campaign_dir: str, config_name: Optional[str] = None):
     return out
 
 
-__all__ = ["DECODER_CONFIG", "INTERVENTIONS", "JOB_LINKS", "MAIN_CONTAINER", "STORE",
-           "decoder_config", "job_links", "read_store_once", "run_dirs", "runs_of_jobs",
+__all__ = ["DECODER_CONFIG", "INTERVENTIONS", "JOB_LINKS", "MAIN_CONTAINER", "SEARCH_TRACE",
+           "STORE", "decoder_config", "job_links", "read_store_once", "run_dirs", "runs_of_jobs",
            "store_version"]

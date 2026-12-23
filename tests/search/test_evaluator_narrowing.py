@@ -49,7 +49,7 @@ class _Stub:
     def __init__(self, objectives, measures):
         self._result = ExtractResult(objectives=objectives, measures=measures)
 
-    def extract(self, config_dir):  # noqa: ARG002 - the directory is irrelevant here
+    def extract(self, config_dir, rows):  # noqa: ARG002 - the inputs are irrelevant here
         return self._result
 
 
@@ -65,20 +65,20 @@ def test_objectives_hold_the_declared_names_and_nothing_else(tmp_path):
     With the diagnostics still in, it saw three values, concluded "multi-objective", and
     stored no objective at all for a search that has precisely one.
     """
-    got = _evaluator(NAV, NAV_REPORT).evaluate(tmp_path, ParamSet(id="p", values={}))
+    got = _evaluator(NAV, NAV_REPORT).evaluate(tmp_path, ParamSet(id="p", values={}), {})
     assert got.objectives == {"robustness": -0.09}
     assert len(got.objectives) == 1, "one declared objective means one entry"
 
 
 def test_the_extras_survive_as_measures_rather_than_being_dropped(tmp_path):
     """The extractor measured them; narrowing must not silently discard a measurement."""
-    got = _evaluator(NAV, NAV_REPORT).evaluate(tmp_path, ParamSet(id="p", values={}))
+    got = _evaluator(NAV, NAV_REPORT).evaluate(tmp_path, ParamSet(id="p", values={}), {})
     assert got.measures == {"failure_rate": 0.0, "time_to_goal": 24.5}
 
 
 def test_declared_measures_are_kept_alongside_the_extras(tmp_path):
     got = _evaluator(NAV, NAV_REPORT, measures={"coverage": 0.7}).evaluate(
-        tmp_path, ParamSet(id="p", values={}))
+        tmp_path, ParamSet(id="p", values={}), {})
     assert got.measures == {"coverage": 0.7, "failure_rate": 0.0, "time_to_goal": 24.5}
 
 
@@ -87,7 +87,7 @@ def test_objectives_follow_the_declared_order_not_the_extractor_s(tmp_path):
     two = [{"name": "clearance", "direction": "maximize"},
            {"name": "time", "direction": "minimize"}]
     got = _evaluator(two, {"time": 3.0, "clearance": 0.4, "noise": 1.0}).evaluate(
-        tmp_path, ParamSet(id="p", values={}))
+        tmp_path, ParamSet(id="p", values={}), {})
     assert list(got.objectives) == ["clearance", "time"]
     assert got.measures == {"noise": 1.0}
 
@@ -96,14 +96,14 @@ def test_a_name_that_is_both_a_measure_and_an_extra_is_a_defect(tmp_path):
     """Merging would have to pick a winner silently; the same refusal a missing objective gets."""
     ev = _evaluator(NAV, {"robustness": -0.09, "coverage": 0.2}, measures={"coverage": 0.9})
     with pytest.raises(ValueError, match="coverage"):
-        ev.evaluate(tmp_path, ParamSet(id="p", values={}))
+        ev.evaluate(tmp_path, ParamSet(id="p", values={}), {})
 
 
 def test_a_missing_declared_objective_still_raises(tmp_path):
     """Narrowing must not turn "the extractor never returned it" into a KeyError."""
     ev = _evaluator(NAV, {"failure_rate": 0.0})
     with pytest.raises(ValueError, match="robustness"):
-        ev.evaluate(tmp_path, ParamSet(id="p", values={}))
+        ev.evaluate(tmp_path, ParamSet(id="p", values={}), {})
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
@@ -111,7 +111,7 @@ def test_a_non_finite_objective_is_refused_naming_it(tmp_path, value):
     """Every comparison with a NaN is false, so no strategy can rank it."""
     with pytest.raises(ValueError, match="robustness"):
         _evaluator(NAV, {**NAV_REPORT, "robustness": value}).evaluate(
-            tmp_path, ParamSet(id="p", values={}))
+            tmp_path, ParamSet(id="p", values={}), {})
 
 
 @pytest.mark.parametrize("value", ["nan", "fast", None])
@@ -119,18 +119,18 @@ def test_a_non_numeric_objective_is_refused_naming_it(tmp_path, value):
     """A strategy's float() would read "nan" as NaN and fail on the others inside tell()."""
     with pytest.raises(ValueError, match="failure_rate.*robustness"):
         _evaluator(NAV, {**NAV_REPORT, "robustness": value}).evaluate(
-            tmp_path, ParamSet(id="p", values={}))
+            tmp_path, ParamSet(id="p", values={}), {})
 
 
 def test_a_numeric_string_objective_is_kept(tmp_path):
     """Extractors read CSVs; a finite value arriving as text is not an error."""
     got = _evaluator(NAV, {**NAV_REPORT, "robustness": "-0.09"}).evaluate(
-        tmp_path, ParamSet(id="p", values={}))
+        tmp_path, ParamSet(id="p", values={}), {})
     assert got.objectives == {"robustness": "-0.09"}
 
 
 def test_a_non_finite_diagnostic_beside_the_objective_is_kept(tmp_path):
     """Only an optimized value must be comparable; a diagnostic is kept as measured."""
     got = _evaluator(NAV, {**NAV_REPORT, "time_to_goal": float("nan")}).evaluate(
-        tmp_path, ParamSet(id="p", values={}))
+        tmp_path, ParamSet(id="p", values={}), {})
     assert got.objectives == {"robustness": -0.09}

@@ -101,7 +101,7 @@ def test_failure_rate_aggregates_runs(tmp_path):
         (d / "test.xml").write_text(
             f'<testsuite errors="0" failures="{failures}" tests="1">'
             f'<testcase name="t" time="1.0"/></testsuite>')
-    res = FailureRate().extract(config_dir)
+    res = FailureRate().extract(config_dir, {})
     assert res.objectives == {"failure_rate": 2 / 3}
     assert not res.measures
 
@@ -122,13 +122,13 @@ def test_failure_rate_refuses_to_score_a_cell_that_produced_nothing(tmp_path):
     from robovast.search.extractor import NoSampleError
 
     with pytest.raises(NoSampleError):
-        FailureRate().extract(tmp_path / "nope")
+        FailureRate().extract(tmp_path / "nope", {})
 
     # A directory that exists but holds no test.xml is the same case, not a different one.
     empty = tmp_path / "ran-but-recorded-nothing"
     (empty / "0").mkdir(parents=True)
     with pytest.raises(NoSampleError):
-        FailureRate().extract(empty)
+        FailureRate().extract(empty, {})
 
 
 # ---- load_ref ----

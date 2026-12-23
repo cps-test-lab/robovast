@@ -57,7 +57,7 @@ EXTRACTOR = textwrap.dedent('''\
     from robovast.search.extractor import Extractor, ExtractResult, completed_run_dirs
 
     class Margin(Extractor):
-        def extract(self, config_dir):
+        def extract(self, config_dir, rows):
             runs = completed_run_dirs(config_dir)
             cell = json.loads((runs[0] / "cell.json").read_text())
             margin = (cell["width"] - 4.0 - 2.0 * cell["speed"]

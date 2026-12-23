@@ -66,7 +66,7 @@ import pyarrow as pa
 from robovast_decode.authored import header, run_files
 from robovast_decode.build import (CAMPAIGN_TABLES, DERIVED_TABLES, RECORDING_TABLE, Run,
                                    available_tables, build, find_runs, settled)
-from robovast_decode.layout import decoder_config
+from robovast_decode.layout import SEARCH_TRACE, decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
@@ -83,6 +83,9 @@ DEFAULT_TIMEOUT_S = 120.0
 
 #: The record's tables, as a query names them.
 RECORD_SCHEMA = "campaign"
+
+#: A search's trace, as a query names it (``search.<table>``).
+TRACE_SCHEMA = "search"
 
 #: Up to this many runs to build, a build runs in this process: starting worker processes
 #: costs more than it saves.
@@ -512,6 +515,29 @@ class Engine:
             where = " OR ".join(s.predicate() for s in self.scopes)
             con.execute(f"CREATE VIEW run_view AS SELECT * FROM ({run_view}) WHERE {where}")
 
+    def _trace_files(self) -> Dict[str, List[str]]:
+        """``{table: [files]}`` of the scopes' campaigns' search traces, batch by batch."""
+        out: Dict[str, List[str]] = {}
+        for campaign_dir in sorted({s.campaign_dir for s in self.scopes}):
+            root = os.path.join(campaign_dir, SEARCH_TRACE)
+            for directory, dirs, names in os.walk(root):
+                dirs.sort()
+                for name in sorted(names):
+                    if name.endswith(".parquet"):
+                        out.setdefault(name[:-len(".parquet")], []).append(
+                            os.path.join(directory, name))
+        return out
+
+    def _define_trace(self, con, files: Dict[str, List[str]]) -> None:
+        """The search's trace as the ``search`` schema: a view per table over every batch's
+        file, narrowed to the scopes' runs."""
+        con.execute(f"CREATE SCHEMA {TRACE_SCHEMA}")
+        where = ("" if all(s.whole for s in self.scopes)
+                 else " WHERE " + " OR ".join(s.predicate() for s in self.scopes))
+        for table, paths in sorted(files.items()):
+            con.execute(f"CREATE VIEW {TRACE_SCHEMA}.{_ident(table)} AS SELECT * FROM "
+                        f"{_read_parquet(paths)}{where}")
+
     def _define_runs(self, con) -> None:
         parts = []
         for scope in self.scopes:
@@ -548,6 +574,8 @@ class Engine:
             # ``runs`` first: ``run_view`` reads its ``live`` column.
             self._define_runs(con)
             self._define_record(con)
+            trace = self._trace_files()
+            self._define_trace(con, trace)
             for name, rows in (tables or {}).items():
                 con.register(name, rows)
             relations = set(relations)
@@ -568,6 +596,9 @@ class Engine:
                     con.execute("CREATE VIEW pose_track_view AS " + pose_track)
             directories = [os.path.join(cache_root(d), TABLES_DIR) + os.sep
                            for d in sorted({s.campaign_dir for s in self.scopes})]
+            if trace:
+                directories += [os.path.join(d, SEARCH_TRACE) + os.sep
+                                for d in sorted({s.campaign_dir for s in self.scopes})]
             if writable:
                 directories.append(os.path.abspath(writable) + os.sep)
             allowed = ", ".join(_quote(d) for d in directories)
@@ -702,11 +733,13 @@ def _relations(con) -> List[Tuple[str, str]]:
     rows = con.execute(
         "SELECT schema_name, table_name, 'table' FROM duckdb_tables() WHERE NOT internal "
         "UNION ALL SELECT schema_name, view_name, 'view' FROM duckdb_views() "
-        "WHERE NOT internal AND schema_name IN ('main', 'campaign') ORDER BY 1, 2").fetchall()
+        "WHERE NOT internal AND schema_name IN ('main', 'campaign', 'search') "
+        "ORDER BY 1, 2").fetchall()
     out = []
     for schema, name, kind in rows:
         qualified = name if schema == "main" else f"{schema}.{name}"
-        out.append((qualified, "record" if schema == RECORD_SCHEMA else kind))
+        # The trace is kept with the record, and listed as it is.
+        out.append((qualified, "record" if schema in (RECORD_SCHEMA, TRACE_SCHEMA) else kind))
     return out
 
 

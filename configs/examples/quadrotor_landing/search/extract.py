@@ -5,12 +5,12 @@
 """Quadrotor search extract — selects the values the search optimizes.
 
 Referenced from the ``.vast`` as ``./search/extract.py:QuadExtract``. Reads the
-per-run ``metrics.csv`` produced by the ``QuadMetrics`` postprocessing plugin
-(``./search/metrics.py``) plus ``test.xml`` for pass/fail, and aggregates over a
+``metrics`` rows the ``QuadMetrics`` postprocessing plugin (``./search/metrics.py``)
+handed over for the batch, plus ``test.xml`` for pass/fail, and aggregates over a
 config's runs into the search **objective** (``failure_rate``) and **measures**
 (the behaviour axes the QD archive bins on). Metric *computation* lives in
 QuadMetrics; this just reads, aggregates, and names — so search and the analysis
-notebooks share one source of truth (``metrics.csv``).
+notebooks share one source of truth (the ``metrics`` table).
 
 **Nothing here is invented.** A cell that produced no result, or produced results
 this could not read, raises :class:`~robovast.search.extractor.NoSampleError`: the
@@ -34,11 +34,10 @@ a quantity where *higher is worse* — tilt, drift, landing speed, control effor
 so the pessimistic end is the maximum.
 
 Parameterizable from the ``.vast`` (``extract.params``):
-    metrics    per-run CSV filename to read (default ``metrics.csv``)
+    metrics    the table the batch's postprocessing step hands over (default ``metrics``)
     aggregate  ``worst`` (default), ``quantile`` or ``mean``
 """
 
-import csv
 import logging
 from pathlib import Path
 
@@ -55,20 +54,21 @@ logger = logging.getLogger(__name__)
 MEASURES = ("max_tilt", "drift_dist", "landing_speed", "control_effort")
 
 
-def _metrics_row(run_dir: Path, metrics_file: str) -> dict | None:
-    path = run_dir / metrics_file
-    if not path.exists():
+def _metrics_row(rows, run_dir: Path) -> dict | None:
+    """The run's metrics row as numbers, or ``None`` when it has none."""
+    if rows is None:
         return None
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    if not rows:
+    mine = rows[rows["run_id"] == int(run_dir.name)]
+    if mine.empty:
         return None
-    return {k: float(v) for k, v in rows[0].items()}
+    return {k: float(v) for k, v in mine.iloc[0].to_dict().items()
+            if k in MEASURES and v is not None}
 
 
 class QuadExtract(Extractor):
-    def extract(self, config_dir: Path) -> ExtractResult:
-        metrics_file = self.params.get("metrics", "metrics.csv")
+    def extract(self, config_dir: Path, rows) -> ExtractResult:
+        metrics_table = self.params.get("metrics", "metrics")
+        metrics = rows.get(metrics_table)
         how = self.params.get("aggregate", "worst")
         runs = completed_run_dirs(config_dir)
 
@@ -84,23 +84,23 @@ class QuadExtract(Extractor):
 
         failures = sum(1 for r in runs if not read_test_result(r)["success"])
 
-        per_run = [m for m in (_metrics_row(r, metrics_file) for r in runs) if m]
+        per_run = [m for m in (_metrics_row(metrics, r) for r in runs) if m]
         if not per_run:
             # Nor zeros. These are ARCHIVE COORDINATES, so (0, 0, 0, 0) is a real cell --
             # the calmest corner of the behaviour space -- and a configuration nothing
             # could be measured from would become an elite the search then chases.
             raise NoSampleError(
                 f"{config_dir}: {len(runs)} run(s) produced a verdict but no "
-                f"'{metrics_file}', so there is no behaviour to place in the archive. "
-                f"QuadMetrics writes one per run from 'trajectory.csv' -- check that the "
+                f"'{metrics_table}' row, so there is no behaviour to place in the archive. "
+                f"QuadMetrics derives one per run from 'trajectory.csv' -- check that the "
                 f"trajectory was recorded and that QuadMetrics ran for this batch.")
         if len(per_run) < len(runs):
             # `n_samples` counts completed runs, so it is larger than what this aggregated
             # over; that difference has to be visible rather than inferred.
             logger.warning(
-                "%s: %d of %d run(s) produced no '%s' and were left out of the "
+                "%s: %d of %d run(s) produced no '%s' row and were left out of the "
                 "aggregation; the cell is scored over the remaining %d.",
-                config_dir, len(runs) - len(per_run), len(runs), metrics_file,
+                config_dir, len(runs) - len(per_run), len(runs), metrics_table,
                 len(per_run))
 
         measures = {

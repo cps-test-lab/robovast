@@ -208,3 +208,38 @@ def test_the_campaign_end_builds_on_the_cluster_only_the_runs_still_missing_a_ta
         force=False)
     assert ok, message
     assert asked == [["cfg-b/1"]], "nothing is missing the second time"
+
+
+def test_a_step_that_hands_rows_over_leaves_each_run_its_table_at_the_campaigns_end(tmp_path):
+    """The rows become each run's own file -- the campaign's table of that name, a record
+    kept with the runs -- named as postprocessing's output, so a raw download leaves them."""
+    import textwrap
+
+    from robovast.execution import campaign_archive
+
+    root = _campaign_tree(tmp_path)
+    (root / "_config" / "steps.py").write_text(textwrap.dedent('''\
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Doubled(BasePostprocessingPlugin):
+            tables = ("nav_metrics",)
+            outputs = ("doubled",)
+
+            def derive(self, data, runs, config_dir):
+                rows = data.table("nav_metrics")[["config_name", "run_id", "duration_s"]]
+                rows = rows[rows["run_id"] == 1]
+                return {"doubled": rows.assign(twice=rows["duration_s"] * 2)}
+        '''))
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\n"
+        "results_processing:\n  postprocessing:\n  - ./steps.py:Doubled\n")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+
+    got = query_data_db(root, "SELECT config_name, run_id, twice FROM doubled ORDER BY 1")["rows"]
+    assert [(r["config_name"], r["run_id"], r["twice"]) for r in got] == [
+        ("cfg-a", 1, 22), ("cfg-b", 1, 22)]
+    assert not (root / "cfg-a" / "0" / "doubled.csv").exists(), "a run with no row has none"
+    skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
+    assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")

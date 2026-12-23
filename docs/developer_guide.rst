@@ -1183,11 +1183,21 @@ relative to the directory holding the campaign), ``plugin`` and optional ``param
 written to ``_transient/postprocessing.yaml``, the campaign's provenance record, and into the
 campaign-level ``postprocessing_steps`` table beside one row per decoded table.
 
-**What a step reads and writes.** A step reads tables through ``robovast-data``, which builds
-what it names, and writes its result as a file in a run directory: a run's ``*.csv`` or
-``*.jsonl`` *is* a table, named after the file's stem, with no registration
-(:mod:`robovast_decode.authored`). ``robovast_nav``'s ``nav2_bt_tree`` is the reference: it
-reads ``nav2_behavior_tree`` and writes each run's ``nav2_behaviors.csv``.
+**What a step reads and hands over.** A step that measures names the tables it produces
+(``outputs``) and returns their rows from
+:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.derive`,
+a row per run naming it in ``config_name`` and ``run_id``. It is handed ``data`` -- the runs'
+tables through ``robovast-data``, with what an earlier step of the same pass handed over
+under its table's name, and ``data.of_run(run)`` for one run -- the runs (each with
+``config_name``, ``run_id`` and ``path``) and the ``.vast``'s directory, and reads nothing
+else and writes nothing. The driver keeps the rows: a search's batch as its trace, the
+campaign's end as each run's ``<table>.csv``, which *is* that run's table (a run's ``*.csv``
+or ``*.jsonl`` is a table named after the file's stem, :mod:`robovast_decode.authored`), and is
+recorded as postprocessing's output. A search's ``postprocessing:`` takes only such steps;
+``vast config validate`` refuses another. ``robovast_nav``'s ``nav2_bt_tree`` is the
+reference: it reads ``nav2_behavior_tree`` and hands over ``nav2_behaviors``. A step that
+does other work -- calling an external tool, archiving -- implements ``__call__`` and runs at
+the campaign's end.
 
 **Say which tables a step reads.** The class attribute ``tables`` names them -- or
 :meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`
@@ -1195,39 +1205,29 @@ when they depend on the entry's parameters. A search builds them for each batch'
 its ``search.postprocessing`` steps run, where the runs ran (Jobs on a cluster) or in worker
 processes, so a step reads tables already built and what it costs per run does not grow with
 the campaign. A step that leaves ``tables`` at ``None`` has every table the batch's runs'
-records give built for it, and the batch's log names it. A table an earlier step writes as a
-run's file is read as that file, built when it is read.
+records give built for it, and the batch's log names it.
 
 **Creating a Postprocessing Plugin:**
 
 .. code-block:: python
 
-    import os
-    from typing import Tuple
-
     from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
-    from robovast_data import Campaign
 
 
     class GoalDistance(BasePostprocessingPlugin):
-        """Write each run's final distance to the goal as ``goal_distance.csv``."""
+        """Hand over each run's final position as its ``goal_distance`` row."""
 
-        def __call__(self, results_dir: str, config_dir: str,
-                     frame: str = "base_link", **kwargs) -> Tuple[bool, str]:
-            poses = Campaign(results_dir).table(
-                "poses", columns=["config_name", "run_id", "timestamp", "frame",
-                                  "position.x", "position.y"])
-            poses = poses[poses["frame"] == frame]
-            written = 0
-            for (config_name, run_id), track in poses.groupby(["config_name", "run_id"]):
-                last = track.sort_values("timestamp").iloc[-1]
-                out = os.path.join(results_dir, str(config_name), str(int(run_id)),
-                                   "goal_distance.csv")
-                with open(out, "w", encoding="utf-8") as f:
-                    f.write("x,y\n")
-                    f.write(f"{last['position.x']},{last['position.y']}\n")
-                written += 1
-            return True, f"wrote goal_distance.csv for {written} run(s)"
+        tables = ("poses",)
+        outputs = ("goal_distance",)
+
+        def derive(self, data, runs, config_dir: str, frame: str = "base_link") -> dict:
+            poses = data.table("poses", columns=["config_name", "run_id", "timestamp",
+                                                 "frame", "position.x", "position.y"])
+            poses = poses[poses["frame"] == frame].sort_values("timestamp")
+            last = poses.groupby(["config_name", "run_id"], as_index=False).last()
+            return {"goal_distance": last.rename(columns={"position.x": "x",
+                                                          "position.y": "y"})[
+                ["config_name", "run_id", "x", "y"]]}
 
 **Register in pyproject.toml:**
 
@@ -1613,8 +1613,9 @@ packaging, using ``strategy: ./search/my_strategy.py:MyStrategy`` (the same
 Add Extractor Plugin
 ^^^^^^^^^^^^^^^^^^^^^
 
-The *extractor* is the single, SUT-specific scoring step: it reads a parameter
-set's per-config result directory and returns named **objectives** (optimized)
+The *extractor* is the single, SUT-specific scoring step: it reads the rows the batch's
+``search.postprocessing`` steps handed over for a parameter set's runs, beside its per-config
+result directory, and returns named **objectives** (optimized)
 and **measures** (quality-diversity behavior axes; ignored by non-QD strategies).
 This is the one place system-under-test logic lives.
 
@@ -1631,13 +1632,16 @@ responsibility:
 
    class MyExtract(Extractor):
        # __init__(self, **params) is inherited; params land on self.params
+       requires_tables = ("metrics",)                   # no row for any run: NoSampleError
 
-       def extract(self, config_dir: Path) -> ExtractResult:
+       def extract(self, config_dir: Path, rows) -> ExtractResult:
            runs = completed_run_dirs(config_dir)        # helper: finished runs
+           metrics = rows["metrics"]                    # a row per run, named by run_id
+           worst = metrics["max_tilt"].max()
            failures = sum(1 for r in runs if _failed(r))
            return ExtractResult(
                objectives={"failure_rate": failures / max(len(runs), 1)},
-               measures={},                              # {} when unused
+               measures={"max_tilt": worst},            # {} when unused
            )
 
 ``objectives`` and ``measures`` are named dicts, so single- and multi-objective
@@ -1654,13 +1658,14 @@ or load from a local file with ``extract.plugin: ./search/extract.py:MyExtract``
    [tool.poetry.plugins."robovast.extractors"]
    my_extract = "your_package.extractors:MyExtract"
 
-The extractor **reads** what a postprocessing plugin produced (e.g. per-run
-``metrics.csv``) — it does not compute raw metrics itself. Pair it with a
-postprocessing plugin (below) that writes ``metrics.csv`` from raw artifacts:
-list that plugin in ``search.postprocessing`` (run before extract) and/or in
-``results_processing.postprocessing`` (analysis), so search and the analysis
-notebooks read the same metrics. Postprocessing plugins load identically in both
-lists — by entry-point name or a local ``./path.py:Class`` file reference.
+The extractor **reads** what a postprocessing step handed over (e.g. the ``metrics`` rows)
+— it does not compute raw metrics itself. Pair it with a step (below) that hands those rows
+over from raw artifacts: list it in ``search.postprocessing`` (run before extract) and/or in
+``results_processing.postprocessing`` (analysis), so search and the analysis notebooks read
+the same metrics. What a batch's steps handed over is kept as the search's trace
+(``_search/``, read as ``search.<table>``); at the campaign's end the same step leaves each
+run its own ``<table>.csv``. Postprocessing plugins load identically in both lists — by
+entry-point name or a local ``./path.py:Class`` file reference.
 
 
 .. _campaign-store:
@@ -2739,8 +2744,8 @@ splits across the two extension seams the same way costmap's does: the decoder's
 is fixed by :mod:`robovast_decode.registry`, not a plugin group) builds the raw
 ``nav2_behavior_tree`` transitions table from the recording, and ``robovast_nav``'s
 ``nav2_bt_tree`` postprocessing plugin (a ``robovast.postprocessing_commands`` entry point)
-reads that table, reconstructs structure from the BT **XML** nav2 ran and writes each run's
-``nav2_behaviors.csv`` — the ``nav2_behaviors`` table.
+reads that table, reconstructs structure from the BT **XML** nav2 ran and hands over the
+``nav2_behaviors`` rows — each run's ``nav2_behaviors.csv`` when the campaign ends.
 
 That table uses the **same schema as scenario_execution's** ``behaviors`` table, and that is the
 whole point: the built-in ``scenario_tree`` panel renders *any* tree expressible in it. So
