@@ -858,8 +858,9 @@ database beside them. SQL is answered over the directory itself:
   final run files merged, rows unchanged and in run order, and each compacted run's entry kept,
   naming no file of its own. A compacted run written again has its own file, and a view reads
   that run from there and every other from the compacted file; the next compaction folds it back in.
-  Compaction commits a segment per table and then drops the segments nothing is read from
-  any more, so a finished campaign's catalog is a few segments.
+  Compaction commits each table's file in a small campaign-wide segment and every run's
+  entries in a segment of the run's own, then drops the segments nothing is read from any
+  more, so reading or building one run costs that run's entries after compaction too.
 * **Queries run in-process on DuckDB** (:mod:`robovast_data.engine`), over views defined
   per query from the catalog, never from a directory listing of tables — so a table being
   rewritten is seen whole or not at all.

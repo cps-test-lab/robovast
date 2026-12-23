@@ -9,18 +9,23 @@ read the catalog before. Its cost must be the run's, not the campaign's.
 
 from pathlib import Path
 
+import pytest
+
 from robovast_data import Engine, Scope
 from robovast_decode.build import build
+from robovast_decode.compact import compact
 from tests.robovast_data.conftest import write_store
 from tests.robovast_decode.test_catalog_cost import (FLOOR, LARGE, SLACK, SMALL, catalog_bytes,
                                                      forget_what_was_read, make_runs)
 
 
-def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch) -> dict:
+def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch, compacted: bool) -> dict:
     campaign = tmp_path / f"camp-{built}"
     make_runs(campaign, range(100, 100 + built))
     write_store(campaign, {"cfg": {"runs": {i: "passed" for i in range(100, 100 + built)}}})
     build(str(campaign), tables=["metrics"])
+    if compacted:
+        compact(str(campaign))
     forget_what_was_read()
     with monkeypatch.context() as patch:
         tally = catalog_bytes(patch, str(campaign / ".cache"))
@@ -30,10 +35,12 @@ def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch) -> dict:
     return tally
 
 
+@pytest.mark.parametrize("compacted", [False, True], ids=["built", "compacted"])
 def test_reading_one_run_costs_the_same_catalog_bytes_in_a_larger_campaign(tmp_path,
-                                                                            monkeypatch):
-    small = cost_of_reading_one_run(tmp_path, SMALL, monkeypatch)
-    large = cost_of_reading_one_run(tmp_path, LARGE, monkeypatch)
+                                                                            monkeypatch,
+                                                                            compacted):
+    small = cost_of_reading_one_run(tmp_path, SMALL, monkeypatch, compacted)
+    large = cost_of_reading_one_run(tmp_path, LARGE, monkeypatch, compacted)
     assert small["written"] == large["written"] == 0, "reading a built run wrote the catalog"
     assert large["read"] <= small["read"] * SLACK + FLOOR, (
         f"reading one run read {large['read']} catalog bytes in a campaign of {LARGE} runs "

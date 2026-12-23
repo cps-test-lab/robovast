@@ -2952,8 +2952,8 @@ under ``.cache/runs/``, and stores each schema once under ``.cache/schemas/``; a
 keeps its run's entries in ``.cache/live/``. Files are written first and the segment is renamed
 into place after them, so a reader that arrives mid-rebuild sees the old set or the new one,
 never a mixture, and no segment that exists is written again: a run's build and a read of one
-run cost what that run's entries cost, whatever the campaign holds
-(``tests/robovast_decode/test_catalog_cost.py``). A table already built for a run from the same source bytes by the same decoder
+run cost what that run's entries cost, whatever the campaign holds, before compaction and after
+it (``tests/robovast_decode/test_catalog_cost.py``). A table already built for a run from the same source bytes by the same decoder
 version is left alone; a run that has grown since, a table not yet asked for, or anything another
 decoder version wrote is built again. A recording's source bytes include its definitions
 sidecar, and a query checks a final entry that carries a reason, and the recording report,

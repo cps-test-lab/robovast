@@ -18,7 +18,7 @@
 
 What a reader may rely on -- table names, column names and types, the views -- is the
 **data contract**, numbered by :data:`DATA_CONTRACT`. Where and how the tables are stored
-(``.cache/``, its manifest, the parquet layout) is private to this package and changes
+(``.cache/``, its catalog, the parquet layout) is private to this package and changes
 without notice; the contract number moves only when a name or a type a reader addresses
 does, and the changelog names the tables.
 """
