@@ -245,10 +245,18 @@ def remove_files(campaign_dir: str, rel_paths: Iterable[str]) -> None:
 
 # -- the catalog -----------------------------------------------------------------------------
 
-def _new_seq() -> str:
+def _new_seq(above: Iterable[str] = ()) -> str:
     """A segment's name: when it was committed, then enough randomness that two committers
-    never share one. Names sort in commit order."""
-    return f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
+    never share one. Names sort in commit order.
+
+    It sorts above every name in *above* -- the segments that already hold what it is about
+    to supersede -- whatever the clock says: a clock stepped back, or a host behind the one
+    that wrote the earlier segment, still orders a rebuild above the entry it replaces.
+    """
+    stamp = time.time_ns()
+    for seq in above:
+        stamp = max(stamp, int(seq.split("-", 1)[0]) + 1)
+    return f"{stamp:020d}-{uuid.uuid4().hex[:8]}"
 
 
 def _seq_time(seq: str) -> float:
@@ -342,7 +350,9 @@ def retire_earlier_cache(campaign_dir: str) -> None:
     legacy = os.path.join(root, LEGACY_MANIFEST)
     if not os.path.exists(legacy):
         return
-    with manifest_lock(campaign_dir):
+    # A lock of its own, not the catalog's: a caller holding manifest_lock reads, and reading
+    # retires an earlier cache.
+    with _flocked(os.path.join(root, ".retire.lock")):
         if not os.path.exists(legacy):
             return
         _LOG.warning("%s: the table cache an earlier decoder wrote was removed; its tables are "
@@ -423,13 +433,34 @@ def _live_keys(root: str) -> List[str]:
     return keys
 
 
+#: How often a reader lists the catalog again when a segment it listed is gone.
+_RELISTS = 20
+
+
+class _Relist(Exception):
+    """A segment listed a moment ago is gone: compaction dropped it after committing what
+    replaces it, so a new listing finds that."""
+
+
 def _assemble(root: str, keys: Optional[Iterable[str]]) -> Tuple[dict, dict]:
     """The catalog under *root* as one manifest, and which segment each entry came from.
 
     *keys* ``None`` is every run; else only those runs' entries, with every campaign-wide
     entry. For one table and run the newest segment wins, and a live run's own entry wins
-    over a segment committed before the session's last write.
+    over a segment committed before the session's last write. A listed segment that is gone
+    by the time it is read is never skipped: the catalog is listed again.
     """
+    keys = None if keys is None else list(keys)
+    for _attempt in range(_RELISTS):
+        try:
+            return _assemble_once(root, keys)
+        except _Relist:
+            continue
+    raise RuntimeError(f"the table catalog under {root} kept changing while it was read; "
+                       "read it again")
+
+
+def _assemble_once(root: str, keys: Optional[List[str]]) -> Tuple[dict, dict]:
     if keys is None:
         seqs = _listing(os.path.join(root, SEGMENTS_DIR))
         wanted = None
@@ -446,7 +477,7 @@ def _assemble(root: str, keys: Optional[Iterable[str]]) -> Tuple[dict, dict]:
     for seq in seqs:
         segment = _segment(root, seq)
         if segment is None:
-            continue
+            raise _Relist(seq)
         for table, entry in segment.get("tables", {}).items():
             for key, run in entry.get("runs", {}).items():
                 if wanted is None or key in wanted:
@@ -503,6 +534,32 @@ def read_manifest(campaign_dir: str, keys: Optional[Iterable[str]] = None) -> di
     return view
 
 
+def read_manifest_with_origin(campaign_dir: str) -> Tuple[dict, Dict[tuple, str]]:
+    """The whole catalog (:func:`read_manifest`) and the segment each entry came from:
+    ``{(table, run key): segment}``, ``(table, None)`` for a campaign-wide entry."""
+    retire_earlier_cache(campaign_dir)
+    return _assemble(cache_root(campaign_dir), None)
+
+
+def entries_after(campaign_dir: str, table: str, since: Dict[str, str],
+                  skip: str) -> Dict[str, Tuple[str, dict]]:
+    """``{run key: (segment, entry)}`` of the newest entry of *table* each run of *since*
+    (``{run key: segment its entry came from}``) got in a segment committed after that one,
+    other than *skip*: what a build committed meanwhile."""
+    root = cache_root(campaign_dir)
+    out: Dict[str, Tuple[str, dict]] = {}
+    for key, then in since.items():
+        for seq in reversed(_listing(_run_marks(root, key))):
+            if seq == skip or seq <= then:
+                continue
+            entry = ((_segment(root, seq) or {}).get("tables", {}).get(table, {})
+                     .get("runs", {}).get(key))
+            if entry is not None:
+                out[key] = (seq, entry)
+                break
+    return out
+
+
 def read_cache(root: str) -> dict:
     """The catalog of a cache directory other than a campaign's own -- a part's delivery."""
     return _assemble(root, None)[0]
@@ -536,6 +593,11 @@ def commit_segment(campaign_dir: str, fragment: dict) -> Optional[str]:
         return None
     retire_earlier_cache(campaign_dir)
     root = cache_root(campaign_dir)
+    keys = sorted({key for entry in tables.values() for key in entry.get("runs", {})})
+    campaign_wide = any("campaign" in entry for entry in tables.values())
+    above = [seq for key in keys for seq in _listing(_run_marks(root, key))]
+    if campaign_wide:
+        above += _listing(os.path.join(root, CAMPAIGN_MARKS_DIR))
     schemas = fragment.get("schemas", {})
     used = set()
     for entry in tables.values():
@@ -549,13 +611,12 @@ def commit_segment(campaign_dir: str, fragment: dict) -> Optional[str]:
             if schema_id not in schemas:
                 raise KeyError(f"a segment names schema {schema_id} and does not carry it")
             _write_json(path, {"fields": schemas[schema_id]})
-    seq = _new_seq()
+    seq = _new_seq(above)
     _write_json(os.path.join(root, SEGMENTS_DIR, seq + ".json"),
                 {"version": CATALOG_VERSION, "tables": tables})
-    keys = sorted({key for entry in tables.values() for key in entry.get("runs", {})})
     for key in keys:
         _touch(os.path.join(_run_marks(root, key), seq))
-    if any("campaign" in entry for entry in tables.values()):
+    if campaign_wide:
         _touch(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
     for key in keys:
         _retire_abandoned(campaign_dir, key, [t for t, e in tables.items()
@@ -973,8 +1034,8 @@ __all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION",
            "CONTEXT_COLUMNS", "LIVE_DIR", "LIVE_STALE_S", "FileCatalog", "RunCatalog",
            "SCHEMAS_DIR", "SEGMENTS_DIR", "TableBuffer", "cache_root", "campaign_table_path",
            "changed_entries", "clear_catalog", "commit_segment", "committed_since",
-           "compacted_runs", "drop_superseded", "fixed", "leading_then_sorted", "live_owned",
+           "compacted_runs", "drop_superseded", "entries_after", "fixed", "leading_then_sorted", "live_owned",
            "live_update", "manifest_lock", "merge_fragments", "read_cache", "read_live",
            "read_manifest", "record_campaign_table", "record_run_absent", "record_run_table",
-           "remove_files", "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path",
+           "read_manifest_with_origin", "remove_files", "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path",
            "run_table_path", "schema_of", "write_table", "written_here"]

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from robovast_decode import tables as tables_module
 from robovast_decode.build import build
 
 #: Runs already built in the smaller and the larger campaign. Ids are of one length in both,
@@ -100,11 +101,23 @@ def make_runs(campaign: Path, ids) -> None:
     (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
 
 
+def forget_what_was_read() -> None:
+    """Be a process that has not read the campaign's catalog yet: what a process keeps of a
+    catalog it read is not what a fresh build or a fresh reader pays."""
+    from robovast_data import engine as engine_module
+    for module in (engine_module, tables_module):
+        for name in ("_MANIFESTS", "_SEGMENTS", "_SCHEMAS", "_VIEWS"):
+            held = getattr(module, name, None)
+            if held is not None:
+                held.clear()
+
+
 def cost_of_one_new_run(tmp_path: Path, built: int, monkeypatch) -> dict:
     campaign = tmp_path / f"camp-{built}"
     make_runs(campaign, range(100, 100 + built))
     build(str(campaign), tables=["metrics"])
     make_runs(campaign, [999])
+    forget_what_was_read()
     with monkeypatch.context() as patch:
         tally = catalog_bytes(patch, str(campaign / ".cache"))
         build(str(campaign), tables=["metrics"], runs=["cfg/999"])
