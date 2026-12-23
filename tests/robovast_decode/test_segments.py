@@ -4,6 +4,7 @@
 
 import logging
 import multiprocessing
+import shutil
 import os
 from pathlib import Path
 
@@ -116,3 +117,128 @@ def test_a_cache_an_earlier_decoder_wrote_is_removed_by_name_and_rebuilt(tmp_pat
     report = build(str(campaign), tables=["metrics"])
     assert report.built["metrics"] == ["cfg/10"]
     assert os.path.isfile(root / "tables" / "metrics" / "cfg" / "10.parquet")
+
+
+def test_a_merge_into_an_earlier_cache_keeps_what_it_merged(tmp_path):
+    """Retiring an earlier cache removes its tables: a merge does it before it moves the
+    parts' files in, never after."""
+    from robovast_decode.compact import merge
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10, 11])
+    build(str(part_runs), tables=["metrics"])          # run files, as a part not compacted
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    (root / LEGACY_MANIFEST).write_text('{"version": 1, "tables": {}}')
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    merge(str(campaign), ["parts/0/p0"])
+    runs = read_manifest(str(campaign))["tables"]["metrics"]["runs"]
+    assert sorted(runs) == ["cfg/10", "cfg/11"]
+    for entry in runs.values():
+        for rel in entry["files"]:
+            assert (root / rel).is_file(), f"{rel} was removed after it was merged"
+
+
+def test_a_reader_racing_compaction_lists_again_rather_than_lose_a_run(tmp_path, monkeypatch):
+    """A run's marks can name a segment compaction drops a moment later. The reader lists
+    again -- compaction committed what replaces it first -- and never answers without it."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = tables._segment
+    raced = []
+
+    def segment(root, seq):
+        if not raced:
+            raced.append(seq)
+            compact(str(campaign))           # drops the segment about to be read
+            tables._SEGMENTS.clear()
+        return real(root, seq)
+
+    tables._SEGMENTS.clear()
+    monkeypatch.setattr(tables, "_segment", segment)
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]
+    assert raced and entry["cfg/10"]["compacted"]
+
+
+def test_a_rebuild_wins_over_what_it_replaced_with_the_clock_stepped_back(tmp_path,
+                                                                          monkeypatch):
+    """A segment is ordered above the run's segments, whatever the clock says."""
+    import time as time_module
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    behind = time_module.time_ns() - 3600 * 10**9      # an hour behind the first build
+    monkeypatch.setattr("robovast_decode.tables.time.time_ns", lambda: behind)
+    (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,1.0\n10,2.0\n")
+    build(str(campaign), tables=["metrics"])
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2
+
+
+def test_a_build_that_commits_while_its_table_is_compacted_is_not_lost(tmp_path, monkeypatch):
+    """A build takes no lock of the catalog's. One that commits while compaction writes its
+    file is still read afterwards, and its file is kept."""
+    from robovast_decode import compact as compact_module
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11, 12])
+    build(str(campaign), tables=["metrics"])
+    real = compact_module._compact_table
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        (campaign / "cfg" / "11" / "metrics.csv").write_text("run,value\n11,7.0\n11,8.0\n")
+        build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    compact(str(campaign))
+    rows = read_manifest(str(campaign), keys=["cfg/11"])["tables"]["metrics"]["runs"]["cfg/11"]
+    assert rows["rows"] == 2 and rows["files"]
+    assert (Path(cache_root(str(campaign))) / rows["files"][0]).is_file()
+
+
+def test_a_build_that_commits_between_the_check_and_the_commit_is_committed_again(
+        tmp_path, monkeypatch):
+    from robovast_decode import compact as compact_module
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = compact_module._still_as_planned
+
+    def then_a_build(manifest, origin, plan):
+        ok = real(manifest, origin, plan)
+        (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,5.0\n10,6.0\n")
+        build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+        return ok
+
+    monkeypatch.setattr(compact_module, "_still_as_planned", then_a_build)
+    report = compact(str(campaign))
+    assert report.compacted == {"metrics": 2}
+    rows = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert rows["rows"] == 2 and not rows.get("compacted")
+    assert (Path(cache_root(str(campaign))) / rows["files"][0]).is_file()
+
+
+def test_a_part_adopted_into_an_earlier_cache_is_kept(tmp_path):
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    (root / LEGACY_MANIFEST).write_text('{"version": 1, "tables": {}}')
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"]) == ["cfg/10"]
+    entry = read_manifest(str(campaign))["tables"]["metrics"]["runs"]["cfg/10"]
+    assert all((root / rel).is_file() for rel in entry["files"])

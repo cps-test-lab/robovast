@@ -20,8 +20,9 @@ A table is built one file per run, which is what lets a query build only the run
 and a live run append as it records. Once a campaign's runs are final that layout only costs:
 thousands of small files, each carrying its own footer and its own copy of the columns that
 name the run, and a query that opens every one of them. **Compacting** merges a table's final run
-files into one file, and its run entries stay in the manifest, marked ``compacted``, still saying
-what each run's rows were built from.
+files into one file, committed to the catalog as a segment of its own with every run entry it
+holds marked ``compacted``, still saying what each run's rows were built from; the segments it
+supersedes are dropped once nothing is read from them.
 
 **Nothing is lost and nothing is re-decoded.** The file holds exactly the rows the run files
 held, in their order, run after run; the columns are the union of the runs' columns, context
@@ -38,14 +39,17 @@ dictionary, plain or byte-stream-split encoding, whichever a trial write of a sa
 makes smallest: byte-stream-split wins for most sensor values and loses for values that
 repeat.
 
-**A compacted run can still be built again.** Its entry is then written anew, with its own file,
-and a reader takes that run's rows from there; the next compaction folds it back in. Only entries a
+**A compacted run can still be built again.** Its entry is then committed anew, with its own file,
+and a reader takes that run's rows from there; the next compaction folds it back in. A build
+takes no lock of the catalog's, so one can commit a run while it is compacted: a run whose
+entry changed before the compaction commits leaves the table as it is, and one committed after
+the check is committed again above the compaction, its file kept. Only entries a
 reader may take as they are -- written by this decoder under this contract, final, with no
 reason -- are compacted, so a run still recording keeps its own files.
 
-**A reader never sees a row twice.** Every compaction writes a file of a new name, the manifest then
+**A reader never sees a row twice.** Every compaction writes a file of a new name, a segment then
 names it in place of the run files it replaces, and those files are removed only after the
-manifest is on disk; a query that read the manifest before reads the run files it named.
+segment is on disk; a query that read the catalog before reads the run files it named.
 """
 
 from __future__ import annotations
@@ -63,8 +67,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .tables import (CONTEXT_COLUMNS, TABLES_DIR, _incoming, cache_root, commit_segment,
-                     compacted_runs, drop_superseded, manifest_lock, merge_fragments, read_cache,
-                     read_manifest, record_campaign_table, remove_files, written_here)
+                     compacted_runs, drop_superseded, entries_after, manifest_lock,
+                     merge_fragments, read_cache, read_manifest, read_manifest_with_origin,
+                     record_campaign_table, remove_files, retire_earlier_cache, written_here)
 
 #: zstd level of a compacted file. A compaction is written once and read many times; past this level
 #: the files shrink by little and the writing takes several times as long.
@@ -104,6 +109,8 @@ class _Plan:
     carried: List[str]
     #: ``{run key: its files}`` of the runs compacted now.
     runs: Dict[str, List[str]]
+    #: ``{run key: the segment its entry came from}`` when it was planned.
+    origins: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -123,7 +130,8 @@ def compacted_path(table: str) -> str:
     return os.path.join(TABLES_DIR, table, f"_compacted-{uuid.uuid4().hex[:12]}.parquet")
 
 
-def _plans(manifest: dict, tables: Optional[Iterable[str]]) -> List[_Plan]:
+def _plans(manifest: dict, origin: Dict[tuple, str],
+           tables: Optional[Iterable[str]]) -> List[_Plan]:
     wanted = set(tables) if tables is not None else None
     plans = []
     for table, entry in sorted(manifest.get("tables", {}).items()):
@@ -139,7 +147,8 @@ def _plans(manifest: dict, tables: Optional[Iterable[str]]) -> List[_Plan]:
         carried = sorted(compacted_runs(manifest, table) - set(runs))
         whole = entry.get("campaign") or {}
         previous = list(whole.get("files") or []) if whole.get("compacted") is not None else []
-        plans.append(_Plan(table, previous, carried if previous else [], runs))
+        origins = {key: origin.get((table, key), "") for key in runs}
+        plans.append(_Plan(table, previous, carried if previous else [], runs, origins))
     return plans
 
 
@@ -283,11 +292,14 @@ def _compact_table(campaign_dir: str, plan: _Plan, level: int) -> _Written:
     return _Written(plan.table, rel, rows, schema, keys, replaced, before)
 
 
-def _still_as_planned(manifest: dict, plan: _Plan) -> bool:
-    """Whether nothing *plan* was made from changed while its file was written."""
+def _still_as_planned(manifest: dict, origin: Dict[tuple, str], plan: _Plan) -> bool:
+    """Whether nothing *plan* was made from changed while its file was written: every run's
+    entry the one it was planned from, not one a build committed since in the same file."""
     entry = manifest.get("tables", {}).get(plan.table, {})
     runs = entry.get("runs", {})
     if any((runs.get(key) or {}).get("files") != files for key, files in plan.runs.items()):
+        return False
+    if any(origin.get((plan.table, key)) != seq for key, seq in plan.origins.items()):
         return False
     previous = (entry.get("campaign") or {}).get("files") or []
     if plan.previous and previous != plan.previous:
@@ -304,7 +316,7 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
     with ``(done, total)`` in tables.
     """
     campaign_dir = os.path.abspath(campaign_dir)
-    plans = _plans(read_manifest(campaign_dir), tables)
+    plans = _plans(*read_manifest_with_origin(campaign_dir), tables)
     report = CompactReport()
     total = len(plans)
     if workers <= 1 or total <= 1:
@@ -346,8 +358,8 @@ def _commit(campaign_dir: str, plan: _Plan, out: _Written, report: CompactReport
         return
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir):
-        manifest = read_manifest(campaign_dir)
-        if not _still_as_planned(manifest, plan):
+        manifest, origin = read_manifest_with_origin(campaign_dir)
+        if not _still_as_planned(manifest, origin, plan):
             discard = [out.rel]
             report.skipped[plan.table] = "its entries changed while it was compacted"
         else:
@@ -364,8 +376,18 @@ def _commit(campaign_dir: str, plan: _Plan, out: _Written, report: CompactReport
             for key in plan.carried:
                 held[key] = runs[key]
             _carry_schemas(segment, manifest)
-            commit_segment(campaign_dir, segment)
+            seq = commit_segment(campaign_dir, segment)
             discard = out.replaced
+            # A build takes no lock of the catalog's, so one can commit a run between the
+            # check above and this commit, and this segment would read as newer than it.
+            # Such an entry is committed again, above this one, and its file kept.
+            landed = entries_after(campaign_dir, plan.table, plan.origins, seq)
+            if landed:
+                again = {"schemas": {}, "tables": {plan.table: {"runs": {
+                    key: entry for key, (_seq, entry) in landed.items()}}}}
+                commit_segment(campaign_dir, again)
+                kept = {f for _seq, entry in landed.values() for f in entry.get("files") or []}
+                discard = [rel for rel in discard if rel not in kept]
             report.compacted[plan.table] = len(out.keys)
             report.bytes_before += out.bytes_before
             report.bytes_after += os.path.getsize(os.path.join(root, out.rel))
@@ -395,6 +417,8 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     """
     campaign_dir = os.path.abspath(campaign_dir)
     root = cache_root(campaign_dir)
+    # Before anything moves into the campaign's tables: retiring an earlier cache removes them.
+    retire_earlier_cache(campaign_dir)
     parts = [(rel, read_cache(os.path.join(root, rel))) for rel in roots]
     for rel, manifest in parts:
         for entry in manifest.get("tables", {}).values():
@@ -488,6 +512,8 @@ def adopt(campaign_dir: str, roots: Iterable[str]) -> List[str]:
     """
     campaign_dir = os.path.abspath(campaign_dir)
     root = cache_root(campaign_dir)
+    # Before anything moves into the campaign's tables: retiring an earlier cache removes them.
+    retire_earlier_cache(campaign_dir)
     adopted: List[str] = []
     for rel in roots:
         delivered = read_cache(os.path.join(root, rel))

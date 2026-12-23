@@ -286,6 +286,8 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
             if should_stop is not None and should_stop():
                 output(f"The batch's table build stopped: {exc}")
                 return []
+            logger.warning("the batch's tables of %s could not be built on the cluster, so "
+                           "they are built by worker processes: %s", campaign_dir, exc)
             output(f"✗ the batch's tables could not be built on the cluster, so they are "
                    f"built here by worker processes: {exc}")
         else:
