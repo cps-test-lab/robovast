@@ -512,6 +512,8 @@ def adopt(campaign_dir: str, roots: Iterable[str]) -> List[str]:
     """
     campaign_dir = os.path.abspath(campaign_dir)
     root = cache_root(campaign_dir)
+    # Before anything moves into the campaign's tables: retiring an earlier cache removes them.
+    retire_earlier_cache(campaign_dir)
     adopted: List[str] = []
     for rel in roots:
         delivered = read_cache(os.path.join(root, rel))

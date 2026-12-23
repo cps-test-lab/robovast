@@ -225,3 +225,20 @@ def test_a_build_that_commits_between_the_check_and_the_commit_is_committed_agai
     rows = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert rows["rows"] == 2 and not rows.get("compacted")
     assert (Path(cache_root(str(campaign))) / rows["files"][0]).is_file()
+
+
+def test_a_part_adopted_into_an_earlier_cache_is_kept(tmp_path):
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    (root / LEGACY_MANIFEST).write_text('{"version": 1, "tables": {}}')
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"]) == ["cfg/10"]
+    entry = read_manifest(str(campaign))["tables"]["metrics"]["runs"]["cfg/10"]
+    assert all((root / rel).is_file() for rel in entry["files"])
