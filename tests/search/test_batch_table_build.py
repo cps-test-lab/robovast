@@ -150,6 +150,62 @@ def test_a_stop_during_the_build_stops_the_batch_before_its_steps_run(tmp_path, 
     assert len(backend.calls) == 1 and not ran
 
 
+class _Failing(_Backend):
+    """A builder that raises, as the cluster's does when a Job fails or when it is stopped."""
+
+    def __init__(self, on_build=None):
+        super().__init__()
+        self.on_build = on_build
+
+    def table_builder(self, campaign_root, should_stop=None):
+        def builder(tables, runs=None):
+            self.calls.append((tables, sorted(runs)))
+            if self.on_build:
+                self.on_build()
+            if should_stop is not None and should_stop():
+                raise RuntimeError("tables: stopped")
+            raise RuntimeError("tables: a Job failed")
+        return builder
+
+
+def _count_worker_builds(monkeypatch):
+    from robovast.results_processing import campaign_tables
+    built = []
+    real = campaign_tables.Engine.build
+    monkeypatch.setattr(campaign_tables.Engine, "build",
+                        lambda self, *a, **k: (built.append(1), real(self, *a, **k))[1])
+    return built
+
+
+def test_a_stop_that_ends_the_builder_builds_nothing_after_it(tmp_path, monkeypatch):
+    state = ControllerState()
+    state.set_phase(Phase.RUNNING)
+    backend = _Failing(on_build=state.request_stop)
+    controller = _controller(tmp_path, backend, state=state, batches=1)
+    ran = []
+    monkeypatch.setattr(controller, "_run_postprocessing", lambda tag="": ran.append(tag))
+    built = _count_worker_builds(monkeypatch)
+    with pytest.raises(CampaignStopped, match="during the table build of batch"):
+        controller.run()
+    assert len(backend.calls) == 1 and not ran
+    assert not built, "the batch was built by worker processes after the stop"
+
+
+def test_a_failing_builder_is_reported_and_the_batch_built_by_worker_processes(tmp_path,
+                                                                               monkeypatch):
+    backend = _Failing()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=1, options=None)
+    built = _count_worker_builds(monkeypatch)
+    lines = []
+    assert build_batch_tables(str(tmp_path), ["a/0"], ["metrics"],
+                              table_builder=backend.table_builder(str(tmp_path)),
+                              should_stop=lambda: False, output=lines.append) == ["a/0"]
+    assert built and any("could not be built on the cluster" in line for line in lines)
+    entry = read_manifest(str(tmp_path), keys=["a/0"])["tables"]["metrics"]["runs"]["a/0"]
+    assert entry["rows"] == 1 and entry["complete"]
+
+
 def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(
         tmp_path, monkeypatch):
     backend = _Backend()
