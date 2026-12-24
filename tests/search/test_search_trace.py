@@ -234,3 +234,21 @@ def test_rows_that_name_their_run_by_other_types_are_refused(tmp_path, run_id, c
 
     with pytest.raises(ValueError, match="a run is named by text and an integer"):
         derive_step(Odd(), "odd", {}, None, [], str(tmp_path), "camp")
+
+
+@pytest.mark.parametrize("column", ["batch", "batch_id", "step"])
+def test_rows_that_carry_a_trace_column_are_refused(tmp_path, column):
+    """The trace stamps these columns: a step's own would be written over, and what was kept
+    would differ from what the extractor scored."""
+    import pandas as pd
+
+    from robovast.results_processing.postprocessing import derive_step
+
+    class Stepped:
+        outputs = ("stepped",)
+
+        def derive(self, data, runs, config_dir):
+            return {"stepped": pd.DataFrame({"config_name": ["c"], "run_id": [0], column: [7]})}
+
+    with pytest.raises(ValueError, match=f"stepped carry {column}, which name"):
+        derive_step(Stepped(), "stepped", {}, None, [], str(tmp_path), "camp")

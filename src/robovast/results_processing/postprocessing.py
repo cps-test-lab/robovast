@@ -54,6 +54,7 @@ from robovast.results_processing.campaign_tables import (_name_and_params, build
                                                          write_run_health)
 from robovast.results_processing.metadata import generate_campaign_metadata
 from robovast.results_processing.postprocessing_plugins import hands_rows_over
+from robovast.search.trace import TRACE_COLUMNS
 from robovast_data import Data, Scope
 from robovast_decode.build import find_runs
 from robovast_decode.tables import commit_segment, record_run_absent
@@ -250,6 +251,13 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
         if absent:
             raise ValueError(f"{plugin_name}: the rows of {table} carry no {', '.join(absent)}; "
                              "every row names its run")
+        # The trace names a row's batch and step in these columns: a step's own would be
+        # written over, and the trace would no longer be what was scored.
+        taken = [c for c in TRACE_COLUMNS if c in rows.column_names]
+        if taken:
+            raise ValueError(f"{plugin_name}: the rows of {table} carry {', '.join(taken)}, "
+                             "which name a row's batch and step in a search's trace; "
+                             "rename them")
         # A run_id of text names no run: every reader matches it against the runs' integers.
         named = rows.schema.field("config_name").type
         if rows.num_rows and not (pa.types.is_integer(rows.schema.field("run_id").type)
