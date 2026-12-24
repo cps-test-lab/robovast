@@ -240,7 +240,22 @@ def _writer_options(sample: pa.Table, schema: pa.Schema, level: int) -> dict:
 
 
 def _compact_table(campaign_dir: str, plan: _Plan, level: int) -> _Written:
-    """Write *plan*'s rows to a new file; the manifest is not touched."""
+    """Write *plan*'s rows to a new file; the catalog is not touched.
+
+    A build takes no lock of the catalog's, so one can build a planned run again meanwhile,
+    commit, and remove the file it replaced: a planned file that is gone means the table's
+    entries changed while it was compacted, and the table is left as it is, as the commit's
+    own check would leave it.
+    """
+    try:
+        return _write_compacted(campaign_dir, plan, level)
+    except FileNotFoundError as exc:
+        return _Written(plan.table, "", 0, None, [], [], 0,
+                        error=f"its entries changed while it was compacted "
+                              f"({os.path.basename(str(exc.filename or exc))} is gone)")
+
+
+def _write_compacted(campaign_dir: str, plan: _Plan, level: int) -> _Written:
     root = cache_root(campaign_dir)
     rel = compacted_path(plan.table)
     path = os.path.join(root, rel)

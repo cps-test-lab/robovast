@@ -843,8 +843,8 @@ database beside them. SQL is answered over the directory itself:
   entry of that run's own names with a ``live`` stamp, read as they land and merged into one
   file when the run is done.
 * **The catalog is segments, each written once** (:mod:`robovast_decode.tables`). A build
-  adds a segment with the entries it recorded — one per run it built, or one per few seconds
-  of a bulk build's workers — and never changes one that exists; for a table and a run the
+  adds a segment with the entries it recorded — one per run it built, in this process or a
+  bulk build's workers — and never changes one that exists; for a table and a run the
   newest segment wins. Each run is marked with the segments that hold it, so reading or
   building one run reads that run's segments and the few holding campaign-wide entries,
   whatever the campaign holds, and adding one takes no lock on the campaign. Schemas are

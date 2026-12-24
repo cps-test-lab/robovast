@@ -70,7 +70,7 @@ from .layout import YAML_LOADER, job_links, run_dirs, runs_of_jobs
 from .recording_topics import (UNREADABLE, BagClock, bridge_topics, decode_recording,
                                promised_topics)
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
-from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
+from .tables import (CLEARED, FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
                      written_here)
 
@@ -413,7 +413,13 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
                     _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
                                         catalog, demanded=tables is not None)
             finally:
-                catalog.commit()
+                if not catalog.commit():
+                    # Cleared under it: what it built is not there, and is not reported so.
+                    for table, keys in list(report.built.items()):
+                        if run.key in keys:
+                            keys.remove(run.key)
+                            report.failed.setdefault(table, {})[run.key] = CLEARED
+                    report.built = {t: k for t, k in report.built.items() if k}
     if wanted_tables is not None:
         report.unknown = [t for t in wanted_tables
                           if t not in known_tables and t not in truth_inputs]

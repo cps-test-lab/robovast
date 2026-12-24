@@ -621,6 +621,18 @@ def _clear_guard(campaign_dir: str, exclusive: bool):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+#: Why a run's tables built while the catalog was cleared are not there.
+CLEARED = "the campaign's tables were cleared while this run's were built; build them again"
+
+
+class CatalogCleared(RuntimeError):
+    """A commit refused because the catalog was cleared after its files were written."""
+
+    def __init__(self, runs: List[str]):
+        super().__init__(f"{CLEARED}: {', '.join(runs)}")
+        self.runs = runs
+
+
 def commit_segment(campaign_dir: str, fragment: dict,
                    since: Optional[str] = None) -> Optional[str]:
     """Add *fragment* -- entries in a manifest's shape -- to the campaign's catalog as a new
@@ -630,7 +642,8 @@ def commit_segment(campaign_dir: str, fragment: dict,
     stored once by content, the segment is renamed into place whole, then each run it holds
     is marked so a reader of that run finds it. *since* is the :func:`generation` the
     fragment's files were written in: when the catalog was cleared after that, the fragment
-    is not committed and its files are removed, so no entry names a file the clear removed.
+    is not committed, its files are removed, so no entry names a file the clear removed, and
+    :class:`CatalogCleared` names its runs.
     """
     tables = {t: e for t, e in fragment.get("tables", {}).items()
               if e.get("runs") or "campaign" in e}
@@ -643,7 +656,8 @@ def commit_segment(campaign_dir: str, fragment: dict,
                                         for run in list(entry.get("runs", {}).values())
                                         + [entry.get("campaign") or {}]
                                         for f in run.get("files") or []])
-            return None
+            raise CatalogCleared(sorted({key for entry in tables.values()
+                                         for key in entry.get("runs", {})}))
         return _commit_segment(campaign_dir, fragment, tables)
 
 
@@ -733,53 +747,85 @@ def _retire_abandoned(campaign_dir: str, run_key: str, tables: List[str]) -> Non
 
 
 def drop_superseded(campaign_dir: str) -> int:
-    """Remove the segments none of whose entries a reader would take any more, and their
-    marks; how many. Called after compaction, which supersedes the segments it folded.
+    """Remove the segments none of whose entries a reader would take any more, with their
+    marks and the files only they name; how many. Called after compaction, which supersedes
+    the segments it folded.
 
-    A segment committed while this runs is not looked at, so nothing new is lost.
+    A segment committed while this runs is not looked at, so nothing new is lost. One named
+    but not yet marked is being committed and stays -- unless it is older than
+    :data:`LIVE_STALE_S`: then its committer died between the rename and the marks (or a clear
+    did, part-way), no reader of its runs finds it, and it goes with its files.
     """
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir):
         seqs = _listing(os.path.join(root, SEGMENTS_DIR))
-        _view, origin = _assemble(root, None)
+        now = time.time()
+        held = {seq: _segment(root, seq) for seq in seqs}
+        abandoned = {seq for seq, segment in held.items()
+                     if segment is not None and _not_marked(root, seq, segment)
+                     and now - _seq_time(seq) > LIVE_STALE_S}
+        doomed = list(abandoned)
+        for seq in abandoned:
+            _drop(root, seq, held[seq])
+        view, origin = _assemble(root, None)
         winning = set(origin.values())
-        dropped = 0
         for seq in seqs:
-            if seq in winning:
+            segment = held[seq]
+            if seq in winning or seq in abandoned:
                 continue
-            segment = _segment(root, seq)
             if segment is not None and (_not_marked(root, seq, segment)
                                         or _replacement_unmarked(root, segment, origin)):
                 continue
-            if segment is not None:
-                for entry in segment.get("tables", {}).values():
-                    for key in entry.get("runs", {}):
-                        _unlink(os.path.join(_run_marks(root, key), seq))
-            _unlink(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
-            _unlink(os.path.join(root, SEGMENTS_DIR, seq + ".json"))
-            dropped += 1
-    return dropped
+            _drop(root, seq, segment)
+            doomed.append(seq)
+        named = {f for entry in view.get("tables", {}).values()
+                 for run in list(entry.get("runs", {}).values()) + [entry.get("campaign") or {}]
+                 for f in run.get("files") or []}
+        orphans = {f for seq in doomed for entry in (held[seq] or {}).get("tables", {}).values()
+                   for run in list(entry.get("runs", {}).values()) + [entry.get("campaign") or {}]
+                   for f in run.get("files") or [] if f not in named}
+    remove_files(campaign_dir, sorted(orphans))
+    return len(doomed)
+
+
+def _drop(root: str, seq: str, segment: Optional[dict]) -> None:
+    """Remove segment *seq* and every mark of it: the marks first, so no reader of a run
+    lists a segment that is gone."""
+    for entry in (segment or {}).get("tables", {}).values():
+        for key in entry.get("runs", {}):
+            _unlink(os.path.join(_run_marks(root, key), seq))
+    _unlink(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
+    _unlink(os.path.join(root, SEGMENTS_DIR, seq + ".json"))
 
 
 def _not_marked(root: str, seq: str, segment: dict) -> bool:
-    """Whether segment *seq* is still being committed: renamed into place, its runs not yet
-    all marked. Its build has yet to look whether something newer holds them."""
+    """Whether segment *seq* is still being committed: renamed into place, its runs -- or its
+    campaign-wide entries -- not yet all marked. Its committer has yet to look whether
+    something newer holds them."""
     for entry in segment.get("tables", {}).values():
         for key in entry.get("runs", {}):
             if not os.path.exists(os.path.join(_run_marks(root, key), seq)):
                 return True
+        if "campaign" in entry and not os.path.exists(
+                os.path.join(root, CAMPAIGN_MARKS_DIR, seq)):
+            return True
     return False
 
 
 def _replacement_unmarked(root: str, segment: dict, origin: Dict[tuple, str]) -> bool:
-    """Whether a run *segment* holds is taken from a segment that does not mark the run yet:
-    a build renames its segment into place before it marks its runs, and a reader of one run
-    finds it by the mark, so until then the earlier segment is what that reader reads."""
+    """Whether an entry *segment* holds is taken from a segment not yet marked for it: a
+    committer renames its segment into place before it marks it, and a reader of one run finds
+    a segment by its marks, so until then the earlier segment is what that reader reads."""
     for table, entry in segment.get("tables", {}).items():
         for key in entry.get("runs", {}):
             winner = origin.get((table, key))
             if winner not in (None, LIVE_DIR) and not os.path.exists(
                     os.path.join(_run_marks(root, key), winner)):
+                return True
+        if "campaign" in entry:
+            winner = origin.get((table, None))
+            if winner is not None and not os.path.exists(
+                    os.path.join(root, CAMPAIGN_MARKS_DIR, winner)):
                 return True
     return False
 
@@ -951,21 +997,29 @@ class FileCatalog:
     def discard(self, rel_paths: Iterable[str]) -> None:
         self._superseded.extend(rel_paths)
 
-    def commit(self) -> None:
+    def commit(self) -> bool:
+        """Commit what the run recorded; ``False`` when a clear since refused it."""
+        committed = True
         if self._work is not None:
-            commit_segment(self.campaign_dir, changed_entries(self._work, self._before),
-                           since=self._generation)
-            remove_files(self.campaign_dir, self._superseded)
+            try:
+                commit_segment(self.campaign_dir, changed_entries(self._work, self._before),
+                               since=self._generation)
+            except CatalogCleared:
+                committed = False
+            else:
+                remove_files(self.campaign_dir, self._superseded)
         self._key, self._work, self._before, self._superseded = None, None, {}, []
+        return committed
 
 
 class RunCatalog:
     """One run's entries, held in memory while a worker builds that run.
 
     A bulk build hands each worker the entries of its own run (:func:`run_fragment`) and
-    commits what comes back (:meth:`changed`) as segments, a few per build rather than one
-    per run. A build reads and writes only its own run's entries, which is what makes the
-    split safe. Files an entry stops naming are kept until the segment is committed.
+    commits what comes back (:meth:`changed`) as a segment per run, so reading one run reads
+    that run's entries whichever way it was built. A build reads and writes only its own run's
+    entries, which is what makes the split safe. Files an entry stops naming are kept until
+    the segment is committed.
     """
 
     def __init__(self, manifest: dict):
@@ -986,8 +1040,8 @@ class RunCatalog:
     def discard(self, rel_paths: Iterable[str]) -> None:
         self.superseded.extend(rel_paths)
 
-    def commit(self) -> None:
-        pass
+    def commit(self) -> bool:
+        return True                     # the bulk build's parent commits
 
     def changed(self) -> dict:
         """What the build recorded, as a fragment to commit."""
@@ -1188,13 +1242,14 @@ def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict
     return list(before.get("files") or [])
 
 
-__all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION", "CONTEXT_COLUMNS",
-           "LIVE_DIR", "LIVE_STALE_S", "FileCatalog", "RunCatalog", "SCHEMAS_DIR", "SEGMENTS_DIR",
-           "TableBuffer", "cache_root", "campaign_table_path", "changed_entries", "clear_catalog",
-           "commit_segment", "committed_since", "compacted_runs", "drop_superseded",
-           "entries_after", "fixed", "generation", "leading_then_sorted", "live_owned",
-           "live_update", "manifest_lock", "merge_fragments", "read_cache", "read_live",
-           "read_manifest", "read_manifest_with_origin", "record_campaign_table",
-           "record_run_absent", "record_run_table", "remove_files", "remove_unchanged",
-           "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path", "run_table_path",
-           "schema_of", "write_table", "written_here"]
+__all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION", "CLEARED",
+           "CONTEXT_COLUMNS", "CatalogCleared", "FileCatalog", "LIVE_DIR", "LIVE_STALE_S",
+           "RunCatalog", "SCHEMAS_DIR", "SEGMENTS_DIR", "TableBuffer", "cache_root",
+           "campaign_table_path", "changed_entries", "clear_catalog", "commit_segment",
+           "committed_since", "compacted_runs", "drop_superseded", "entries_after", "fixed",
+           "generation", "leading_then_sorted", "live_owned", "live_update", "manifest_lock",
+           "merge_fragments", "read_cache", "read_live", "read_manifest",
+           "read_manifest_with_origin", "record_campaign_table", "record_run_absent",
+           "record_run_table", "remove_files", "remove_unchanged", "retire_earlier_cache",
+           "run_fragment", "run_lock", "run_part_path", "run_table_path", "schema_of",
+           "write_table", "written_here"]
