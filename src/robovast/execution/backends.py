@@ -202,8 +202,8 @@ class ExecutionBackend(ABC):
         what they built as it is -- a search's batch before its steps read it, the runs a
         campaign's end still lacks -- and ``None`` builds every run, compacted.
 
-        ``None`` by default: the tables are built by worker processes of the process that
-        asks. The :class:`KubernetesBackend` answers with a builder that builds them in parts,
+        ``None`` by default: the process that asks builds them, a search's batch in worker
+        processes and a campaign's end through its own query engine. The :class:`KubernetesBackend` answers with a builder that builds them in parts,
         one Job each, sized like the system under test (``cluster_execution.table_jobs``).
         Asked before :meth:`finalize_campaign`, while the campaign's calibration is still held.
         """
