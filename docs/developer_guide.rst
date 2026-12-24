@@ -1653,8 +1653,10 @@ declared objective must be a finite number: a NaN, an infinity or a non-number i
 when the result is read, naming the extractor and the configuration, because no strategy
 can compare it.
 
-Register under ``robovast.extractors`` (referenced by ``search.extract.plugin``),
-or load from a local file with ``extract.plugin: ./search/extract.py:MyExtract``:
+``vast config validate`` refuses an extractor whose ``extract`` takes no ``rows``, or that
+declares ``requires_run_files``, naming it. Register under ``robovast.extractors`` (referenced
+by ``search.extract.plugin``), or load from a local file with
+``extract.plugin: ./search/extract.py:MyExtract``:
 
 .. code-block:: toml
 

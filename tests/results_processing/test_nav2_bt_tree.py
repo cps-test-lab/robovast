@@ -89,3 +89,16 @@ def test_the_bt_xml_is_staged_where_the_campaigns_end_reads_it(campaign):
     assert Nav2BtTree().get_files_to_copy(str(config), {"bt_xml": "files/bt.xml"}) == [
         "files/bt.xml"]
     assert Nav2BtTree().get_files_to_copy(str(config), {"bt_xml": "missing.xml"}) == []
+
+
+def test_validation_refuses_a_parameter_the_step_does_not_take_by_name(tmp_path):
+    from robovast.common.config_validation import _postprocessing_problems
+
+    problems = _postprocessing_problems(
+        [{"nav2_bt_tree": {"bt_xml": "bt.xml", "file": "x.csv", "force": True}}],
+        str(tmp_path), "search.postprocessing", rows_only=True)
+    named = sorted(str(p) for p in problems)
+    assert len(named) == 2
+    assert "'file'" in named[0] and "'force'" in named[1]
+    assert _postprocessing_problems([{"nav2_bt_tree": {"bt_xml": "bt.xml"}}], str(tmp_path),
+                                    "results_processing.postprocessing") == []

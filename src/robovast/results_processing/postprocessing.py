@@ -56,6 +56,7 @@ from robovast.results_processing.metadata import generate_campaign_metadata
 from robovast.results_processing.postprocessing_plugins import hands_rows_over
 from robovast_data import Data, Scope
 from robovast_decode.build import find_runs
+from robovast_decode.tables import commit_segment, record_run_absent
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +371,7 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             f"file of that name postprocessing did not write: {shown}. Rename the step's table, "
             f"or the run's file.")
     entries = []
+    stale = {"schemas": {}, "tables": {}}
     for table, held in sorted(rows.items()):
         frame = held.to_pandas()
         for run in runs:
@@ -379,6 +381,7 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             if mine.empty:
                 if os.path.exists(path):
                     os.unlink(path)            # postprocessing's own, checked above
+                    record_run_absent(stale, table, run.key, sources={}, complete=False)
                 continue
             tmp = f"{path}.incoming"
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
@@ -386,8 +389,12 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
                 mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(
                     fh, index=False)
             os.replace(tmp, path)
+            # The run's file is new: the table built from the one before is not its table any
+            # more, whatever the sizes say, and is built again when next read.
+            record_run_absent(stale, table, run.key, sources={}, complete=False)
             entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
                             "plugin": plugin_name, "params": params})
+    commit_segment(campaign_dir, stale)
     return entries
 
 

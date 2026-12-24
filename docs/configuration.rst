@@ -2147,7 +2147,8 @@ the run's own, ``logs/rosout_bag`` for the job's infrastructure recording):
 
 A step listed in ``search.postprocessing`` must hand its rows over (it names the tables it
 produces and returns their rows, :ref:`extending-postprocessing`); ``vast config validate``
-refuses one that does not, naming it.
+refuses one that does not, naming it, and names a parameter a step that hands rows over does
+not take -- ``nav2_bt_tree`` takes ``bt_xml`` and nothing else.
 
 To list the installed steps and their parameters:
 

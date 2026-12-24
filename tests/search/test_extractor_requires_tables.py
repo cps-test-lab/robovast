@@ -172,3 +172,20 @@ def test_an_entry_that_is_not_a_table_name_is_refused():
         requires_tables = ("poses", None, "", "a/b")
 
     assert len(_validate(_Odd)) == 3
+
+
+def test_an_extractor_of_the_earlier_form_is_refused_by_name():
+    from robovast.common.config_validation import _extract_signature_problems
+
+    class _Files(_Constant):
+        requires_run_files = ("nav_metrics.csv",)
+
+    class _NoRows(Extractor):
+        def extract(self, config_dir):  # pylint: disable=arguments-differ
+            return ExtractResult(objectives={})
+
+    (files,) = _extract_signature_problems(_Files, "./e.py:Files")
+    assert "requires_run_files" in str(files) and "requires_tables" in str(files)
+    (no_rows,) = _extract_signature_problems(_NoRows, "./e.py:NoRows")
+    assert "takes no rows" in str(no_rows)
+    assert _extract_signature_problems(_Declaring, "./e.py:Declaring") == []

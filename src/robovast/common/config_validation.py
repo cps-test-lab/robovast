@@ -1259,7 +1259,30 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                 f"each batch derived as its trace, so its steps name the tables they produce "
                 f"(outputs) and return their rows from derive().",
                 field=f"{field_prefix}[{i}]"))
+        elif hands_rows_over(plugin) and isinstance(command, dict):
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} takes no parameter {param!r}: its derive() does not, so the entry "
+                f"states something nothing reads. Remove it.",
+                field=f"{field_prefix}[{i}].{param}")
+                for param in _unread_params(plugin.derive, command[name] or {}))
     return problems
+
+
+def _unread_params(func, params: dict) -> list:
+    """The keys of *params* a step's ``derive(data, runs, config_dir, **params)`` cannot
+    take, in order; none when it takes ``**kwargs``."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return []
+    named = signature.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in named.values()):
+        return []
+    taken = {n for n, p in named.items()
+             if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.KEYWORD_ONLY)} - {"data", "runs", "config_dir"}
+    return [key for key in params if key not in taken]
 
 
 def _search_problems(search, vast_dir, declared_plugins=()):
@@ -1328,6 +1351,7 @@ def _search_problems(search, vast_dir, declared_plugins=()):
                         f"'{plugin}' does not override the 'extract' method.",
                         field="search.extract.plugin"))
                 else:
+                    problems.extend(_extract_signature_problems(extractor_cls, plugin))
                     problems.extend(
                         _requires_tables_problems(extractor_cls, plugin))
 
@@ -1374,6 +1398,33 @@ def _strategy_problems(strategy, params, space, budget, stopping, vast_dir, decl
         except ValueError as e:
             problems.append(_problem("search-strategy-params", label + str(e),
                                      field=f"{field}.strategy_parameters"))
+    return problems
+
+
+def _extract_signature_problems(extractor_cls, plugin):
+    """Refuse an extractor of the earlier form by name: one declaring the per-run files it
+    reads (``requires_run_files``), or whose ``extract`` cannot take the rows it is handed."""
+    field = "search.extract.plugin"
+    problems = []
+    if hasattr(extractor_cls, "requires_run_files"):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' declares requires_run_files: an extractor reads the rows the batch's "
+            f"steps hand over, not the runs' files. Name the tables it needs in "
+            f"requires_tables.", field=field))
+    try:
+        named = inspect.signature(extractor_cls.extract).parameters.values()
+    except (TypeError, ValueError):
+        return problems
+    positional = [p for p in named if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if (not any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in named)
+            and len(positional) < 3):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' extract() takes no rows: it is called as extract(config_dir, rows), "
+            f"with the rows the batch's steps handed over for the configuration's runs.",
+            field=field))
     return problems
 
 

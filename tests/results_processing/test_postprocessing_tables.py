@@ -288,3 +288,36 @@ def test_a_failing_cluster_build_at_the_end_fails_the_pass_by_name(tmp_path, mon
         str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
     assert not ok and "no node could take a part" in message
     assert not decoded and not (root / POSTPROCESSING_RECORD).exists()
+
+
+def test_a_query_after_a_second_pass_reads_what_that_pass_wrote(tmp_path):
+    """The second pass writes each run's file anew -- here of the very same size -- and the
+    table a query reads is built from that file, not kept from the one before."""
+    import textwrap
+
+    root = _campaign_tree(tmp_path)
+    (root / "_config" / "steps.py").write_text(textwrap.dedent('''\
+        from pathlib import Path
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Scaled(BasePostprocessingPlugin):
+            tables = ("nav_metrics",)
+            outputs = ("scaled",)
+
+            def derive(self, data, runs, config_dir):
+                factor = int((Path(config_dir) / "factor.txt").read_text())
+                rows = data.table("nav_metrics")[["config_name", "run_id", "duration_s"]]
+                return {"scaled": rows.assign(v=rows["duration_s"] * factor)}
+        '''))
+    (root / "_config" / "factor.txt").write_text("2")
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\n"
+        "results_processing:\n  postprocessing:\n  - ./steps.py:Scaled\n")
+    query = "SELECT v FROM scaled WHERE config_name = 'cfg-a' AND run_id = 1"
+    assert postprocessing.run_postprocessing(str(tmp_path), campaign=root.name,
+                                             skip_metadata=True)[0]
+    assert query_data_db(root, query)["rows"][0]["v"] == 22
+    (root / "_config" / "factor.txt").write_text("3")
+    assert postprocessing.run_postprocessing(str(tmp_path), campaign=root.name,
+                                             skip_metadata=True)[0]
+    assert query_data_db(root, query)["rows"][0]["v"] == 33
