@@ -69,3 +69,12 @@ def test_run_commands_with_file_ref(tmp_path):
     for run in range(2):
         p = campaign / "ca" / str(run) / "metrics.csv"
         assert p.exists() and p.read_text().strip() == "v2"
+
+
+def test_a_step_that_cannot_be_resolved_reads_no_table_and_raises_nothing(tmp_path):
+    from robovast.results_processing.postprocessing import tables_read
+
+    _write_plugin(tmp_path)
+    _tables, undeclared = tables_read(["missing.py:Nope", "myplugin.py:MarkRuns"],
+                                      str(tmp_path))
+    assert "missing.py:Nope" not in undeclared

@@ -143,7 +143,7 @@ def tables_read(commands, config_dir: str) -> Tuple[Optional[List[str]], List[st
     (:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`),
     or ``None`` when a step does not say -- then every table the runs' records give is what
     the steps may read -- and *undeclared* names those steps. A step that cannot be resolved
-    raises, as running it would.
+    reads nothing here: running it fails that step, which is where it is reported.
     """
     plugins = load_postprocessing_plugins()
     names: set = set()
@@ -152,7 +152,10 @@ def tables_read(commands, config_dir: str) -> Tuple[Optional[List[str]], List[st
         if is_decoder_command(command):
             continue
         plugin_name, params = _name_and_params(command)
-        plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        try:
+            plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        except (KeyError, ValueError, ImportError, FileNotFoundError, AttributeError):
+            continue
         declared = plugin.tables_for(params) if hasattr(plugin, "tables_for") else None
         if declared is None:
             undeclared.append(plugin_name)

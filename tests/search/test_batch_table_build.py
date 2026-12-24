@@ -201,11 +201,42 @@ def test_a_failing_builder_fails_the_batch_by_name_and_builds_nothing_here(tmp_p
     backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
                       batch_tag="b", runs=1, options=None)
     built = _count_worker_builds(monkeypatch)
-    with pytest.raises(TableBuildFailed, match="could not be built on the cluster"):
+    with pytest.raises(TableBuildFailed, match="in 3 attempts, 1 run"):
         build_batch_tables(str(tmp_path), ["a/0"], ["metrics"],
                            table_builder=backend.table_builder(str(tmp_path)),
                            should_stop=lambda: False, output=lambda _line: None)
+    assert len(backend.calls) == 3, "asked a bounded number of times"
     assert not built
+
+
+def test_a_builder_that_fails_and_then_succeeds_is_asked_only_for_what_is_missing(tmp_path):
+    backend = _Backend()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=2, options=None)
+    asked = []
+
+    def flaky(tables, runs=None):
+        asked.append(sorted(runs))
+        if len(asked) == 1:
+            build(str(tmp_path), tables=tables, runs=["a/0"])    # one part delivered
+            raise RuntimeError("a Job failed")
+        build(str(tmp_path), tables=tables, runs=runs)
+
+    assert build_batch_tables(str(tmp_path), ["a/0", "a/1"], ["metrics"], table_builder=flaky,
+                              output=lambda _line: None) == ["a/0", "a/1"]
+    assert asked == [["a/0", "a/1"], ["a/1"]]
+
+
+def test_the_runs_returned_are_those_whose_tables_were_settled(tmp_path):
+    backend = _Backend()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=2, options=None)
+
+    def half(tables, runs=None):
+        build(str(tmp_path), tables=tables, runs=runs[:1])
+
+    assert build_batch_tables(str(tmp_path), ["a/0", "a/1"], ["metrics"], table_builder=half,
+                              output=lambda _line: None) == ["a/0"]
 
 
 def test_worker_processes_start_no_run_after_a_stop(tmp_path):

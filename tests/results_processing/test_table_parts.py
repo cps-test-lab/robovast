@@ -121,3 +121,17 @@ def test_a_merge_with_a_part_missing_refuses(campaign):
     parts = plan_parts(str(campaign), runs_per_part=2)
     with pytest.raises(FileNotFoundError, match="part-1"):
         merge_parts(str(campaign), [(0, p.name) for p in parts])
+
+
+def test_clearing_the_tables_sweeps_what_a_build_that_died_left(campaign):
+    from robovast.results_processing.campaign_tables import clear_tables
+
+    planned = campaign / "_execution" / "table_parts" / "abcdef-g0-p0.json"
+    planned.parent.mkdir(parents=True, exist_ok=True)
+    planned.write_text('{"runs": [], "jobs": []}')
+    delivered = campaign / ".cache" / "parts" / "0" / "abcdef-g0-p0" / "segments"
+    delivered.mkdir(parents=True)
+    (delivered / "x.json").write_text("{}")
+    clear_tables(str(campaign))
+    assert not (campaign / "_execution" / "table_parts").exists()
+    assert not (campaign / ".cache" / "parts").exists()
