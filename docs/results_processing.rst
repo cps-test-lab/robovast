@@ -1648,8 +1648,8 @@ Querying
 --------
 
 SQL over a campaign is answered by an in-process **DuckDB** engine (the ``robovast-data``
-distribution) over views defined per query from the campaign's table catalog — no database server, no
-import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
+distribution) over views defined per query from the campaign's table catalog — no database server,
+no import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
 ``query_campaign_data_sql`` tool, the HTTP ``POST /campaigns/{id}/query`` route (and its CSV twin,
 ``query.csv``), health checks, and a notebook's ``.sql()``.
 

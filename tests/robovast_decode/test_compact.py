@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -161,8 +162,10 @@ def test_a_run_built_against_its_entries_in_memory_enters_what_a_file_build_does
     manifest = read_manifest(str(in_memory))
     merge_fragments(manifest, fragments)
     expected = read_manifest(str(on_file))
-    assert json.dumps(manifest["tables"], sort_keys=True) == json.dumps(
-        expected["tables"], sort_keys=True)
+    # Every build names its run's file anew: the entries agree but for those names.
+    def named(tables):
+        return re.sub(r"-[0-9a-f]{12}\.parquet", ".parquet", json.dumps(tables, sort_keys=True))
+    assert named(manifest["tables"]) == named(expected["tables"])
     assert manifest["schemas"] == expected["schemas"]
 
 

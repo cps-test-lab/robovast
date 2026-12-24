@@ -15,6 +15,7 @@ from robovast_decode.tables import read_manifest
 
 from .conftest import (ROQSIM_BODIES, ROQSIM_SAMPLES, make_campaign, make_roqsim_campaign,
                        string_cdr, write_bag, write_roqsim_mcap)
+from .conftest import run_table_file
 
 TABLES = ["sim_poses", "joint_states", "clock_map", "sim_recording", "sim_entities"]
 ONE_RUN_ROWS = ROQSIM_SAMPLES * len(ROQSIM_BODIES)
@@ -86,7 +87,7 @@ def test_another_run_of_the_campaign_and_its_one_file_still_build(tmp_path):
     for table in TABLES:
         assert report.built[table] == ["cfg/1"], table
         assert "cfg/1" not in report.failed[table], table
-    poses = pq.read_table(campaign / ".cache" / "tables" / "sim_poses" / "cfg" / "1.parquet")
+    poses = pq.read_table(run_table_file(campaign, "sim_poses", "cfg", 1))
     assert poses.num_rows == ONE_RUN_ROWS
     assert available_tables(str(campaign))["sim_poses"]["built"] == 1
 
@@ -117,7 +118,7 @@ def test_a_ros_bags_segments_are_one_recording(tmp_path):
     report = build(str(campaign), tables=[*TABLES, "rosbag2_fine"])
     _assert_failed(report, campaign, "several files")
     assert report.built["rosbag2_fine"] == ["cfg/1"]
-    rows = pq.read_table(campaign / ".cache" / "tables" / "rosbag2_fine" / "cfg" / "1.parquet")
+    rows = pq.read_table(run_table_file(campaign, "rosbag2_fine", "cfg", 1))
     assert rows.num_rows == 4, "both segments"
     for table in TABLES:
         assert sorted(report.built[table]) == ["cfg/1", "cfg/2"], table

@@ -648,16 +648,17 @@ def _derive_run(campaign_dir: str, campaign_id: str, run: Run, tables: List[str]
     with catalog.update() as fresh:
         done = set()
         for table, rel, rows in written:
-            record_run_table(fresh, table, run.key, files=[rel], rows=rows.num_rows,
-                             schema=rows.schema, sources=sources, complete=complete)
+            catalog.discard(record_run_table(
+                fresh, table, run.key, files=[rel], rows=rows.num_rows, schema=rows.schema,
+                sources=sources, complete=complete))
             report.built.setdefault(table, []).append(run.key)
             done.add(table)
         for table in tables:
             if table not in done:
                 # A run with no verdict line has no scenario_timestamps row: a table
                 # it has, and that came out empty.
-                record_run_absent(fresh, table, run.key, sources=sources,
-                                  complete=complete, known=True)
+                catalog.discard(record_run_absent(fresh, table, run.key, sources=sources,
+                                                  complete=complete, known=True))
 
 
 def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: dict,
@@ -689,12 +690,14 @@ def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: d
         write_table(campaign_dir, rel, rows)
     with catalog.update() as fresh:
         if rows is not None:
-            record_run_table(fresh, GROUND_TRUTH, run.key, files=[rel], rows=rows.num_rows,
-                             schema=rows.schema, sources=sources, complete=complete)
+            catalog.discard(record_run_table(
+                fresh, GROUND_TRUTH, run.key, files=[rel], rows=rows.num_rows,
+                schema=rows.schema, sources=sources, complete=complete))
             report.built.setdefault(GROUND_TRUTH, []).append(run.key)
         else:
-            record_run_absent(fresh, GROUND_TRUTH, run.key, sources=sources,
-                              complete=complete, reason=reason, known=True)
+            catalog.discard(record_run_absent(
+                fresh, GROUND_TRUTH, run.key, sources=sources, complete=complete,
+                reason=reason, known=True))
             report.failed.setdefault(GROUND_TRUTH, {})[run.key] = reason
 
 
@@ -735,9 +738,9 @@ def _build_files(campaign_dir: str, campaign_id: str, run: Run, wanted_tables, f
     if written:
         with catalog.update() as fresh:
             for table, rel, arrow, source, size in written:
-                record_run_table(fresh, table, run.key, files=[rel], rows=arrow.num_rows,
-                                 schema=arrow.schema, sources={source: size},
-                                 complete=complete)
+                catalog.discard(record_run_table(
+                    fresh, table, run.key, files=[rel], rows=arrow.num_rows,
+                    schema=arrow.schema, sources={source: size}, complete=complete))
                 report.built.setdefault(table, []).append(run.key)
     return set(files.tables) | set(files.refused)
 
@@ -763,9 +766,9 @@ def _record_absent(campaign_dir: str, run: Run, wanted_tables, report: BuildRepo
     with catalog.update() as manifest:
         for table in missing:
             reason = report.failed.get(table, {}).get(run.key)
-            record_run_absent(manifest, table, run.key,
-                              sources=bag_sources.get(table, sizes), complete=complete,
-                              reason=reason, known=table in known)
+            catalog.discard(record_run_absent(
+                manifest, table, run.key, sources=bag_sources.get(table, sizes),
+                complete=complete, reason=reason, known=table in known))
 
 
 def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
@@ -830,8 +833,9 @@ def _write_recording(campaign_dir: str, campaign_id: str, run: Run, buf: TableBu
     rel = run_table_path(campaign_dir, RECORDING_TABLE, run.config_name, run.run_id)
     write_table(campaign_dir, rel, arrow)
     with catalog.update() as manifest:
-        record_run_table(manifest, RECORDING_TABLE, run.key, files=[rel], rows=arrow.num_rows,
-                         schema=arrow.schema, sources=sizes, complete=True)
+        catalog.discard(record_run_table(
+            manifest, RECORDING_TABLE, run.key, files=[rel], rows=arrow.num_rows,
+            schema=arrow.schema, sources=sizes, complete=True))
 
 
 def _tables_of_runs(campaign_dir: str, config: Optional[dict],

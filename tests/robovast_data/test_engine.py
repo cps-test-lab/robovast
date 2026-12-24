@@ -9,6 +9,7 @@ import robovast_decode
 from robovast_data import Engine, QueryError, Scope
 from robovast_decode import build as decode_build
 from robovast_decode.tables import clear_catalog, live_update, manifest_lock, read_manifest
+from tests.robovast_decode.conftest import is_run_file, run_table_file
 
 from .conftest import nav_campaign, write_store
 
@@ -215,7 +216,7 @@ def _two_parts(campaign, key="cfg-a/0"):
     from robovast_decode.live import Batch, PartWriter
 
     decode_build.build(str(campaign), tables=["poses"], runs=[key])
-    rows = pq.read_table(campaign / ".cache" / "tables" / "poses" / "cfg-a" / "0.parquet")
+    rows = pq.read_table(run_table_file(campaign, "poses", "cfg-a", 0))
     with manifest_lock(str(campaign)):
         clear_catalog(str(campaign))                # the run as a live session finds it
     (run,) = [r for r in find_runs(str(campaign)) if r.key == key]
@@ -250,7 +251,8 @@ def test_a_stale_live_entry_is_rebuilt_whole_and_its_parts_removed(campaign):
     engine = Engine([Scope(str(campaign), "cfg-a", 0)], workers=1)
     assert engine.arrow("SELECT count(*) AS n FROM poses").column("n")[0].as_py() == total
     entry = _manifest(campaign)["tables"]["poses"]["runs"]["cfg-a/0"]
-    assert entry["files"] == ["tables/poses/cfg-a/0.parquet"] and "live" not in entry
+    assert len(entry["files"]) == 1 and is_run_file(entry["files"][0], "poses", "cfg-a", 0)
+    assert "live" not in entry
     assert entry["complete"] is True
     assert not (campaign / ".cache" / "tables" / "poses" / "cfg-a" / "0").exists()
 
