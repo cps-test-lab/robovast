@@ -849,8 +849,8 @@ database beside them. SQL is answered over the directory itself:
   worker processes, never in the controller's thread, where every campaign's controller shares
   one interpreter. A stop during the build stops the batch, as one during its steps does.
 * **The catalog is segments, each written once** (:mod:`robovast_decode.tables`). A build
-  adds a segment with the entries it recorded — one per run it built, or one per few seconds
-  of a bulk build's workers — and never changes one that exists; for a table and a run the
+  adds a segment with the entries it recorded — one per run it built, in this process or a
+  bulk build's workers — and never changes one that exists; for a table and a run the
   newest segment wins. Each run is marked with the segments that hold it, so reading or
   building one run reads that run's segments and the few holding campaign-wide entries,
   whatever the campaign holds, and adding one takes no lock on the campaign. Schemas are
