@@ -907,7 +907,7 @@ Postprocessing: one mechanism, two lists
 
 Postprocessing plugins (``BasePostprocessingPlugin``) are loaded identically
 wherever they appear — by entry-point name **or** a local ``./path.py:Class`` file
-reference — via one shared resolver/runner. They are configured in two places:
+reference — through one shared loader. They are configured in two places:
 
 * ``results_processing.postprocessing`` — runs when the campaign ends, and again on a
   re-run (``vast campaign postprocess``, or the web UI's retrigger).
@@ -918,10 +918,11 @@ reference — via one shared resolver/runner. They are configured in two places:
   during that build stops the batch.
 
 So a SUT writes **one** metrics step (e.g. ``./search/metrics.py:QuadMetrics``
-turning ``trajectory.csv`` into a ``metrics`` row per run) and lists it in either or
-both places: the search extractor scores its rows batch by batch, and at the campaign's end
-it leaves each run its ``metrics.csv`` -- the ``metrics`` table the analysis notebooks read --
-one source of truth, no duplicated metric logic.
+turning ``trajectory.csv`` into a ``metrics`` row per run) and lists it in both places:
+under ``search.postprocessing`` the search extractor scores its rows batch by batch, and
+under ``results_processing.postprocessing`` it leaves each run its ``metrics.csv`` at the
+campaign's end -- the ``metrics`` table the analysis notebooks read -- one source of truth,
+no duplicated metric logic.
 
 Running a search
 ----------------

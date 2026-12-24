@@ -1584,7 +1584,8 @@ incomplete for are listed, each with its reason: a build that failed for the run
 stopped decoding and left only the rows before it (:ref:`results-table-cache`). Hover a name for
 its description; click it to browse it. Among them are the ``runs`` **dimension table**
 (per-run ``status``/``duration_s`` and each varied parameter as a ``param_*`` column) and the
-campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …). Write
+campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …) and, for a
+search, its trace as schema ``search`` (``search.metrics``, …). Write
 **read-only SQL** — DuckDB's dialect (:ref:`results-querying`) — in the editor and **Run** it;
 the result shows as a table and, via the chart builder, as a chart — pick *x* / *y* / *color*
 columns and a mark. A warning above the result names what the answer lacks: the runs a table it

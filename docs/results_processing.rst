@@ -1682,6 +1682,8 @@ no import step. The same engine answers the web UI's Data browser and run-view p
 * the campaign's record as the ``campaign`` schema: ``campaign.campaign``, ``campaign.unit``,
   ``campaign.run``, ``campaign.job``, ``campaign.batch``, ``campaign.node``,
   ``campaign.container_failure``;
+* a search's trace as the ``search`` schema: ``search.<table>`` for each table its steps
+  handed over, a row per run and batch with ``batch``, ``batch_id`` and ``step``;
 * the views: ``run_view`` (one row per run with its unit's ``params_json`` and
   ``channels_json``, batch and host, plus run-less units), ``config_view`` (the resolved
   configuration as one row per node, ``fullkey`` ``$.a.b``), ``container_failure_view``,

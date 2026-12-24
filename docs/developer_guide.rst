@@ -1191,16 +1191,16 @@ tables through ``robovast-data``, with what an earlier step of the same pass han
 under its table's name, ``data.of_run(run)`` for one run, and ``data.report(line)`` to say
 what it found into the batch's or the campaign's log -- the runs (each with ``config_name``,
 ``run_id`` and ``path``) and the ``.vast``'s directory, and reads nothing else and writes
-nothing. A row names its run by text and an integer. The driver keeps the rows: a search's
-batch as its trace, the campaign's end as each run's ``<table>.csv``, which *is* that run's
-table (a run's ``*.csv`` or ``*.jsonl`` is a table named after the file's stem,
+nothing. A row names its run by text and an integer, and carries no ``batch``, ``batch_id`` or
+``step``: a search's trace names its batch and step in them. The driver keeps the rows: a
+search's batch as its trace, the campaign's end as each run's ``<table>.csv``, which *is* that
+run's table (a run's ``*.csv`` or ``*.jsonl`` is a table named after the file's stem,
 :mod:`robovast_decode.authored`), and is recorded as postprocessing's output. Only
-postprocessing's own files are written over or removed: a run that recorded a file of that
-name refuses the step, naming the file. A search's ``postprocessing:`` takes only such steps;
-``vast config validate`` refuses another. ``robovast_nav``'s ``nav2_bt_tree`` is the
-reference: it reads ``nav2_behavior_tree`` and hands over ``nav2_behaviors``. A step that
-does other work -- calling an external tool, archiving -- implements ``__call__`` and runs at
-the campaign's end.
+postprocessing's own files are written over or removed: a run that recorded a file of that name
+refuses the step, naming the file. A search's ``postprocessing:`` takes only such steps; ``vast
+config validate`` refuses another. ``robovast_nav``'s ``nav2_bt_tree`` is the reference: it
+reads ``nav2_behavior_tree`` and hands over ``nav2_behaviors``. A step that does other work --
+calling an external tool, archiving -- implements ``__call__`` and runs at the campaign's end.
 
 **Say which tables a step reads.** The class attribute ``tables`` names them -- or
 :meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`
@@ -2623,8 +2623,9 @@ The two data-query ops — ``describe_campaign_data`` / ``query_campaign_data_sq
 ``RobovastInterface`` operations; the SQL goes through one shared, directory-based helper,
 :mod:`robovast.results_processing.data_query`, which hands it to the DuckDB engine of
 ``robovast-data`` (:mod:`robovast_data.engine`): a single ``SELECT``, the campaign's record as
-schema ``campaign``, file access confined to the campaign's ``.cache/tables/``, and the tables
-the statement names built first for the runs it narrows to. Every caller reuses it: the service
+schema ``campaign``, a search's trace as schema ``search``, file access confined to the
+campaign's ``.cache/tables/`` and ``_search/``, and the tables the statement names built
+first for the runs it narrows to. Every caller reuses it: the service
 methods resolve the campaign dir the same way (``campaign_dir`` under the results root), and
 the MCP tools reach it through the service — so CLI, MCP, and the web UI query results
 identically, and while a campaign is still running. User-declared plots (``visualization.results.data_browser.plots`` in the ``.vast``
