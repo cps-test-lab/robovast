@@ -282,8 +282,9 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     what is still missing, up to :data:`TABLE_BUILD_ATTEMPTS` times in all, after a pause that
     grows from :data:`TABLE_BUILD_PAUSE_S` and that a stop ends, and then fails the batch,
     raising :class:`TableBuildFailed` with its reason: building the batch here instead would
-    put the decoding back on the service that the builder exists to keep it off. One that stops because *should_stop* says so builds nothing more, and nor do the
-    worker processes, which finish the runs they have and start no other.
+    put the decoding back on the service that the builder exists to keep it off. One that
+    stops because *should_stop* says so builds nothing more, and nor do the worker processes,
+    which finish the runs they have and start no other.
     """
     from robovast_decode.build import unsettled  # noqa: PLC0415
 
