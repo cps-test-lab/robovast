@@ -91,8 +91,8 @@ TRACE_SCHEMA = "search"
 #: costs more than it saves.
 _IN_PROCESS = 2
 
-#: While worker processes build, what they built is entered in the manifest at most this
-#: often: a reader sees progress, and the manifest is not rewritten once per run.
+#: While worker processes build, what they built is committed as one catalog segment at most
+#: this often: a reader sees progress, and the catalog does not take a segment per run.
 _MERGE_EVERY_S = 2.0
 
 _MACROS = (
