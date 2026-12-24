@@ -70,10 +70,10 @@ from robovast_decode.layout import SEARCH_TRACE, decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
-from robovast_decode.tables import (LIVE_STALE_S, TABLES_DIR, RunCatalog, cache_root,
-                                    commit_segment, compacted_runs, generation, merge_fragments,
-                                    read_manifest, remove_files, run_fragment, schema_of,
-                                    written_here)
+from robovast_decode.tables import (CLEARED, LIVE_STALE_S, TABLES_DIR, CatalogCleared,
+                                    RunCatalog, cache_root, commit_segment, compacted_runs,
+                                    generation, read_manifest, remove_files, run_fragment,
+                                    schema_of, written_here)
 
 from . import record, views
 from .statement import Narrowing, QueryError, Statement, parse
@@ -91,8 +91,8 @@ TRACE_SCHEMA = "search"
 #: costs more than it saves.
 _IN_PROCESS = 2
 
-#: While worker processes build, what they built is committed as one catalog segment at most
-#: this often: a reader sees progress, and the catalog does not take a segment per run.
+#: While worker processes build, what they built is committed at most this often, a segment
+#: per run: a reader sees progress, and the parent commits in a few passes, not after each run.
 _MERGE_EVERY_S = 2.0
 
 _MACROS = (
@@ -207,6 +207,8 @@ class _Merger:
         #: ``{campaign dir: the generation its runs were built in}``: what a clear since
         #: removed is not committed.
         self.generations = generations
+        #: ``(campaign dir, run key)`` of the runs a clear refused the commit of.
+        self.cleared: set = set()
         self.pending: Dict[str, List[Tuple[dict, List[str]]]] = {}
         self.last = time.monotonic()
 
@@ -216,11 +218,16 @@ class _Merger:
             self.flush()
 
     def flush(self) -> None:
+        # A segment per run, as a build in this process commits it: a reader of one run, or
+        # the next build of one, then reads that run's entries and not its batch-mates'.
         for campaign_dir, done in self.pending.items():
-            segment = {"schemas": {}, "tables": {}}
-            merge_fragments(segment, (fragment for fragment, _ in done))
-            commit_segment(campaign_dir, segment, since=self.generations[campaign_dir])
-            remove_files(campaign_dir, [rel for _, superseded in done for rel in superseded])
+            for fragment, superseded in done:
+                try:
+                    commit_segment(campaign_dir, fragment, since=self.generations[campaign_dir])
+                except CatalogCleared as exc:
+                    self.cleared.update((campaign_dir, key) for key in exc.runs)
+                else:
+                    remove_files(campaign_dir, superseded)
         self.pending.clear()
         self.last = time.monotonic()
 
@@ -244,6 +251,8 @@ class Engine:
                  in_process: int = _IN_PROCESS,
                  should_stop: Optional[Callable[[], bool]] = None):
         self.scopes = list(scopes)
+        #: ``(campaign dir, run key)`` of the runs a clear refused the built tables of.
+        self._cleared: set = set()
         if not self.scopes:
             raise ValueError("a query needs at least one campaign")
         for scope in self.scopes:
@@ -299,7 +308,7 @@ class Engine:
                     demanded.append((scope, table, run.key))
                     entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(
                         run.key)
-                    if settled(scope.campaign_dir, table, entry):
+                    if settled(scope.campaign_dir, table, entry, manifest, run.key):
                         # Final, or a live session is appending its parts as the run records:
                         # the query reads the parts written so far.
                         continue
@@ -318,7 +327,9 @@ class Engine:
             for done, (scope, config, key, todo, _) in enumerate(work, 1):
                 if self.should_stop is not None and self.should_stop():
                     return
-                build(scope.campaign_dir, tables=list(todo), runs=[key], config=config)
+                report = build(scope.campaign_dir, tables=list(todo), runs=[key], config=config)
+                if any(failed.get(key) == CLEARED for failed in report.failed.values()):
+                    self._cleared.add((scope.campaign_dir, key))
                 if self.progress:
                     self.progress(done, total)
             return
@@ -355,6 +366,7 @@ class Engine:
         finally:
             # What finished is entered even when a worker failed, so it is not built again.
             merger.flush()
+            self._cleared |= merger.cleared
 
     def build(self, tables: Optional[Iterable[str]] = None, *, compact: bool = True,
               progress: Optional[Callable[[str, int, int], None]] = None) -> "Built":
@@ -396,7 +408,9 @@ class Engine:
             if manifest is None:
                 manifest = manifests[scope] = self._view(scope)
             entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key) or {}
-            if entry.get("reason"):
+            if not entry and (scope.campaign_dir, key) in self._cleared:
+                problems.append(Problem(scope.campaign_id, table, key, CLEARED))
+            elif entry.get("reason"):
                 problems.append(Problem(scope.campaign_id, table, key, entry["reason"],
                                         partial=bool(entry.get("files"))))
         return problems

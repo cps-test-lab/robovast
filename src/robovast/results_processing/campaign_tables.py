@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -246,6 +247,21 @@ def build_tables(campaign_dir: str, tables: List[str], *,
 #: only for what is still missing.
 TABLE_BUILD_ATTEMPTS = 3
 
+#: Seconds a batch waits before its second attempt at the cluster build, doubled before each
+#: one after: long enough for what fails for a while and then passes -- an image being pulled,
+#: a node coming back -- to pass before the batch fails by name.
+TABLE_BUILD_PAUSE_S = 30.0
+
+
+def _pause(seconds: float, should_stop: Optional[Callable[[], bool]]) -> bool:
+    """Wait *seconds*, or until *should_stop* says so; whether it did."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if should_stop is not None and should_stop():
+            return True
+        time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+    return bool(should_stop is not None and should_stop())
+
 
 class TableBuildFailed(RuntimeError):
     """The backend's table builder failed: what was asked of it is not built."""
@@ -263,10 +279,10 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     (:meth:`~robovast.execution.backends.ExecutionBackend.table_builder`), which builds them
     where the runs ran and enters them as segments of their own; without one they are built
     by worker processes, never in the calling thread. A builder that fails is asked again for
-    what is still missing, up to :data:`TABLE_BUILD_ATTEMPTS` times in all, and then fails
-    the batch, raising :class:`TableBuildFailed` with its reason: building the batch here
-    instead would put the decoding back on the service that the builder exists to keep it
-    off. One that stops because *should_stop* says so builds nothing more, and nor do the
+    what is still missing, up to :data:`TABLE_BUILD_ATTEMPTS` times in all, after a pause that
+    grows from :data:`TABLE_BUILD_PAUSE_S` and that a stop ends, and then fails the batch,
+    raising :class:`TableBuildFailed` with its reason: building the batch here instead would
+    put the decoding back on the service that the builder exists to keep it off. One that stops because *should_stop* says so builds nothing more, and nor do the
     worker processes, which finish the runs they have and start no other.
     """
     from robovast_decode.build import unsettled  # noqa: PLC0415
@@ -319,6 +335,11 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                         f"the batch's tables could not be built on the cluster in "
                         f"{TABLE_BUILD_ATTEMPTS} attempts, {len(missing)} run(s) still lacking "
                         f"them: {exc}") from exc
+                wait = TABLE_BUILD_PAUSE_S * 2 ** (attempt - 1)
+                output(f"  the cluster build failed ({exc}); trying again in {wait:g} s")
+                if _pause(wait, should_stop):
+                    output("The batch's table build stopped")
+                    return settled_now()
                 continue
             return settled_now()
     output(f"Building {what} of {len(todo)} run(s) in worker processes")

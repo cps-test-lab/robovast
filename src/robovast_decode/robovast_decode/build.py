@@ -70,7 +70,7 @@ from .layout import YAML_LOADER, job_links, run_dirs, runs_of_jobs
 from .recording_topics import (UNREADABLE, BagClock, bridge_topics, decode_recording,
                                promised_topics)
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
-from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
+from .tables import (CLEARED, FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
                      written_here)
 
@@ -413,7 +413,13 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
                     _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
                                         catalog, demanded=tables is not None)
             finally:
-                catalog.commit()
+                if not catalog.commit():
+                    # Cleared under it: what it built is not there, and is not reported so.
+                    for table, keys in list(report.built.items()):
+                        if run.key in keys:
+                            keys.remove(run.key)
+                            report.failed.setdefault(table, {})[run.key] = CLEARED
+                    report.built = {t: k for t, k in report.built.items() if k}
     if wanted_tables is not None:
         report.unknown = [t for t in wanted_tables
                           if t not in known_tables and t not in truth_inputs]
@@ -782,14 +788,19 @@ def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
     return sum(entry.get("sources", {}).values()) == size
 
 
-def settled(campaign_dir: str, table: str, entry: Optional[dict]) -> bool:
+def settled(campaign_dir: str, table: str, entry: Optional[dict],
+            manifest: Optional[dict] = None, run_key: Optional[str] = None) -> bool:
     """Whether a reader may take *entry* as it is, without asking for a build.
 
     It may when this decoder wrote it under this contract and it is final (``complete``), or a
     live session's whose stamp is fresh. A final entry that carries a reason, and the
     recording report, are measured against their sources once more: the run's container
     writes the definitions sidecar after its verdict, so a sidecar can come after the entry
-    was final and decode what it could not.
+    was final and decode what it could not. A source that is a file is measured on disk; one
+    that is another of the run's tables (``table:<name>``), as a derived table's are, against
+    the rows *manifest* holds for *run_key* -- so a run that cannot give a derived table is
+    told so once, not built again at every read; the derivation's own configuration
+    (``source:...``) is what the entry was keyed on and is taken as it is.
     """
     if not written_here(entry):
         return False
@@ -798,6 +809,16 @@ def settled(campaign_dir: str, table: str, entry: Optional[dict]) -> bool:
     if not (entry.get("reason") or table == RECORDING_TABLE):
         return True
     for rel, size in entry.get("sources", {}).items():
+        if rel.startswith("source:"):
+            continue
+        if rel.startswith("table:"):
+            if manifest is None or run_key is None:
+                return False
+            held = (manifest.get("tables", {}).get(rel[len("table:"):], {}).get("runs", {})
+                    .get(run_key) or {})
+            if held.get("rows", 0) != size:
+                return False
+            continue
         path = os.path.join(campaign_dir, rel)
         now = (source_size(path) if os.path.isdir(path)
                else os.path.getsize(path) if os.path.isfile(path) else None)
@@ -885,7 +906,7 @@ def unsettled(campaign_dir: str, runs: Iterable[str], tables: Optional[Iterable[
     for key in runs:
         for table in sorted(wanted[key]):
             entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key)
-            if not settled(campaign_dir, table, entry):
+            if not settled(campaign_dir, table, entry, manifest, key):
                 out.append(key)
                 break
     return out

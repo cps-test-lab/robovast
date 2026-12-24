@@ -454,8 +454,10 @@ def test_a_clear_while_a_build_writes_leaves_no_mark_of_nothing(tmp_path, monkey
         real(self)
 
     monkeypatch.setattr(tables.FileCatalog, "commit", commit)
-    build(str(campaign), tables=["metrics"])
+    report = build(str(campaign), tables=["metrics"])
     assert cleared == ["cfg/10"]
+    assert "metrics" not in report.built, "a refused commit is not reported built"
+    assert report.failed["metrics"]["cfg/10"] == tables.CLEARED
     root = Path(cache_root(str(campaign)))
     assert not [p for p in root.rglob("*") if p.is_file() and "runs" in p.parts]
     assert not list(root.rglob("*.parquet"))
@@ -494,3 +496,96 @@ def test_a_clear_waits_for_a_commit_under_way(tmp_path, monkeypatch):
     builder.join(30)
     clearer.join(30)
     assert read_manifest(str(campaign), keys=["cfg/10"])["tables"] == {}
+
+
+def test_a_build_that_replaces_a_planned_file_while_it_is_read_leaves_the_table(tmp_path,
+                                                                                 monkeypatch):
+    """A build commits and removes the run file a compaction planned to read: the compaction
+    leaves that table as it is, compacts the others and does not fail."""
+    from robovast_decode import compact as compact_module
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    (campaign / "cfg" / "10" / "other.csv").write_text("x\n1\n")
+    (campaign / "cfg" / "11" / "other.csv").write_text("x\n2\n")
+    build(str(campaign), tables=["metrics", "other"])
+    real = compact_module._schema
+    raced = []
+
+    def reading(root, plan):
+        if plan.table == "metrics" and not raced:
+            raced.append(plan.table)
+            (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+            build(str(campaign), tables=["metrics"], runs=["cfg/10"])  # replaces, removes
+        return real(root, plan)
+
+    monkeypatch.setattr(compact_module, "_schema", reading)
+    report = compact(str(campaign))
+    assert raced and "metrics" in report.skipped and report.compacted == {"other": 2}
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2 and (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
+
+
+def test_a_bulk_build_whose_commit_a_clear_refused_says_so(tmp_path, monkeypatch):
+    from robovast_data import Engine, Scope
+    from robovast_data import engine as engine_module
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, range(10, 14))
+    real = engine_module._Merger.flush
+
+    def flush(self):
+        if self.pending:
+            with tables.manifest_lock(str(campaign)):
+                tables.clear_catalog(str(campaign))
+        real(self)
+
+    monkeypatch.setattr(engine_module._Merger, "flush", flush)
+    problems = Engine([Scope(str(campaign))], workers=2).ensure(["metrics"])
+    assert problems and all(p.reason == tables.CLEARED for p in problems)
+    assert read_manifest(str(campaign))["tables"] == {}
+
+
+def test_a_segment_left_unmarked_by_a_crash_is_dropped_once_stale_with_its_file(tmp_path):
+    """A committer that died between the rename and the marks leaves a segment no reader of
+    its runs finds; once older than the live stamp's staleness it goes, with its file."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = Path(cache_root(str(campaign)))
+    entry = dict(read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]
+                 ["cfg/10"])
+    orphan = root / "tables" / "metrics" / "cfg" / "10-deadbeef0000.parquet"
+    orphan.write_bytes((root / entry["files"][0]).read_bytes())
+    stale = f"{tables.time.time_ns() - 3600 * 10**9:020d}-deadbeef"
+    tables._write_json(str(root / SEGMENTS_DIR / f"{stale}.json"), {
+        "version": tables.CATALOG_VERSION,
+        "tables": {"metrics": {"runs": {"cfg/10": {**entry, "files": [
+            str(orphan.relative_to(root))]}}}}})
+    fresh = tables._new_seq()
+    tables._write_json(str(root / SEGMENTS_DIR / f"{fresh}.json"), {
+        "version": tables.CATALOG_VERSION, "tables": {"other": {"runs": {"cfg/10": entry}}}})
+    tables.drop_superseded(str(campaign))
+    names = {p.stem for p in (root / SEGMENTS_DIR).iterdir()}
+    assert stale not in names and not orphan.exists(), "the abandoned one went, with its file"
+    assert fresh in names, "one being committed now stays"
+
+
+def test_a_campaign_wide_segment_being_committed_keeps_the_one_it_replaces(tmp_path):
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    first = {"schemas": {}, "tables": {}}
+    tables.record_campaign_table(first, "run_health", files=[], rows=0,
+                                 schema=pa.schema([("x", pa.int64())]), sources={})
+    old = tables.commit_segment(str(campaign), first)
+    newer = tables._new_seq([old])
+    tables._write_json(str(root / SEGMENTS_DIR / f"{newer}.json"),
+                       {"version": tables.CATALOG_VERSION, "tables": first["tables"]})
+    tables.drop_superseded(str(campaign))
+    assert {p.stem for p in (root / SEGMENTS_DIR).iterdir()} == {old, newer}

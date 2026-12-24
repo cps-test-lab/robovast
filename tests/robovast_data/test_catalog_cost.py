@@ -19,11 +19,16 @@ from tests.robovast_decode.test_catalog_cost import (FLOOR, LARGE, SLACK, SMALL,
                                                      forget_what_was_read, make_runs)
 
 
-def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch, compacted: bool) -> dict:
+def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch, how: str) -> dict:
     campaign = tmp_path / f"camp-{built}"
     make_runs(campaign, range(100, 100 + built))
     write_store(campaign, {"cfg": {"runs": {i: "passed" for i in range(100, 100 + built)}}})
-    build(str(campaign), tables=["metrics"])
+    if how == "bulk":
+        # Worker processes, their runs committed by the parent in passes.
+        Engine([Scope(str(campaign))], workers=2).ensure(["metrics"])
+    else:
+        build(str(campaign), tables=["metrics"])
+    compacted = how == "compacted"
     if compacted:
         compact(str(campaign))
     forget_what_was_read()
@@ -35,12 +40,11 @@ def cost_of_reading_one_run(tmp_path: Path, built: int, monkeypatch, compacted: 
     return tally
 
 
-@pytest.mark.parametrize("compacted", [False, True], ids=["built", "compacted"])
+@pytest.mark.parametrize("how", ["built", "bulk", "compacted"])
 def test_reading_one_run_costs_the_same_catalog_bytes_in_a_larger_campaign(tmp_path,
-                                                                            monkeypatch,
-                                                                            compacted):
-    small = cost_of_reading_one_run(tmp_path, SMALL, monkeypatch, compacted)
-    large = cost_of_reading_one_run(tmp_path, LARGE, monkeypatch, compacted)
+                                                                            monkeypatch, how):
+    small = cost_of_reading_one_run(tmp_path, SMALL, monkeypatch, how)
+    large = cost_of_reading_one_run(tmp_path, LARGE, monkeypatch, how)
     assert small["written"] == large["written"] == 0, "reading a built run wrote the catalog"
     assert large["read"] <= small["read"] * SLACK + FLOOR, (
         f"reading one run read {large['read']} catalog bytes in a campaign of {LARGE} runs "

@@ -192,8 +192,19 @@ def test_a_stop_that_ends_the_builder_builds_nothing_after_it(tmp_path, monkeypa
     assert not built, "the batch was built by worker processes after the stop"
 
 
+@pytest.fixture(name="pauses", autouse=True)
+def _pauses(monkeypatch):
+    """The pauses between cluster attempts, recorded rather than waited."""
+    from robovast.results_processing import campaign_tables
+
+    waited = []
+    monkeypatch.setattr(campaign_tables, "_pause",
+                        lambda seconds, should_stop: waited.append(seconds) or False)
+    return waited
+
+
 def test_a_failing_builder_fails_the_batch_by_name_and_builds_nothing_here(tmp_path,
-                                                                          monkeypatch):
+                                                                          monkeypatch, pauses):
     """Building the batch in the controller's process instead would put the decoding back
     where the builder exists to keep it off."""
     from robovast.results_processing.campaign_tables import TableBuildFailed
@@ -207,7 +218,37 @@ def test_a_failing_builder_fails_the_batch_by_name_and_builds_nothing_here(tmp_p
                            table_builder=backend.table_builder(str(tmp_path)),
                            should_stop=lambda: False, output=lambda _line: None)
     assert len(backend.calls) == 3, "asked a bounded number of times"
+    assert pauses == [30.0, 60.0], "a pause that grows between the attempts"
     assert not built
+
+
+def test_a_stop_during_the_pause_ends_the_build_without_another_attempt(tmp_path,
+                                                                       monkeypatch):
+    from robovast.results_processing import campaign_tables
+
+    backend = _Failing()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=1, options=None)
+    stopped = []
+    monkeypatch.setattr(campaign_tables, "_pause",
+                        lambda seconds, should_stop: stopped.append(seconds) or True)
+    assert build_batch_tables(str(tmp_path), ["a/0"], ["metrics"],
+                              table_builder=backend.table_builder(str(tmp_path)),
+                              should_stop=lambda: bool(stopped),
+                              output=lambda _line: None) == []
+    assert len(backend.calls) == 1
+
+
+def test_the_pause_waits_and_a_stop_ends_it_early(monkeypatch):
+    import time
+
+    monkeypatch.undo()                          # the real pause, not the recorded one
+    from robovast.results_processing.campaign_tables import _pause
+
+    start = time.monotonic()
+    assert _pause(0.3, lambda: False) is False and time.monotonic() - start >= 0.3
+    start = time.monotonic()
+    assert _pause(30, lambda: True) is True and time.monotonic() - start < 1
 
 
 def test_a_builder_that_fails_and_then_succeeds_is_asked_only_for_what_is_missing(tmp_path):
@@ -292,3 +333,28 @@ def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(
     first, last = per_batch[0], per_batch[-1]
     assert last <= first * 1.10 + 64, (
         f"a batch's build moved {last} catalog bytes in the last batch and {first} in the first")
+
+
+def test_a_run_that_cannot_give_a_derived_table_is_asked_for_it_once(tmp_path, monkeypatch):
+    """A run with no poses has no ground truth, and says why: that answer is final, so the
+    run is not sent to the builder again at the next batch, nor built again when read."""
+    backend = _Backend()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=1, options=None)
+    builder = backend.table_builder(str(tmp_path))
+    for _ in range(2):
+        build_batch_tables(str(tmp_path), ["a/0"], ["ground_truth_poses"],
+                           table_builder=builder, output=lambda _line: None)
+    assert backend.calls == [(["ground_truth_poses"], ["a/0"])]
+    entry = read_manifest(str(tmp_path), keys=["a/0"])["tables"]["ground_truth_poses"][
+        "runs"]["a/0"]
+    assert entry["complete"] and entry["reason"]
+
+    from robovast_data import Engine, Scope
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the run's ground truth was built again on a read")
+
+    monkeypatch.setattr("robovast_data.engine.build", refuse)
+    problems = Engine([Scope(str(tmp_path), "a", 0)], workers=1).ensure(["ground_truth_poses"])
+    assert [p.table for p in problems] == ["ground_truth_poses"]
