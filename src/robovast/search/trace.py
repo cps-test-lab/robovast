@@ -24,7 +24,8 @@ under ``_search/`` at the campaign's root:
 
 ``_search/<batch>/<table>.parquet``, one file per batch (``batch-<n>``, or
 ``batch-<n>/reps-<k>`` for a batch run in groups of repetitions) and table a step produced,
-each row naming its run (``campaign_id``, ``config_name``, ``run_id``), its batch
+each row naming its run (``config_name``, ``run_id``; a reader adds the ``campaign_id`` of
+the campaign the file is in), its batch
 (``batch``, ``batch_id`` -- the ``batch`` row of ``campaign.db``) and the ``step`` that
 produced it. A file is written whole, once a batch's steps have run; a batch resumed
 mid-way writes its group's files again, since what it scored before never counted.
@@ -78,8 +79,13 @@ def write_trace(campaign_dir: str, batch: str, batch_id: int,
 
 
 def _stamped(rows: pa.Table, batch: str, batch_id: int, step: str) -> pa.Table:
-    """*rows* with the batch and step they came from, after the columns that name the run."""
-    lead = [n for n in ("campaign_id", "config_name", "run_id") if n in rows.column_names]
+    """*rows* with the batch and step they came from, after the columns that name the run.
+
+    No ``campaign_id``: a reader takes it from the campaign the file is in, so a campaign
+    renamed or copied under another name still reads as itself.
+    """
+    rows = rows.drop([c for c in ("campaign_id",) if c in rows.column_names])
+    lead = [n for n in ("config_name", "run_id") if n in rows.column_names]
     rest = [n for n in rows.column_names if n not in lead and n not in TRACE_COLUMNS]
     count = rows.num_rows
     columns = {name: rows.column(name) for name in lead}

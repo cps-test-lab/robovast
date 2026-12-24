@@ -1188,12 +1188,15 @@ campaign-level ``postprocessing_steps`` table beside one row per decoded table.
 :meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.derive`,
 a row per run naming it in ``config_name`` and ``run_id``. It is handed ``data`` -- the runs'
 tables through ``robovast-data``, with what an earlier step of the same pass handed over
-under its table's name, and ``data.of_run(run)`` for one run -- the runs (each with
-``config_name``, ``run_id`` and ``path``) and the ``.vast``'s directory, and reads nothing
-else and writes nothing. The driver keeps the rows: a search's batch as its trace, the
-campaign's end as each run's ``<table>.csv``, which *is* that run's table (a run's ``*.csv``
-or ``*.jsonl`` is a table named after the file's stem, :mod:`robovast_decode.authored`), and is
-recorded as postprocessing's output. A search's ``postprocessing:`` takes only such steps;
+under its table's name, ``data.of_run(run)`` for one run, and ``data.report(line)`` to say
+what it found into the batch's or the campaign's log -- the runs (each with ``config_name``,
+``run_id`` and ``path``) and the ``.vast``'s directory, and reads nothing else and writes
+nothing. A row names its run by text and an integer. The driver keeps the rows: a search's
+batch as its trace, the campaign's end as each run's ``<table>.csv``, which *is* that run's
+table (a run's ``*.csv`` or ``*.jsonl`` is a table named after the file's stem,
+:mod:`robovast_decode.authored`), and is recorded as postprocessing's output. Only
+postprocessing's own files are written over or removed: a run that recorded a file of that
+name refuses the step, naming the file. A search's ``postprocessing:`` takes only such steps;
 ``vast config validate`` refuses another. ``robovast_nav``'s ``nav2_bt_tree`` is the
 reference: it reads ``nav2_behavior_tree`` and hands over ``nav2_behaviors``. A step that
 does other work -- calling an external tool, archiving -- implements ``__call__`` and runs at

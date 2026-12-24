@@ -45,7 +45,6 @@ each sample is exact. ``contact_monitor`` reports a real contact force, so it de
 whether a run failed; clearance only grades how close it came.
 """
 
-import logging
 import math
 from pathlib import Path
 from typing import Tuple
@@ -55,8 +54,6 @@ import pandas as pd
 from robovast.common.campaign_data import read_scenario_config
 from robovast.results_processing.postprocessing_plugins import \
     BasePostprocessingPlugin
-
-logger = logging.getLogger(__name__)
 
 #: The columns of a run's row, in order.
 METRICS = ('min_clearance', 'duration_s', 'final_distance_to_goal', 'collided',
@@ -225,11 +222,10 @@ class NavMetrics(BasePostprocessingPlugin):
         # would otherwise look like one whose cells all happened to score the same -- which
         # is exactly what a search would then optimise.
         if missing:
-            logger.warning("NavMetrics: %d run(s) had no ground-truth track in %s",
-                           missing, poses)
+            data.report(f"{missing} run(s) had no ground-truth track in {poses}")
         if no_clearance:
-            logger.warning("NavMetrics: %d run(s) recorded no /clearance -- is "
-                           "clearance_monitor in the world and the topic recorded "
-                           "(execution.recording.ros2.topics)?", no_clearance)
+            data.report(f"{no_clearance} run(s) recorded no /clearance -- is clearance_monitor "
+                        f"in the world and the topic recorded "
+                        f"(execution.recording.ros2.topics)?")
         return {'nav_metrics': pd.DataFrame(rows, columns=['config_name', 'run_id',
                                                             *METRICS])}

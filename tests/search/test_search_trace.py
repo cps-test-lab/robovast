@@ -109,8 +109,7 @@ def test_each_batch_keeps_its_trace_under_its_own_place_and_none_in_the_runs(sea
     run_files = sorted(p.name for p in campaign.glob("c*/*/*") if p.is_file())
     assert set(run_files) == {"samples.csv", "test.xml"}, "a step writes nothing into a run"
     rows = pq.read_table(campaign / "_search" / "batch-1" / "speeds.parquet")
-    assert rows.column_names[:6] == ["campaign_id", "config_name", "run_id", "batch",
-                                     "batch_id", "step"]
+    assert rows.column_names[:5] == ["config_name", "run_id", "batch", "batch_id", "step"]
     assert set(rows.column("batch").to_pylist()) == {"batch-1"}
     assert set(rows.column("step").to_pylist()) == {"./steps.py:Speeds"}
 
@@ -178,3 +177,60 @@ def test_a_batch_run_again_keeps_only_what_its_steps_handed_over_this_time(tmp_p
     write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"})
     assert sorted(p.name for p in (tmp_path / "_search" / "batch-0").iterdir()) == [
         "a.parquet"]
+
+
+def test_each_group_of_repetitions_keeps_its_own_runs_in_its_trace(tmp_path):
+    """A batch run in groups of repetitions keeps a trace per group, each holding the runs
+    of that group's configurations once, so a query over the trace counts each run once."""
+    from robovast.search.types import ParamSet
+    from tests.search.test_loop_and_store import _Fixed
+
+    (tmp_path / "steps.py").write_text(STEP)
+    cfg = _cfg(batches=1)
+    sets = [ParamSet(values={"x": 0.1}, n_reps=1), ParamSet(values={"x": 0.2}, n_reps=1),
+            ParamSet(values={"x": 0.3}, n_reps=2)]
+    controller = CampaignController(
+        campaign_id="camp", results_dir=str(tmp_path), runs=2, backend=_Backend(),
+        options=RunOptions(), store=CampaignStore(tmp_path / "camp" / STORE_FILENAME),
+        campaign_config_dump={"version": 1}, vast_dir=str(tmp_path),
+        strategy=_Fixed(cfg, sets), evaluator=Evaluator(cfg, str(tmp_path)),
+        compose=_Compose(), per_batch=3, stop_conditions=build_stop_conditions(cfg),
+        postprocessing=["./steps.py:Speeds"])
+    controller.run()
+    campaign = tmp_path / "camp"
+    one = pq.read_table(campaign / "_search" / "batch-0" / "reps-1" / "speeds.parquet")
+    two = pq.read_table(campaign / "_search" / "batch-0" / "reps-2" / "speeds.parquet")
+    assert sorted(set(one.column("config_name").to_pylist())) == sorted(
+        f"c{ps.id}" for ps in sets[:2])
+    assert set(two.column("config_name").to_pylist()) == {f"c{sets[2].id}"}
+    rows = Engine([Scope(str(campaign))], workers=1).arrow(
+        "SELECT config_name, run_id, count(*) AS n FROM search.speeds GROUP BY 1, 2")
+    assert rows.num_rows == 4 and set(rows.column("n").to_pylist()) == {1}
+
+
+def test_a_copied_campaign_reads_its_trace_as_its_own(searched, tmp_path):
+    import shutil
+
+    campaign, _handed = searched
+    copy = tmp_path / "elsewhere" / "camp-copy"
+    shutil.copytree(campaign, copy)
+    ids = Engine([Scope(str(copy))], workers=1).arrow(
+        "SELECT DISTINCT campaign_id FROM search.speeds").column("campaign_id").to_pylist()
+    assert ids == ["camp-copy"]
+
+
+@pytest.mark.parametrize("run_id, config_name", [(["0"], ["c"]), ([0], [1])],
+                         ids=["text run_id", "numeric config_name"])
+def test_rows_that_name_their_run_by_other_types_are_refused(tmp_path, run_id, config_name):
+    import pandas as pd
+
+    from robovast.results_processing.postprocessing import derive_step
+
+    class Odd:
+        outputs = ("odd",)
+
+        def derive(self, data, runs, config_dir):
+            return {"odd": pd.DataFrame({"config_name": config_name, "run_id": run_id})}
+
+    with pytest.raises(ValueError, match="a run is named by text and an integer"):
+        derive_step(Odd(), "odd", {}, None, [], str(tmp_path), "camp")

@@ -43,7 +43,6 @@ Config (``results_processing.postprocessing``)::
 ``default_nav_to_pose_bt_xml``), or the tree won't match the log.
 """
 
-import logging
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -53,8 +52,6 @@ import pandas as pd
 
 from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
 from robovast_data import QueryError
-
-logger = logging.getLogger(__name__)
 
 #: The raw transition log this step reads.
 RAW_TABLE = "nav2_behavior_tree"
@@ -204,8 +201,8 @@ class Nav2BtTree(BasePostprocessingPlugin):
                           & ~transitions["node_name"].isin(node_names)).sum())
         if drift:
             # Counted and named: a tree whose transitions silently drop reads as a calm run.
-            logger.warning("nav2_bt_tree: %d log rows had no matching XML node (name drift) "
-                           "in %s", drift, xml_path)
+            data.report(f"{drift} log rows had no matching XML node (name drift) in "
+                        f"{xml_path}")
         frame = pd.DataFrame(rows, columns=["config_name", "run_id", *_BEHAVIORS_FIELDS])
         # A root's parent is no node: null, and every other an id, as the shared schema has it.
         frame["parent_id"] = pd.array([None if p in ("", None) else int(p)

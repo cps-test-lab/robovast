@@ -30,12 +30,13 @@ names them (:mod:`robovast_data`); nothing here converts or ingests. What runs a
 """
 import inspect
 import json
+import logging
 import os
 import re
 import tempfile
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 import pyarrow as pa
@@ -55,6 +56,8 @@ from robovast.results_processing.metadata import generate_campaign_metadata
 from robovast.results_processing.postprocessing_plugins import hands_rows_over
 from robovast_data import Data, Scope
 from robovast_decode.build import find_runs
+
+logger = logging.getLogger(__name__)
 
 POSTPROCESSING_GROUP = "robovast.postprocessing_commands"
 
@@ -168,12 +171,22 @@ def tables_read(commands, config_dir: str) -> Tuple[Optional[List[str]], List[st
 
 class StepData(Data):
     """What a step that hands rows over reads: the runs' tables, and what an earlier step of
-    the same pass produced, under its table's name (``table()``, ``sql()`` and ``tables``)."""
+    the same pass produced, under its table's name (``table()``, ``sql()`` and ``tables``).
 
-    def __init__(self, scopes, earlier: Dict[str, pd.DataFrame], **engine_options):
+    :meth:`report` is how the step says what it found -- runs it could not measure, a count a
+    reader should see -- into what the pass reports: the batch's or the campaign's log.
+    """
+
+    def __init__(self, scopes, earlier: Dict[str, pd.DataFrame],
+                 report: Optional[Callable[[str], None]] = None, **engine_options):
         super().__init__(scopes, **engine_options)
         self.earlier = earlier
+        self._report = report or (lambda line: logger.warning("%s", line))
         self._options = engine_options
+
+    def report(self, line: str) -> None:
+        """Say *line* where the pass reports what its steps did."""
+        self._report(line)
 
     def _frame(self, sql: str, params=None, tables=None) -> pd.DataFrame:
         return super()._frame(sql, params, {**self.earlier, **(tables or {})} or None)
@@ -195,7 +208,7 @@ class StepData(Data):
                               & (rows["run_id"] == run.run_id)]
                    for name, rows in self.earlier.items()}
         return StepData([Scope(self.scopes[0].campaign_dir, run.config_name, run.run_id)],
-                        earlier, **self._options)
+                        earlier, self._report, **self._options)
 
 
 def _row_scopes(campaign_dir: str, runs) -> list:
@@ -233,6 +246,15 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
         if absent:
             raise ValueError(f"{plugin_name}: the rows of {table} carry no {', '.join(absent)}; "
                              "every row names its run")
+        # A run_id of text names no run: every reader matches it against the runs' integers.
+        named = rows.schema.field("config_name").type
+        if rows.num_rows and not (pa.types.is_integer(rows.schema.field("run_id").type)
+                                  and (pa.types.is_string(named)
+                                       or pa.types.is_large_string(named))):
+            raise ValueError(
+                f"{plugin_name}: the rows of {table} name their run by config_name "
+                f"{rows.schema.field('config_name').type} and run_id "
+                f"{rows.schema.field('run_id').type}; a run is named by text and an integer")
         rows = rows.drop([c for c in ("campaign_id",) if c in rows.column_names])
         out[table] = rows.add_column(0, "campaign_id",
                                      pa.array([campaign_id] * rows.num_rows, pa.string()))
@@ -282,7 +304,8 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
                 "keeps what each batch derived as its trace: name the tables it produces "
                 "(outputs) and return their rows from derive()")
         output(f"[{i}/{len(commands)}] Deriving: {plugin_name}")
-        data = StepData(scopes, earlier, in_process=0) if scopes else None
+        data = (StepData(scopes, earlier, lambda line, step=plugin_name: output(
+            f"  {step}: {line}"), in_process=0) if scopes else None)
         try:
             handed = derive_step(plugin, plugin_name, params, data, runs, config_dir,
                                  campaign_id)
@@ -298,14 +321,51 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
     return success, rows, steps
 
 
+#: The first line of a run file a step's rows were kept in: a CSV preamble the decoder skips,
+#: and what tells such a file from one the run itself, or another tool, wrote.
+RUN_FILE_MARK = "# robovast postprocessing output: "
+
+
+def _ours(path: str, recorded: frozenset, rel: str) -> bool:
+    """Whether the run file at *path* is postprocessing's: named as its output by an earlier
+    pass's record, or written by a step's rows (its first line says so)."""
+    if rel in recorded:
+        return True
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.readline().startswith(RUN_FILE_MARK)
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
                      rows: Dict[str, pa.Table], runs) -> List[dict]:
     """Keep what a step handed over at the campaign's end as each run's own file,
     ``<run>/<table>.csv``, which is the run's table of that name; the provenance entries.
 
-    A run with no row has no file, and one an earlier pass wrote is removed.
+    Only postprocessing's own files are written over or removed -- a run with no row loses the
+    one an earlier pass wrote. A file of that name the run recorded, or anything else wrote,
+    is refused, naming it: the step's table and the run's file would be one table twice, and
+    the run's records are never written over.
     """
+    from robovast.execution.campaign_archive import \
+        postprocessing_outputs  # pylint: disable=import-outside-toplevel
     results_dir = os.path.dirname(os.path.normpath(campaign_dir))
+    recorded = postprocessing_outputs(campaign_dir)
+    collisions = []
+    for table in sorted(rows):
+        for run in runs:
+            path = os.path.join(run.path, f"{table}.csv")
+            rel = os.path.relpath(path, campaign_dir).replace(os.sep, "/")
+            if os.path.exists(path) and not _ours(path, recorded, rel):
+                collisions.append(rel)
+    if collisions:
+        shown = ", ".join(collisions[:3]) + (f" (+{len(collisions) - 3} more)"
+                                              if len(collisions) > 3 else "")
+        raise FileExistsError(
+            f"{plugin_name} hands over {', '.join(sorted(rows))}, and the runs already have a "
+            f"file of that name postprocessing did not write: {shown}. Rename the step's table, "
+            f"or the run's file.")
     entries = []
     for table, held in sorted(rows.items()):
         frame = held.to_pandas()
@@ -315,10 +375,13 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             path = os.path.join(run.path, f"{table}.csv")
             if mine.empty:
                 if os.path.exists(path):
-                    os.unlink(path)
+                    os.unlink(path)            # postprocessing's own, checked above
                 continue
             tmp = f"{path}.incoming"
-            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(tmp, index=False)
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(f"{RUN_FILE_MARK}{plugin_name}\n")
+                mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(
+                    fh, index=False)
             os.replace(tmp, path)
             entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
                             "plugin": plugin_name, "params": params})
@@ -785,7 +848,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                 try:
                     handed = derive_step(
                         plugin_func, plugin_name, params,
-                        StepData([Scope(campaign_dir)], earlier), runs, config_dir,
+                        StepData([Scope(campaign_dir)], earlier,
+                                 lambda line, step=plugin_name: output(f"  {step}: {line}")),
+                        runs, config_dir,
                         os.path.basename(campaign_dir))
                     entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs)
                 except Exception as exc:  # pylint: disable=broad-except

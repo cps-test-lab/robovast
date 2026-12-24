@@ -537,28 +537,33 @@ class Engine:
             where = " OR ".join(s.predicate() for s in self.scopes)
             con.execute(f"CREATE VIEW run_view AS SELECT * FROM ({run_view}) WHERE {where}")
 
-    def _trace_files(self) -> Dict[str, List[str]]:
-        """``{table: [files]}`` of the scopes' campaigns' search traces, batch by batch."""
-        out: Dict[str, List[str]] = {}
-        for campaign_dir in sorted({s.campaign_dir for s in self.scopes}):
-            root = os.path.join(campaign_dir, SEARCH_TRACE)
+    def _trace_files(self) -> Dict[str, Dict[str, List[str]]]:
+        """``{table: {campaign id: [files]}}`` of the scopes' campaigns' search traces, batch
+        by batch."""
+        out: Dict[str, Dict[str, List[str]]] = {}
+        for scope in {s.campaign_dir: s for s in self.scopes}.values():
+            root = os.path.join(scope.campaign_dir, SEARCH_TRACE)
             for directory, dirs, names in os.walk(root):
                 dirs.sort()
                 for name in sorted(names):
                     if name.endswith(".parquet"):
-                        out.setdefault(name[:-len(".parquet")], []).append(
-                            os.path.join(directory, name))
+                        out.setdefault(name[:-len(".parquet")], {}).setdefault(
+                            scope.campaign_id, []).append(os.path.join(directory, name))
         return out
 
-    def _define_trace(self, con, files: Dict[str, List[str]]) -> None:
+    def _define_trace(self, con, files: Dict[str, Dict[str, List[str]]]) -> None:
         """The search's trace as the ``search`` schema: a view per table over every batch's
-        file, narrowed to the scopes' runs."""
+        file, each row given the ``campaign_id`` of the campaign the file is in, narrowed to
+        the scopes' runs."""
         con.execute(f"CREATE SCHEMA {TRACE_SCHEMA}")
         where = ("" if all(s.whole for s in self.scopes)
                  else " WHERE " + " OR ".join(s.predicate() for s in self.scopes))
-        for table, paths in sorted(files.items()):
+        for table, by_campaign in sorted(files.items()):
+            parts = [f"SELECT {_quote(campaign_id)} AS campaign_id, * FROM {_read_parquet(paths)}"
+                     for campaign_id, paths in sorted(by_campaign.items())]
+            body = " UNION ALL BY NAME ".join(parts)
             con.execute(f"CREATE VIEW {TRACE_SCHEMA}.{_ident(table)} AS SELECT * FROM "
-                        f"{_read_parquet(paths)}{where}")
+                        f"({body}){where}")
 
     def _define_runs(self, con) -> None:
         parts = []

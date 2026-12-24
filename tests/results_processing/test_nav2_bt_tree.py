@@ -35,19 +35,20 @@ def _campaign(tmp_path):
     return root, config
 
 
-def _derive(root, config, **params):
+def _derive(root, config, reported=None, **params):
     runs = find_runs(str(root))
-    handed = derive_step(Nav2BtTree(), "nav2_bt_tree", params,
-                         StepData([Scope(str(root))], {}), runs, str(config), root.name)
+    data = StepData([Scope(str(root))], {}, (reported if reported is not None else []).append)
+    handed = derive_step(Nav2BtTree(), "nav2_bt_tree", params, data, runs, str(config),
+                         root.name)
     return handed["nav2_behaviors"].to_pandas()
 
 
-def test_each_run_gets_its_tree_as_the_nav2_behaviors_table(campaign, caplog):
+def test_each_run_gets_its_tree_as_the_nav2_behaviors_table(campaign):
     root, config = campaign
-    with caplog.at_level("WARNING", logger="robovast_nav.postprocessing"):
-        rows = _derive(root, config, bt_xml="files/bt.xml")
+    reported = []
+    rows = _derive(root, config, reported, bt_xml="files/bt.xml")
     assert sorted(set(rows["run_id"])) == [0, 1]
-    assert "name drift" in caplog.text
+    assert any("name drift" in line for line in reported), "drift is said where the pass says"
 
     behaviors = rows[(rows["config_name"] == "cfg") & (rows["run_id"] == 0)]
     raw = Campaign(str(root)).table("nav2_behavior_tree", config="cfg", run=0)

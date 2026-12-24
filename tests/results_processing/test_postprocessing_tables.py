@@ -244,6 +244,17 @@ def test_a_step_that_hands_rows_over_leaves_each_run_its_table_at_the_campaigns_
     skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
     assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")
 
+    # Run again, the step writes over its own files and removes those it no longer has a row
+    # for; a run's own file of that name is never written over, and the step is refused.
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    (root / "cfg-a" / "0" / "doubled.csv").write_text("twice\n99\n")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and "cfg-a/0/doubled.csv" in message
+    assert (root / "cfg-a" / "0" / "doubled.csv").read_text() == "twice\n99\n"
+
 
 def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
                                                                            monkeypatch):

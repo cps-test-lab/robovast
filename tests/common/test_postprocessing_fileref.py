@@ -85,3 +85,27 @@ def test_a_step_that_cannot_be_resolved_fails_the_step_not_the_batch(tmp_path):
                                     str(campaign), str(tmp_path), ["ca/0"], output=said.append)
     assert not ok and "marks" in rows
     assert any("missing.py:Nope" in line and "✗" in line for line in said)
+
+
+def test_what_a_step_reports_reaches_the_passs_output(tmp_path):
+    (tmp_path / "talks.py").write_text(textwrap.dedent("""\
+        import pandas as pd
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Talks(BasePostprocessingPlugin):
+            tables = ()
+            outputs = ("said",)
+
+            def derive(self, data, runs, config_dir):
+                data.report(f"{len(runs)} run(s) had nothing to measure")
+                return {"said": pd.DataFrame(columns=["config_name", "run_id"])}
+    """))
+    campaign = tmp_path / "campaign-x"
+    (campaign / "ca" / "0").mkdir(parents=True)
+    (campaign / "ca" / "0" / "test.xml").write_text("<testsuite/>")
+    (campaign / "_transient").mkdir()
+    (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
+    said = []
+    ok, _rows, _steps = derive_batch(["talks.py:Talks"], str(campaign), str(tmp_path),
+                                     ["ca/0"], output=said.append)
+    assert ok and "  talks.py:Talks: 1 run(s) had nothing to measure" in said
