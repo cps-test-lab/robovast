@@ -16,6 +16,7 @@ from robovast_decode.live import Batch, PartWriter
 from robovast_decode.tables import (LEGACY_MANIFEST, SEGMENTS_DIR, cache_root, commit_segment,
                                     read_manifest, record_campaign_table)
 
+from .conftest import run_table_file
 from .test_catalog_cost import make_runs
 
 
@@ -118,7 +119,7 @@ def test_a_cache_an_earlier_decoder_wrote_is_removed_by_name_and_rebuilt(tmp_pat
     assert not (root / "tables" / "metrics" / "cfg" / "10.parquet").exists()
     report = build(str(campaign), tables=["metrics"])
     assert report.built["metrics"] == ["cfg/10"]
-    assert os.path.isfile(root / "tables" / "metrics" / "cfg" / "10.parquet")
+    assert run_table_file(campaign, "metrics", "cfg", 10).is_file()
 
 
 def test_a_merge_into_an_earlier_cache_keeps_what_it_merged(tmp_path):
@@ -370,3 +371,91 @@ def test_a_run_built_again_while_parts_are_being_merged_is_not_lost(tmp_path, mo
     entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert (root / entry["files"][0]).is_file()
+
+
+def test_a_compaction_between_a_builds_write_and_its_commit_leaves_its_file(tmp_path,
+                                                                            monkeypatch):
+    """A build writes its run's file, then commits at the run's end; a compaction in between
+    removes the files it folded, and never the one the build is about to name."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = tables.FileCatalog.commit
+    raced = []
+
+    def commit(self):
+        if self._work is not None and not raced:
+            raced.append(self._key)
+            compact(str(campaign))              # the build's file is written, not committed
+        real(self)
+
+    (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+    monkeypatch.setattr(tables.FileCatalog, "commit", commit)
+    build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+    assert raced == ["cfg/10"]
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2
+    assert (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
+
+
+def test_a_clear_while_a_build_writes_leaves_no_mark_of_nothing(tmp_path, monkeypatch):
+    """A build writes its files, the tables are cleared, the build commits: what it wrote
+    belongs to the catalog the clear removed, so it commits nothing, and reading the run
+    then answers that it has nothing rather than fail."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    real = tables.FileCatalog.commit
+    cleared = []
+
+    def commit(self):
+        if self._work is not None and not cleared:
+            cleared.append(self._key)
+            with tables.manifest_lock(str(campaign)):
+                tables.clear_catalog(str(campaign))
+        real(self)
+
+    monkeypatch.setattr(tables.FileCatalog, "commit", commit)
+    build(str(campaign), tables=["metrics"])
+    assert cleared == ["cfg/10"]
+    root = Path(cache_root(str(campaign)))
+    assert not [p for p in root.rglob("*") if p.is_file() and "runs" in p.parts]
+    assert not list(root.rglob("*.parquet"))
+    assert read_manifest(str(campaign), keys=["cfg/10"])["tables"] == {}
+    monkeypatch.undo()
+    assert build(str(campaign), tables=["metrics"]).built["metrics"] == ["cfg/10"]
+
+
+def test_a_clear_waits_for_a_commit_under_way(tmp_path, monkeypatch):
+    """A clear never removes a segment between its rename and its marks."""
+    import threading
+
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    renamed, go = threading.Event(), threading.Event()
+    real_touch = tables._touch
+
+    def touch(path):
+        if not go.is_set():
+            renamed.set()
+            go.wait(30)
+        real_touch(path)
+
+    monkeypatch.setattr(tables, "_touch", touch)
+    builder = threading.Thread(target=build, args=(str(campaign),),
+                               kwargs={"tables": ["metrics"]})
+    builder.start()
+    renamed.wait(30)
+    clearer = threading.Thread(target=lambda: tables.clear_catalog(str(campaign)))
+    clearer.start()
+    clearer.join(0.5)
+    assert clearer.is_alive(), "the clear went ahead while a commit was half done"
+    go.set()
+    builder.join(30)
+    clearer.join(30)
+    assert read_manifest(str(campaign), keys=["cfg/10"])["tables"] == {}

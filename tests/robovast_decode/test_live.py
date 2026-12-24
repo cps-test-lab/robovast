@@ -25,7 +25,7 @@ from robovast_decode.live import Batch, LostOwnership, PartWriter, Session, Watc
 from robovast_decode.registry import SCENARIO_BAG, plan_for
 from robovast_decode.tables import CONTEXT_COLUMNS, live_update, read_manifest
 
-from .conftest import FIXTURE, NAV_CONFIG, make_campaign
+from .conftest import FIXTURE, NAV_CONFIG, is_run_file, make_campaign, run_table_file
 
 SEGMENT = FIXTURE / "0" / "rosbag2" / "rosbag2_0.mcap"
 TABLES = ["poses", "rosbag2_collision", "nav2_behavior_tree", "costmaps",
@@ -115,8 +115,7 @@ def reference(tmp_path, tables=tuple(TABLES), config=None):
     """What a whole build gives for the fixture, ``{table: arrow}``."""
     campaign = make_campaign(tmp_path / "reference")
     build(str(campaign), tables=list(tables), config=NAV_CONFIG if config is None else config)
-    root = campaign / ".cache" / "tables"
-    return {t: pq.read_table(root / t / "cfg" / "0.parquet") for t in tables}
+    return {t: pq.read_table(run_table_file(campaign, t, "cfg", 0)) for t in tables}
 
 
 def cuts(data: bytes, n: int):
@@ -247,11 +246,11 @@ def test_parts_are_named_in_the_manifest_and_merged_into_one_file_at_the_end(tmp
     for b in session.finish():
         writer.append(b)
     files = writer.finalise(session.sources())
-    assert files == ["tables/poses/cfg/0.parquet"]
+    assert len(files) == 1 and is_run_file(files[0], "poses", "cfg", 0)
     entry = _entry(campaign, "poses")
     assert entry["files"] == files and entry["complete"] is True and "live" not in entry
     assert not (campaign / ".cache" / "tables" / "poses" / "cfg" / "0").exists()
-    merged = pq.read_table(campaign / ".cache" / "tables" / "poses" / "cfg" / "0.parquet")
+    merged = pq.read_table(run_table_file(campaign, "poses", "cfg", 0))
     assert merged.num_rows == entry["rows"] == reference(tmp_path, ["poses"])["poses"].num_rows
     assert "orientation.yaw" in merged.column_names
     # A whole build now finds the entry current: same bytes, this decoder.
@@ -293,7 +292,8 @@ def test_a_build_leaves_a_live_entry_alone_and_takes_a_stale_one_whole(tmp_path)
     _abandon(campaign, "rosbag2_collision")
     build(str(campaign), tables=["rosbag2_collision"])
     entry = _entry(campaign, "rosbag2_collision")
-    assert entry["files"] == ["tables/rosbag2_collision/cfg/0.parquet"] and "live" not in entry
+    assert len(entry["files"]) == 1 and "live" not in entry
+    assert is_run_file(entry["files"][0], "rosbag2_collision", "cfg", 0)
     assert entry["rows"] == 40
     assert not (campaign / ".cache" / part[0]).exists(), "the parts a whole build supersedes go"
     writer.append(Batch("rosbag2_collision", rows))
@@ -325,7 +325,8 @@ def test_the_watcher_follows_a_run_pushes_batches_and_finalises_it(tmp_path):
     assert watcher.following("cfg/0") == set()
     for table in ("poses", "rosbag2_collision"):
         entry = _entry(campaign, table)
-        assert entry["complete"] is True and entry["files"] == [f"tables/{table}/cfg/0.parquet"]
+        assert entry["complete"] is True and len(entry["files"]) == 1
+        assert is_run_file(entry["files"][0], table, "cfg", 0)
     expected = reference(tmp_path, ["poses", "rosbag2_collision"])
     for table, rows in expected.items():
         pushed = pa.concat_tables([b.rows for b in seen if b.table == table],
@@ -413,8 +414,8 @@ def test_the_watcher_starts_over_when_a_build_took_its_table(tmp_path, caplog):
     assert len(_entry(campaign, "rosbag2_collision")["files"]) == 1
     _abandon(campaign, "rosbag2_collision")
     build(str(campaign), tables=["rosbag2_collision"])
-    assert _entry(campaign, "rosbag2_collision")["files"] == [
-        "tables/rosbag2_collision/cfg/0.parquet"]
+    (taken,) = _entry(campaign, "rosbag2_collision")["files"]
+    assert is_run_file(taken, "rosbag2_collision", "cfg", 0)
     bag.close()
     with caplog.at_level("WARNING", logger="robovast_decode.live"):
         watcher.changed([str(bag.segment)])
@@ -555,7 +556,7 @@ def test_derived_tables_are_rebuilt_whole_as_the_run_goes_and_stream_the_new_row
 
     # Derived at once, from the job's files as they are: one file, stamped live.
     entry = _entry(campaign, "run_log")
-    assert entry["files"] == ["tables/run_log/cfg/0.parquet"]
+    assert len(entry["files"]) == 1 and is_run_file(entry["files"][0], "run_log", "cfg", 0)
     assert entry["complete"] is False and "live" in entry
     first = _messages(seen)
     assert "Executing scenario 'nav-0'" in first
@@ -621,8 +622,8 @@ def test_a_live_derivation_finalised_equals_a_whole_build_and_is_left_alone(tmp_
     _job_files(replayed, lines)
     build(str(replayed), tables=DERIVED_TABLES, config=NAV_CONFIG)
     for table in DERIVED_TABLES:
-        live = pq.read_table(campaign / ".cache" / f"tables/{table}/cfg/0.parquet")
-        whole = pq.read_table(replayed / ".cache" / f"tables/{table}/cfg/0.parquet")
+        live = pq.read_table(run_table_file(campaign, table, "cfg", 0))
+        whole = pq.read_table(run_table_file(replayed, table, "cfg", 0))
         assert live.schema == whole.schema, table
         assert _sorted_rows(live) == _sorted_rows(whole), table
         streamed = pa.concat_tables([b.rows for b in seen if b.table == table],

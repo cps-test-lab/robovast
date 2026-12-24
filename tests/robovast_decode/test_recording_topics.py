@@ -19,6 +19,7 @@ import yaml
 from robovast_decode.build import available_tables, build
 from robovast_decode.registry import ROQSIM_TOPICS
 from robovast_decode.tables import read_manifest
+from .conftest import run_table_file
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bridge_run"
 SIMULATOR_TABLES = ["rosbag2_odom", "rosbag2_scan"]
@@ -36,7 +37,7 @@ def _campaign(root: Path, bag: str) -> Path:
 
 
 def _rows(campaign: Path, table: str, columns=None) -> list:
-    rows = pq.read_table(campaign / ".cache" / "tables" / table / "cfg" / "0.parquet").to_pylist()
+    rows = pq.read_table(run_table_file(campaign, table, "cfg", 0)).to_pylist()
     drop = {"campaign_id", "config_name", "run_id"}
     return [{k: v for k, v in r.items() if k not in drop and (columns is None or k in columns)}
             for r in rows]
