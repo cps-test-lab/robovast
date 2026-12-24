@@ -911,7 +911,9 @@ reference — via one shared resolver/runner. They are configured in two places:
   before ``extract``. The tables its steps say they read are built for the batch's runs
   first, where the runs ran -- in Jobs on a cluster -- and only for runs that lack them, so
   a batch resumed mid-way builds what is missing (:ref:`extending-postprocessing`). A stop
-  during that build stops the batch.
+  during that build stops the batch. A cluster build that fails is asked again for the runs
+  still missing, three times in all, after a pause of 30 s and then 60 s, and then the batch
+  fails, naming why.
 
 So a SUT writes **one** metrics plugin (e.g. ``./search/metrics.py:QuadMetrics``
 turning ``trajectory.csv`` into per-run ``metrics.csv``) and lists it in either or

@@ -305,7 +305,7 @@ class Engine:
                     demanded.append((scope, table, run.key))
                     entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(
                         run.key)
-                    if settled(scope.campaign_dir, table, entry):
+                    if settled(scope.campaign_dir, table, entry, manifest, run.key):
                         # Final, or a live session is appending its parts as the run records:
                         # the query reads the parts written so far.
                         continue
