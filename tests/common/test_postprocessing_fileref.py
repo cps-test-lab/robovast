@@ -109,3 +109,20 @@ def test_what_a_step_reports_reaches_the_passs_output(tmp_path):
     ok, _rows, _steps = derive_batch(["talks.py:Talks"], str(campaign), str(tmp_path),
                                      ["ca/0"], output=said.append)
     assert ok and "  talks.py:Talks: 1 run(s) had nothing to measure" in said
+
+
+        results_dir=str(campaign), config_dir=str(tmp_path), output=lambda *_: None)
+    assert ok
+    # Both runs got a metrics.csv, last command's tag wins.
+    for run in range(2):
+        p = campaign / "ca" / str(run) / "metrics.csv"
+        assert p.exists() and p.read_text().strip() == "v2"
+
+
+def test_a_step_that_cannot_be_resolved_reads_no_table_and_raises_nothing(tmp_path):
+    from robovast.results_processing.postprocessing import tables_read
+
+    _write_plugin(tmp_path)
+    _tables, undeclared = tables_read(["missing.py:Nope", "myplugin.py:MarkRuns"],
+                                      str(tmp_path))
+    assert "missing.py:Nope" not in undeclared

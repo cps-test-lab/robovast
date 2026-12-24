@@ -17,12 +17,13 @@ from robovast_decode.tables import CONTEXT_COLUMNS, read_manifest
 
 from .conftest import (NAV_CONFIG, ROQSIM_SAMPLES, make_campaign, make_roqsim_campaign,
                        write_roqsim_mcap)
+from .conftest import run_table_file
 
 ROQSIM_TRUTH = {"groups": [], "ground_truth": {"table": "sim_poses", "entity_kind": "robot"}}
 
 
 def _table(campaign, table, config="cfg", run_id=0):
-    return pq.read_table(campaign / ".cache" / "tables" / table / config / f"{run_id}.parquet")
+    return pq.read_table(run_table_file(campaign, table, config, run_id))
 
 
 def _entry(campaign, key="cfg/0"):

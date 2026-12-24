@@ -29,6 +29,7 @@ from robovast_decode.tables import CONTEXT_COLUMNS, read_manifest
 from .conftest import (ROQSIM_BODIES, ROQSIM_JOINTS, ROQSIM_POSE_FIELDS, ROQSIM_SAMPLES,
                        ROQSIM_WALL_START,
                        make_campaign, make_roqsim_campaign, write_roqsim_mcap)
+from .conftest import run_table_file
 
 TABLES = ["sim_poses", "joint_states", "clock_map", "sim_recording", "sim_entities"]
 
@@ -41,7 +42,7 @@ def _manifest(campaign):
 
 
 def _table(campaign, table, config="cfg", run_id=0) -> pa.Table:
-    return pq.read_table(campaign / ".cache" / "tables" / table / config / f"{run_id}.parquet")
+    return pq.read_table(run_table_file(campaign, table, config, run_id))
 
 
 def _without_context(table: pa.Table):

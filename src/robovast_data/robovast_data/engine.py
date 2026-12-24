@@ -71,7 +71,7 @@ from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
 from robovast_decode.tables import (LIVE_STALE_S, TABLES_DIR, RunCatalog, cache_root,
-                                    commit_segment, compacted_runs, merge_fragments,
+                                    commit_segment, compacted_runs, generation, merge_fragments,
                                     read_manifest, remove_files, run_fragment, schema_of,
                                     written_here)
 
@@ -203,7 +203,10 @@ def _build_one(campaign_dir: str, tables: Sequence[str], run_key: str, config: d
 class _Merger:
     """What worker processes built, committed to each campaign's catalog a segment at a time."""
 
-    def __init__(self):
+    def __init__(self, generations: Dict[str, str]):
+        #: ``{campaign dir: the generation its runs were built in}``: what a clear since
+        #: removed is not committed.
+        self.generations = generations
         self.pending: Dict[str, List[Tuple[dict, List[str]]]] = {}
         self.last = time.monotonic()
 
@@ -216,7 +219,7 @@ class _Merger:
         for campaign_dir, done in self.pending.items():
             segment = {"schemas": {}, "tables": {}}
             merge_fragments(segment, (fragment for fragment, _ in done))
-            commit_segment(campaign_dir, segment)
+            commit_segment(campaign_dir, segment, since=self.generations[campaign_dir])
             remove_files(campaign_dir, [rel for _, superseded in done for rel in superseded])
         self.pending.clear()
         self.last = time.monotonic()
@@ -319,7 +322,8 @@ class Engine:
                 if self.progress:
                     self.progress(done, total)
             return
-        merger = _Merger()
+        merger = _Merger({scope.campaign_dir: generation(scope.campaign_dir)
+                          for scope, *_rest in work})
         # Spawned, not forked: the caller may hold DuckDB's threads, which a fork copies
         # mid-flight.
         try:

@@ -188,8 +188,14 @@ def cache_root(campaign_dir: str) -> str:
 
 
 def run_table_path(campaign_dir: str, table: str, config_name: str, run_id) -> str:
-    """The file a run's finished table lives in, relative to the cache root."""
-    return os.path.join(TABLES_DIR, table, config_name, f"{run_id}.parquet")
+    """A new file for a run's finished table, relative to the cache root.
+
+    Every build of a run writes a file of its own name, so nothing that removes the file an
+    earlier build of the run wrote -- the build that supersedes it, or a compaction that
+    folded it -- can remove the file a later build is about to commit.
+    """
+    return os.path.join(TABLES_DIR, table, config_name,
+                        f"{run_id}-{uuid.uuid4().hex[:12]}.parquet")
 
 
 def run_part_path(campaign_dir: str, table: str, config_name: str, run_id, index: int) -> str:
@@ -586,19 +592,62 @@ def _touch(path: str) -> None:
         pass
 
 
-def commit_segment(campaign_dir: str, fragment: dict) -> Optional[str]:
+#: What a clear of the catalog writes anew: a commit started against an earlier one is of
+#: tables the clear removed.
+GENERATION = ".generation"
+
+
+def generation(campaign_dir: str) -> str:
+    """Which clearing of the campaign's catalog this is: a build reads it before it writes
+    and commits only if it is still the same."""
+    try:
+        with open(os.path.join(cache_root(campaign_dir), GENERATION), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+@contextmanager
+def _clear_guard(campaign_dir: str, exclusive: bool):
+    """Held shared by every commit and exclusively by a clear, so a clear never removes a
+    segment between its rename and its marks, nor a commit lands half in a cleared catalog."""
+    root = cache_root(campaign_dir)
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, ".clear.lock"), "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def commit_segment(campaign_dir: str, fragment: dict,
+                   since: Optional[str] = None) -> Optional[str]:
     """Add *fragment* -- entries in a manifest's shape -- to the campaign's catalog as a new
     segment; its name, or ``None`` for a fragment with no entry.
 
     No file that exists is written and no campaign-wide lock is taken: its schemas are
     stored once by content, the segment is renamed into place whole, then each run it holds
-    is marked so a reader of that run finds it.
+    is marked so a reader of that run finds it. *since* is the :func:`generation` the
+    fragment's files were written in: when the catalog was cleared after that, the fragment
+    is not committed and its files are removed, so no entry names a file the clear removed.
     """
     tables = {t: e for t, e in fragment.get("tables", {}).items()
               if e.get("runs") or "campaign" in e}
     if not tables:
         return None
     retire_earlier_cache(campaign_dir)
+    with _clear_guard(campaign_dir, exclusive=False):
+        if since is not None and generation(campaign_dir) != since:
+            remove_files(campaign_dir, [f for entry in tables.values()
+                                        for run in list(entry.get("runs", {}).values())
+                                        + [entry.get("campaign") or {}]
+                                        for f in run.get("files") or []])
+            return None
+        return _commit_segment(campaign_dir, fragment, tables)
+
+
+def _commit_segment(campaign_dir: str, fragment: dict, tables: dict) -> str:
     root = cache_root(campaign_dir)
     keys = sorted({key for entry in tables.values() for key in entry.get("runs", {})})
     campaign_wide = any("campaign" in entry for entry in tables.values())
@@ -771,11 +820,20 @@ def _unlink(path: str) -> None:
 
 def clear_catalog(campaign_dir: str) -> None:
     """Remove every table and the catalog that names them; the caller holds
-    :func:`manifest_lock`."""
+    :func:`manifest_lock`.
+
+    Between commits, never during one, and in a new :func:`generation`, so a build that wrote
+    its files before the clear commits nothing of them after it. The marks go before the
+    segments they name, so a reader sees a run's entries or none, never a mark of nothing.
+    """
     root = cache_root(campaign_dir)
-    for name in CATALOG_DIRS + (TABLES_DIR, LIVE_DIR):
-        shutil.rmtree(os.path.join(root, name), ignore_errors=True)
-    _unlink(os.path.join(root, LEGACY_MANIFEST))
+    with _clear_guard(campaign_dir, exclusive=True):
+        with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
+            fh.write(uuid.uuid4().hex)
+        for name in (RUNS_DIR, CAMPAIGN_MARKS_DIR, LIVE_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
+                     TABLES_DIR):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+        _unlink(os.path.join(root, LEGACY_MANIFEST))
     with _HELD_LOCK:
         _VIEWS.pop(root, None)
 
@@ -870,12 +928,14 @@ class FileCatalog:
         self._work: Optional[dict] = None
         self._before: Dict[tuple, int] = {}
         self._superseded: List[str] = []
+        self._generation = ""
 
     def focus(self, run_key: str) -> None:
         if self._key == run_key:
             return
         self.commit()
         self._key = run_key
+        self._generation = generation(self.campaign_dir)
         self._work = run_fragment(read_manifest(self.campaign_dir, keys=[run_key]), run_key)
         self._before = _identities(self._work)
 
@@ -893,7 +953,8 @@ class FileCatalog:
 
     def commit(self) -> None:
         if self._work is not None:
-            commit_segment(self.campaign_dir, changed_entries(self._work, self._before))
+            commit_segment(self.campaign_dir, changed_entries(self._work, self._before),
+                           since=self._generation)
             remove_files(self.campaign_dir, self._superseded)
         self._key, self._work, self._before, self._superseded = None, None, {}, []
 
@@ -1127,12 +1188,13 @@ def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict
     return list(before.get("files") or [])
 
 
-__all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION",
-           "CONTEXT_COLUMNS", "LIVE_DIR", "LIVE_STALE_S", "FileCatalog", "RunCatalog",
-           "SCHEMAS_DIR", "SEGMENTS_DIR", "TableBuffer", "cache_root", "campaign_table_path",
-           "changed_entries", "clear_catalog", "commit_segment", "committed_since",
-           "compacted_runs", "drop_superseded", "entries_after", "fixed", "leading_then_sorted", "live_owned",
+__all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION", "CONTEXT_COLUMNS",
+           "LIVE_DIR", "LIVE_STALE_S", "FileCatalog", "RunCatalog", "SCHEMAS_DIR", "SEGMENTS_DIR",
+           "TableBuffer", "cache_root", "campaign_table_path", "changed_entries", "clear_catalog",
+           "commit_segment", "committed_since", "compacted_runs", "drop_superseded",
+           "entries_after", "fixed", "generation", "leading_then_sorted", "live_owned",
            "live_update", "manifest_lock", "merge_fragments", "read_cache", "read_live",
-           "read_manifest", "record_campaign_table", "record_run_absent", "record_run_table",
-           "read_manifest_with_origin", "remove_files", "remove_unchanged", "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path",
-           "run_table_path", "schema_of", "write_table", "written_here"]
+           "read_manifest", "read_manifest_with_origin", "record_campaign_table",
+           "record_run_absent", "record_run_table", "remove_files", "remove_unchanged",
+           "retire_earlier_cache", "run_fragment", "run_lock", "run_part_path", "run_table_path",
+           "schema_of", "write_table", "written_here"]

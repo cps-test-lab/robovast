@@ -830,7 +830,8 @@ under ``_search/``, what each batch's steps handed over and its extractor scored
 second database beside them. SQL is answered over the directory itself:
 
 * **Tables are parquet files in** ``<campaign>/.cache/``, with a catalog beside them — per
-  table and run, the files, their schema, and the reason when a run has none. The decoder distribution ``robovast-decode`` builds them from the records:
+  table and run, the files, their schema, and the reason when a run has none. The decoder
+  distribution ``robovast-decode`` builds them from the records:
   pure Python over ``mcap``, ``rosbags`` and ``pyarrow``, a custom message type decoded from
   the definition embedded in the bag, so no ROS install, no image and no Docker. A topic it
   cannot decode is a row in the ``_recording`` table naming the topic, its type and why.
@@ -902,8 +903,8 @@ change. The public part — the **data contract**, numbered by ``robovast_decode
 and reported by ``describe`` — is the table names, the column names and types, the views and
 ``runs``, reached through ``robovast-data``, SQL, the HTTP routes and the MCP tools, and the
 export's layout (``export.json``, the records, ``tables/<name>.parquet``). The private part is
-``.cache/`` — its layout, the catalog's segments, the parts a live run writes, how a frame is found
-— and the recordings' own formats: a change there bumps the decoder's version and the cache
+``.cache/`` — its layout, the catalog's segments, the parts a live run writes, how a frame is
+found — and the recordings' own formats: a change there bumps the decoder's version and the cache
 rebuilds, and nothing outside notices. No documentation, example, notebook or route names a
 ``.cache`` path.
 
@@ -1062,9 +1063,9 @@ as the campaign runs, and the only record of what happened, so an old one must b
 place. The tables are *derived* from records the campaign keeps, so a segment of another
 version is refused with the instruction to clear the cache, and clearing it is the whole
 upgrade: every table is built again, by the installed decoder, the next time it is named. A
-cache laid out as one ``MANIFEST.json``, as decoders before the segmented catalog kept it, is
-removed by the first reader that finds it, with a warning naming the campaign, and rebuilt
-the same way. A migration here would be code maintained to reproduce what a build already does.
+cache laid out as one ``MANIFEST.json`` is removed by the first reader that finds it, with a
+warning naming the campaign, and rebuilt the same way. A migration here would be code
+maintained to reproduce what a build already does.
 
 **Views carry the joins, so a caller cannot omit one.** ``run_view`` (one row per run:
 config, status, duration, params, search round, host record, plus one run-less row per unit
