@@ -2985,7 +2985,7 @@ is built — the answer is the same, only the work differs. Before the query run
 finished run's entry is final, a run still going is looked at again, and what could not be built
 is reported with the answer by table and run, never dropped.
 
-The connection then sees every table as a view over the parquet files the manifest names for
+The connection then sees every table as a view over the parquet files the catalog names for
 the runs in scope — never a directory listing — plus ``runs`` (computed from ``campaign.db``,
 :mod:`robovast_decode.runs`), the ``campaign`` schema (:mod:`robovast_data.record`) and the views
 over them (``run_view``, ``config_view``, ``container_failure_view``, ``run_validity_view``,

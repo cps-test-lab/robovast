@@ -25,7 +25,7 @@ exactly what one pass over the finished recording gives.
 
 A :class:`Batch` goes two ways: to whoever subscribed to the run's tables, and to a
 :class:`PartWriter`, which writes what accumulated as one parquet *part* per table and names
-the parts in the manifest with a ``live`` stamp. A query during the run reads the parts
+the parts in the catalog with a ``live`` stamp. A query during the run reads the parts
 written so far; when the run has its verdict and the recorder closed the bag, the parts are
 merged into the run's one file and the entry is ``complete``. The stamp is refreshed on
 every write, rows or not, so a table whose run has gone quiet stays the session's; one whose
@@ -364,7 +364,7 @@ class Session:
 
 
 class PartWriter:
-    """Batches of one run's tables into parquet parts the manifest names, then one file.
+    """Batches of one run's tables into parquet parts the catalog names, then one file.
 
     The rows are filed under the run's key, whichever of its recordings gave them -- its
     job's infrastructure recording included, which is decoded for a run only when its job
@@ -406,7 +406,7 @@ class PartWriter:
 
     def write(self, sources: Optional[dict] = None,
               incomplete: Optional[Dict[str, str]] = None) -> List[str]:
-        """Write what accumulated as one part per table and name the parts in the manifest.
+        """Write what accumulated as one part per table and name the parts in the catalog.
 
         *sources* is what the rows were built from (:meth:`Session.sources`), *incomplete*
         the reasons of the tables a topic stopped decoding for (:attr:`Session.incomplete`),
@@ -466,7 +466,7 @@ class PartWriter:
         """Merge every table's parts and what is still pending into the run's one file.
 
         The entry is recorded ``complete`` without a ``live`` stamp, and the parts are
-        removed after the manifest is written. *failed* is ``{table: reason}`` for tables
+        removed once the entry is committed. *failed* is ``{table: reason}`` for tables
         whose handler failed: entered as absent with that reason, their parts removed.
         *incomplete* is ``{table: reason}`` for tables a topic stopped decoding for: entered
         with their rows and that reason, or as absent with it where they have none.
