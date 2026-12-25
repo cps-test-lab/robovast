@@ -357,3 +357,20 @@ def test_a_run_that_cannot_give_a_derived_table_is_asked_for_it_once(tmp_path, m
     monkeypatch.setattr("robovast_data.engine.build", refuse)
     problems = Engine([Scope(str(tmp_path), "a", 0)], workers=1).ensure(["ground_truth_poses"])
     assert [p.table for p in problems] == ["ground_truth_poses"]
+
+
+def test_a_worker_process_that_dies_fails_the_batch_by_name(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+
+    from robovast.results_processing import campaign_tables
+    from robovast.results_processing.campaign_tables import TableBuildFailed
+
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=1, options=None)
+
+    def died(self, *args, **kwargs):
+        raise BrokenProcessPool("a worker was killed")
+
+    monkeypatch.setattr(campaign_tables.Engine, "build", died)
+    with pytest.raises(TableBuildFailed, match="a worker process building the batch's tables died"):
+        build_batch_tables(str(tmp_path), ["a/0"], ["metrics"], output=lambda _line: None)
