@@ -236,8 +236,8 @@ quadrotor example's ``extract.params.metrics`` names a table rather than a file.
 validate`` names a step or an extractor that still has the earlier form; an extractor's own
 ``params`` are its own to check, and are not validated.
 
-A run's ``<table>.csv`` is no longer written by a search's batches: a step leaves it only where
-it is also listed under ``results_processing.postprocessing``, at the campaign's end. Run there
+A search's batches write no run's ``<table>.csv``: a step leaves it only where it is also listed
+under ``results_processing.postprocessing``, at the campaign's end. Run there
 over a campaign whose earlier batches wrote those files, the step stops with a
 ``FileExistsError`` naming them, since postprocessing did not write them under this form;
 remove or rename those files, or the step's table, and run the postprocessing again.
