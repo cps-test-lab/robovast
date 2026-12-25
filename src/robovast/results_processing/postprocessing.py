@@ -571,9 +571,10 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
             every run -- not only the declared ones -- before the campaign-end pass. A
             replay yields the rows a live watcher wrote as the runs went.
         table_builder: Builds the campaign-end pass's tables elsewhere than in this process
-            -- in parts, on the cluster the runs ran on -- as ``(tables or None for every
-            table) -> compact report``. What it did not build is built in this process, and a
-            failure of it is reported and leaves the building to this process.
+            -- in parts, on the cluster the runs ran on -- as ``(tables, runs=keys)`` for
+            the runs some declared table is missing for, or ``(None)`` for every table of
+            every run in a replay. A failure of it fails the pass, and a stop cancels it;
+            nothing it was given is then built in this process.
 
     Returns:
         ``(success, message)``. A cancelled run returns ``(False, POSTPROCESSING_CANCELLED)``.

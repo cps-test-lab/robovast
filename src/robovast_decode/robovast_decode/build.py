@@ -123,12 +123,13 @@ class BuildReport:
 
 
 def find_runs(campaign_dir: str, keys: Optional[Iterable[str]] = None,
-              config_name: Optional[str] = None) -> List[Run]:
+              config_name: Optional[str] = None, job_mates: bool = False) -> List[Run]:
     """Every run directory of *campaign_dir*: ``<config>/<numeric run>``, with its job.
 
     *keys* (``config/run``) or *config_name* selects runs, and then only their directories
     are looked at, with those of the runs that share a job with them: what a query over one
     run costs does not grow with the campaign. A key without a run directory is left out.
+    Those job-mates are returned too with *job_mates*, and otherwise only looked at.
 
     A job linked by several runs held them one after another (``execution.runs_per_job``);
     each is marked :attr:`Run.shared_job`, so its derivation takes its own share of the
@@ -183,7 +184,7 @@ def find_runs(campaign_dir: str, keys: Optional[Iterable[str]] = None,
         in_order.sort(key=lambda pair: pair[0])
         for (_, run), (next_start, _) in zip(in_order, in_order[1:]):
             run.claim_end_epoch = next_start
-    if wanted is not None:
+    if wanted is not None and not job_mates:
         return [run for run in runs if run.key in wanted]
     return runs
 

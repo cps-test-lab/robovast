@@ -70,7 +70,7 @@ def plan_units(campaign_dir: str, keys: Optional[Iterable[str]] = None) -> List[
     """The campaign's units, in run order: a job with its runs, or a run without a job.
     *keys* (``config/run``) plans those runs, with the runs that share a job with them."""
     units: Dict[str, Part] = {}
-    for run in sorted(find_runs(campaign_dir, keys=keys),
+    for run in sorted(find_runs(campaign_dir, keys=keys, job_mates=True),
                       key=lambda r: (r.config_name, r.run_id)):
         job = (os.path.relpath(run.job_dir, campaign_dir).replace(os.sep, "/")
                if run.job_dir else "")

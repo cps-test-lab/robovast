@@ -311,8 +311,16 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
         output("The batch's tables are built already")
         return []
 
-    def settled_now() -> List[str]:
-        return sorted(set(todo) - set(unsettled(campaign_dir, todo, names, config)))
+    def settled_now(built: bool = False) -> List[str]:
+        left = unsettled(campaign_dir, todo, names, config)
+        if built and left:
+            # A build that succeeded and settled not all its runs: say which, so it is not
+            # read as the steps' own cost when they build them as they read.
+            shown = ", ".join(left[:10]) + (f" (+{len(left) - 10} more)" if len(left) > 10 else "")
+            logger.warning("the batch's tables of %s were built and %d run(s) still lack some: %s",
+                           campaign_dir, len(left), shown)
+            output(f"  {len(left)} run(s) still lack some of the tables after the build: {shown}")
+        return sorted(set(todo) - set(left))
 
     what = "every table" if names is None else f"{len(names)} table(s)"
     if table_builder is not None:
@@ -343,7 +351,7 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                     output("The batch's table build stopped")
                     return settled_now()
                 continue
-            return settled_now()
+            return settled_now(built=True)
     output(f"Building {what} of {len(todo)} run(s) in worker processes")
     try:
         built = Engine(scopes(todo), in_process=0, should_stop=should_stop,
@@ -358,7 +366,7 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
         more = f" (+{len(built.problems) - 3} more)" if len(built.problems) > 3 else ""
         output(f"  {len(built.problems)} table(s) could not be built for some runs: "
                f"{shown}{more}")
-    return settled_now()
+    return settled_now(built=True)
 
 
 def replay_tables(campaign_dir: str, *,

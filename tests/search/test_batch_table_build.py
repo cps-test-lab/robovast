@@ -10,6 +10,7 @@ a batch's build costs per run is the same in the last batch as in the first.
 # pylint: disable=protected-access
 
 import builtins
+import logging
 import os
 import textwrap
 
@@ -278,6 +279,25 @@ def test_the_runs_returned_are_those_whose_tables_were_settled(tmp_path):
 
     assert build_batch_tables(str(tmp_path), ["a/0", "a/1"], ["metrics"], table_builder=half,
                               output=lambda _line: None) == ["a/0"]
+
+
+def test_a_build_that_settled_not_every_run_names_those_it_left(tmp_path, caplog):
+    """A builder that succeeds and leaves runs without their tables has them named in the log,
+    rather than left for the steps to build unremarked as they read."""
+    backend = _Backend()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=2, options=None)
+
+    def half(tables, runs=None):
+        build(str(tmp_path), tables=tables, runs=runs[:1])
+
+    lines = []
+    with caplog.at_level(logging.WARNING):
+        build_batch_tables(str(tmp_path), ["a/0", "a/1"], ["metrics"], table_builder=half,
+                           output=lines.append)
+    assert any("1 run(s) still lack" in r.getMessage() and "a/1" in r.getMessage()
+               for r in caplog.records)
+    assert any("a/1" in line for line in lines)
 
 
 def test_worker_processes_start_no_run_after_a_stop(tmp_path):
