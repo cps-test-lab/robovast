@@ -556,6 +556,116 @@ def test_a_campaign_wide_segment_being_committed_keeps_the_one_it_replaces(tmp_p
     assert {p.stem for p in (root / SEGMENTS_DIR).iterdir()} == {old, newer}
 
 
+def test_a_sweep_between_a_builds_marks_and_its_commit_over_a_compaction_keeps_its_file(
+        tmp_path, monkeypatch):
+    """A compaction commits above a build's named, unmarked segment; the build marks it, and
+    a sweep runs before the build has committed it again above the compaction. The sweep keeps
+    the build's segment and file, the build commits again and reports the run built, and the
+    catalog names a file that is there."""
+    import threading
+
+    from robovast_decode import compact as compact_module
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    named, marked = threading.Event(), threading.Event()
+    real_touch, real_check = tables._touch, compact_module._still_as_planned
+    real_over = tables._commit_over_compaction
+    builder, reports = [], []
+
+    def touch(path):
+        if threading.current_thread() in builder and not marked.is_set():
+            named.set()
+            marked.wait(30)
+        real_touch(path)
+
+    def over(campaign_dir, tables_, seq):
+        if threading.current_thread() in builder:
+            tables.drop_superseded(campaign_dir)
+        real_over(campaign_dir, tables_, seq)
+
+    def checked(manifest, origin, plan):
+        ok = real_check(manifest, origin, plan)
+        (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+        thread = threading.Thread(target=lambda: reports.append(build(
+            str(campaign), tables=["metrics"], runs=["cfg/10"])))
+        builder.append(thread)
+        thread.start()
+        named.wait(30)
+        return ok
+
+    monkeypatch.setattr(tables, "_touch", touch)
+    monkeypatch.setattr(tables, "_commit_over_compaction", over)
+    monkeypatch.setattr(compact_module, "_still_as_planned", checked)
+    compact(str(campaign))
+    marked.set()
+    builder[0].join(30)
+    assert reports[0].built["metrics"] == ["cfg/10"]
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 2 and not entry.get("compacted")
+    assert (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
+
+
+def test_a_build_that_stalls_past_the_sweep_before_its_commit_over_a_compaction_says_so(
+        tmp_path, monkeypatch):
+    """As above, with the build stalled past what the sweep takes for abandoned: its segment
+    and file go, and its commit over the compaction finds the file gone, withdraws itself and
+    reports the run not built; the run reads as compacted, from a file that is there."""
+    import threading
+
+    from robovast_decode import compact as compact_module
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    named, marked = threading.Event(), threading.Event()
+    real_touch, real_check = tables._touch, compact_module._still_as_planned
+    real_over, real_time = tables._commit_over_compaction, tables.time.time
+    builder, reports, swept = [], [], []
+
+    def touch(path):
+        if threading.current_thread() in builder and not marked.is_set():
+            named.set()
+            marked.wait(30)
+        real_touch(path)
+
+    def over(campaign_dir, tables_, seq):
+        if threading.current_thread() in builder and not swept:
+            swept.append(seq)
+            tables.time.time = lambda: real_time() + 3600
+            try:
+                tables.drop_superseded(campaign_dir)
+            finally:
+                tables.time.time = real_time
+        real_over(campaign_dir, tables_, seq)
+
+    def checked(manifest, origin, plan):
+        ok = real_check(manifest, origin, plan)
+        (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+        thread = threading.Thread(target=lambda: reports.append(build(
+            str(campaign), tables=["metrics"], runs=["cfg/10"])))
+        builder.append(thread)
+        thread.start()
+        named.wait(30)
+        return ok
+
+    monkeypatch.setattr(tables, "_touch", touch)
+    monkeypatch.setattr(tables, "_commit_over_compaction", over)
+    monkeypatch.setattr(compact_module, "_still_as_planned", checked)
+    compact(str(campaign))
+    marked.set()
+    builder[0].join(30)
+    monkeypatch.setattr(tables.time, "time", real_time)
+    assert reports[0].failed["metrics"]["cfg/10"] == tables.CLEARED
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry.get("compacted") and entry["rows"] == 1
+    whole = read_manifest(str(campaign))["tables"]["metrics"]["campaign"]
+    assert all((Path(cache_root(str(campaign))) / f).is_file() for f in whole["files"])
+
+
 def test_a_committer_that_stalls_past_the_sweep_leaves_no_mark_of_nothing(tmp_path,
                                                                           monkeypatch):
     """A committer stalls between its segment's rename and its marks, long enough for a sweep
@@ -601,3 +711,23 @@ def test_a_mark_whose_segment_stays_gone_is_removed_by_the_next_reader(tmp_path)
     entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert entry["rows"] == 1
     assert not (root / "runs" / "cfg" / "10" / dangling).exists()
+
+
+def test_a_compacted_run_built_again_with_no_rows_reads_none_of_its_old_ones(tmp_path):
+    """Built again after compaction and found empty, a run has no file of its own; its rows in
+    the compacted file are no longer its rows, and a query returns none of them."""
+    from robovast_data import Engine, Scope
+    from tests.robovast_data.conftest import write_store
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11, 12])
+    write_store(campaign, {"cfg": {"runs": {10: "passed", 11: "passed", 12: "passed"}}})
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    (campaign / "cfg" / "12" / "metrics.csv").write_text("run,value\n")
+    build(str(campaign), tables=["metrics"], runs=["cfg/12"])
+    entry = read_manifest(str(campaign), keys=["cfg/12"])["tables"]["metrics"]["runs"]["cfg/12"]
+    assert not entry.get("files") and not entry.get("compacted")
+    rows = Engine([Scope(str(campaign))], workers=1).arrow(
+        "SELECT run_id FROM metrics ORDER BY run_id").column("run_id").to_pylist()
+    assert rows == [10, 11]
