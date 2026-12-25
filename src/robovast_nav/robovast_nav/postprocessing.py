@@ -173,8 +173,8 @@ class Nav2BtTree(BasePostprocessingPlugin):
     outputs = (BEHAVIORS_TABLE,)
 
     def derive(self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:
-        # No **kwargs: a parameter this step does not take (``file``, ``force``) fails by
-        # name instead of being ignored.
+        # No **kwargs: a parameter this step does not take fails by name instead of being
+        # ignored.
         del runs  # the transition log is read for the runs *data* holds
         if not bt_xml:
             raise ValueError("nav2_bt_tree requires a 'bt_xml' parameter (path to the BT XML)")

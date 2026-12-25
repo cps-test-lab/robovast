@@ -317,7 +317,7 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
                 "(outputs) and return their rows from derive()")
         output(f"[{i}/{len(commands)}] Deriving: {plugin_name}")
         data = (StepData(scopes, earlier, lambda line, step=plugin_name: output(
-            f"  {step}: {line}"), in_process=0) if scopes else None)
+            f"  {step}: {line}"), in_process=0, trace=False) if scopes else None)
         try:
             handed = derive_step(plugin, plugin_name, params, data, runs, config_dir,
                                  campaign_id)
@@ -867,9 +867,10 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                     handed = derive_step(
                         plugin_func, plugin_name, params,
                         StepData([Scope(campaign_dir)], earlier,
-                                 lambda line, step=plugin_name: output(f"  {step}: {line}")),
+                                 lambda line, step=plugin_name: output(f"  {step}: {line}"),
+                                 trace=False),
                         runs, config_dir,
-                        os.path.basename(campaign_dir))
+                        os.path.basename(os.path.normpath(campaign_dir)))
                     entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs)
                 except Exception as exc:  # pylint: disable=broad-except
                     plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []

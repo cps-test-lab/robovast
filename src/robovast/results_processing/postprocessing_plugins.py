@@ -82,11 +82,14 @@ class BasePostprocessingPlugin:
                 earlier step of the same pass produced readable under its table's name;
                 ``data.of_run(run)`` is the same narrowed to one of them.
             runs: The runs, each with ``key``, ``config_name``, ``run_id`` and ``path`` (its
-                directory, wherever the driver staged it).
+                directory, wherever the driver staged it; beside it, its configuration's
+                ``_config/``, the files the configuration was resolved to).
             config_dir: Directory containing the .vast config file.
             **params: The entry's own parameters from the config.
 
-        It reads nothing but these and writes nothing; what it cannot measure for want of an
+        It reads nothing but these -- the tables *data* holds, the run directories and their
+        configurations' ``_config/``, and *config_dir* -- and writes nothing, so a part staged
+        for a Job gives the rows the campaign gives; what it cannot measure for want of an
         input it raises, naming the input.
         """
         raise NotImplementedError(f"{type(self).__name__} hands no rows over")

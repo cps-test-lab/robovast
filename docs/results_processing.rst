@@ -227,6 +227,14 @@ reads it as the ``search`` schema, one view per table over every batch::
 
    SELECT batch, config_name, run_id, min_clearance FROM search.nav_metrics ORDER BY batch;
 
+A campaign whose search began with a robovast that wrote each batch's metrics into its runs'
+directories keeps those files there for the batches it ran then; the batches after an upgrade
+are kept in ``_search/``. A search's own steps and extractor move to the forms above: a step
+that hands its rows over (``outputs``, ``derive()``), an extractor that takes the rows
+(``extract(config_dir, rows)``, ``requires_tables`` for ``requires_run_files``), and
+``extract.params.metrics`` naming a table rather than a file. ``vast config validate`` names
+each place that still has the earlier form.
+
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^
 

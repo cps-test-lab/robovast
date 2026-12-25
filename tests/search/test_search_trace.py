@@ -252,3 +252,51 @@ def test_rows_that_carry_a_trace_column_are_refused(tmp_path, column):
 
     with pytest.raises(ValueError, match=f"stepped carry {column}, which name"):
         derive_step(Stepped(), "stepped", {}, None, [], str(tmp_path), "camp")
+
+
+def test_a_query_that_reads_no_trace_walks_none_of_it(tmp_path, monkeypatch):
+    """A one-run query costs the same however many batches the trace holds: only a query
+    naming search.<table> looks at the trace, and a step reading its runs' tables never does."""
+    import pyarrow as pa
+
+    from robovast.results_processing.postprocessing import StepData
+    from robovast.search.trace import write_trace
+    from robovast_data import engine as engine_module
+    from robovast_decode.build import build, find_runs
+    from tests.robovast_data.conftest import write_store
+    from tests.robovast_decode.test_catalog_cost import make_runs
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [100, 101])
+    write_store(campaign, {"cfg": {"runs": {100: "passed", 101: "passed"}}})
+    build(str(campaign), tables=["metrics"])
+    rows = pa.table({"config_name": ["cfg"], "run_id": [100], "v": [1.0]})
+    for batch in range(50):
+        write_trace(str(campaign), f"batch-{batch}", batch, {"speeds": rows}, {"speeds": "s"})
+    walked = []
+    real = engine_module.os.walk
+    monkeypatch.setattr(engine_module.os, "walk",
+                        lambda top, *a, **k: ("_search" in str(top) and walked.append(top))
+                        or real(top, *a, **k))
+    one = Engine([Scope(str(campaign), "cfg", 100)], workers=1)
+    assert one.arrow("SELECT value FROM metrics").num_rows == 1
+    run = find_runs(str(campaign), keys=["cfg/100"])[0]
+    assert len(StepData([Scope(str(campaign))], {}, trace=False).of_run(run).tables)
+    assert not walked, "the trace was walked for a query that reads none of it"
+    assert one.arrow("SELECT count(*) AS n FROM search.speeds").column("n")[0].as_py() == 50
+    assert walked
+
+
+def test_a_batch_refuses_a_step_that_does_not_hand_its_rows_over_by_name(tmp_path):
+    """Validation names it before a search starts; a batch run anyway refuses it too."""
+    from robovast.results_processing.postprocessing import derive_batch
+
+    (tmp_path / "steps.py").write_text(STEP)
+    campaign = tmp_path / "camp"
+    (campaign / "c" / "0").mkdir(parents=True)
+    (campaign / "c" / "0" / "test.xml").write_text("<testsuite/>")
+    (campaign / "_transient").mkdir()
+    (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
+    with pytest.raises(ValueError, match=r"\./steps\.py:Files does not hand its rows over"):
+        derive_batch(["./steps.py:Files"], str(campaign), str(tmp_path), ["c/0"],
+                     output=lambda _line: None)

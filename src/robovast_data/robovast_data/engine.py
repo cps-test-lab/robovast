@@ -241,7 +241,8 @@ class Engine:
     builds at most are done in this process rather than in worker processes: few runs build
     faster without starting workers, and a caller whose thread must not decode -- a search's
     controller -- asks for none. *should_stop*, read as each run's build ends, stops a build
-    of many runs: the runs being built finish and are entered, no other is started.
+    of many runs: the runs being built finish and are entered, no other is started. *trace*
+    false leaves the search's trace out of :meth:`catalog`.
     """
 
     def __init__(self, scopes: Iterable[Scope], *, workers: Optional[int] = None,
@@ -249,8 +250,11 @@ class Engine:
                  timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
                  progress: Optional[Callable[[int, int], None]] = None,
                  in_process: int = _IN_PROCESS,
-                 should_stop: Optional[Callable[[], bool]] = None):
+                 should_stop: Optional[Callable[[], bool]] = None, trace: bool = True):
         self.scopes = list(scopes)
+        #: Whether :meth:`catalog` lists the search's trace: a step reading its runs' tables
+        #: does not, and walks none of it.
+        self.trace = trace
         #: ``(campaign dir, run key)`` of the runs a clear refused the built tables of.
         self._cleared: set = set()
         if not self.scopes:
@@ -555,17 +559,22 @@ class Engine:
             where = " OR ".join(s.predicate() for s in self.scopes)
             con.execute(f"CREATE VIEW run_view AS SELECT * FROM ({run_view}) WHERE {where}")
 
-    def _trace_files(self) -> Dict[str, Dict[str, List[str]]]:
+    def _trace_files(self, tables: Optional[Iterable[str]] = None
+                     ) -> Dict[str, Dict[str, List[str]]]:
         """``{table: {campaign id: [files]}}`` of the scopes' campaigns' search traces, batch
-        by batch."""
+        by batch: of *tables*, or every table for ``None``. Nothing is looked at for none."""
+        wanted = None if tables is None else set(tables)
         out: Dict[str, Dict[str, List[str]]] = {}
+        if wanted is not None and not wanted:
+            return out
         for scope in {s.campaign_dir: s for s in self.scopes}.values():
             root = os.path.join(scope.campaign_dir, SEARCH_TRACE)
             for directory, dirs, names in os.walk(root):
                 dirs.sort()
                 for name in sorted(names):
-                    if name.endswith(".parquet"):
-                        out.setdefault(name[:-len(".parquet")], {}).setdefault(
+                    table = name[:-len(".parquet")]
+                    if name.endswith(".parquet") and (wanted is None or table in wanted):
+                        out.setdefault(table, {}).setdefault(
                             scope.campaign_id, []).append(os.path.join(directory, name))
         return out
 
@@ -600,6 +609,7 @@ class Engine:
         con.unregister("_incoming")
 
     def connect(self, relations: Iterable[str] = (), *, writable: Optional[str] = None,
+                every_trace: bool = False,
                 tables: Optional[Dict[str, object]] = None) -> duckdb.DuckDBPyConnection:
         """A locked-down connection defining *relations* (and what they read) for the scopes.
 
@@ -608,6 +618,8 @@ class Engine:
         the connection reads the campaigns' table files and writes there and nowhere else.
         *tables* are the caller's own relations (a DataFrame or an Arrow table each),
         registered under their names; a campaign table of the same name is not defined.
+        *every_trace* defines every table of the search's trace, as a listing of what can be
+        read does; otherwise only those *relations* names.
         """
         config = {"threads": self.threads}
         if self.memory_limit:
@@ -619,7 +631,12 @@ class Engine:
             # ``runs`` first: ``run_view`` reads its ``live`` column.
             self._define_runs(con)
             self._define_record(con)
-            trace = self._trace_files()
+            relations = set(relations)
+            # Only the trace tables the statement names: a query that reads none walks no
+            # batch of the search's trace, however many there are.
+            named = {r.split(".", 1)[1] for r in relations
+                     if r.lower().startswith(TRACE_SCHEMA + ".")}
+            trace = self._trace_files(None if every_trace else named)
             self._define_trace(con, trace)
             for name, rows in (tables or {}).items():
                 con.register(name, rows)
@@ -749,7 +766,7 @@ class Engine:
         ready = [name for name, reads in views.VIEW_TABLES.items()
                  if all(out.get(t, {}).get("built", 0) >= out.get(t, {}).get("runs", 0)
                         for t in reads)]
-        con = self.connect(ready)
+        con = self.connect(ready, every_trace=self.trace)
         try:
             for name, kind in _relations(con):
                 if out.get(name, {}).get("kind") == "table":
