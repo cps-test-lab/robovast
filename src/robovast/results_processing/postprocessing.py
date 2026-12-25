@@ -53,7 +53,7 @@ from robovast.results_processing.campaign_tables import (_name_and_params, build
                                                          write_postprocessing_steps,
                                                          write_run_health)
 from robovast.results_processing.metadata import generate_campaign_metadata
-from robovast.results_processing.postprocessing_plugins import hands_rows_over
+from robovast.results_processing.postprocessing_plugins import hands_rows_over, output_name_problem
 from robovast.search.trace import TRACE_COLUMNS
 from robovast_data import Data, Scope
 from robovast_decode.build import find_runs
@@ -235,8 +235,12 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
     """Run a step that hands rows over and check what it handed: every table it names, each
     row naming its run; ``{table: rows}`` with ``campaign_id`` first. Raises naming the step
     and what is wrong."""
-    handed = plugin.derive(data, runs, config_dir, **params)
     declared = list(plugin.outputs)
+    for table in declared:
+        problem = output_name_problem(table)
+        if problem:
+            raise ValueError(f"{plugin_name}: {problem}")
+    handed = plugin.derive(data, runs, config_dir, **params)
     missing = [t for t in declared if t not in handed]
     unknown = sorted(set(handed) - set(declared))
     if missing or unknown:
@@ -273,6 +277,17 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
     return out
 
 
+def claim_outputs(producers: Dict[str, str], plugin, plugin_name: str) -> None:
+    """Enter *plugin_name* in *producers* (``{table: step}``) as the step of its outputs;
+    raises naming both steps when an earlier one produces one of them: the second would
+    replace the first's rows, and what one of them measured would be lost unremarked."""
+    for table in plugin.outputs:
+        if table in producers:
+            raise ValueError(f"{producers[table]} and {plugin_name} both produce {table}: "
+                             "a table is one step's; rename one step's output")
+    producers.update({table: plugin_name for table in plugin.outputs})
+
+
 def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
                  output=print, should_stop=None
                  ) -> Tuple[bool, Dict[str, pa.Table], Dict[str, str]]:
@@ -295,6 +310,7 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
     rows: Dict[str, pa.Table] = {}
     steps: Dict[str, str] = {}
     earlier: Dict[str, pd.DataFrame] = {}
+    producers: Dict[str, str] = {}
     for i, command in enumerate(commands, 1):
         if should_stop is not None and should_stop():
             output(f"⏹  {POSTPROCESSING_CANCELLED}")
@@ -315,6 +331,7 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
                 f"{plugin_name} does not hand its rows over, and a search's postprocessing "
                 "keeps what each batch derived as its trace: name the tables it produces "
                 "(outputs) and return their rows from derive()")
+        claim_outputs(producers, plugin, plugin_name)
         output(f"[{i}/{len(commands)}] Deriving: {plugin_name}")
         data = (StepData(scopes, earlier, lambda line, step=plugin_name: output(
             f"  {step}: {line}"), in_process=0, trace=False) if scopes else None)
@@ -839,6 +856,7 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
     all_provenance_entries: List[dict] = []
     # What steps that hand rows over handed, for the steps after them; the campaign's runs.
     earlier: Dict[str, pd.DataFrame] = {}
+    producers: Dict[str, str] = {}
     runs = None
     with tempfile.TemporaryDirectory(prefix="robovast_provenance_") as temp_dir:
         for i, command in enumerate(commands, 1):
@@ -865,6 +883,7 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                 # Every run's rows, kept as each run's own file: the campaign's tables.
                 runs = runs if runs is not None else find_runs(campaign_dir)
                 try:
+                    claim_outputs(producers, plugin_func, plugin_name)
                     handed = derive_step(
                         plugin_func, plugin_name, params,
                         StepData([Scope(campaign_dir)], earlier,

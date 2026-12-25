@@ -300,3 +300,70 @@ def test_a_batch_refuses_a_step_that_does_not_hand_its_rows_over_by_name(tmp_pat
     with pytest.raises(ValueError, match=r"\./steps\.py:Files does not hand its rows over"):
         derive_batch(["./steps.py:Files"], str(campaign), str(tmp_path), ["c/0"],
                      output=lambda _line: None)
+
+
+BAD_STEPS = textwrap.dedent('''\
+    from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+    class Named(BasePostprocessingPlugin):
+        outputs = ("Top-Speed",)
+
+        def derive(self, data, runs, config_dir):
+            return {"Top-Speed": data}
+
+    class Speeds(BasePostprocessingPlugin):
+        outputs = ("speeds",)
+
+        def derive(self, data, runs, config_dir):
+            import pandas as pd
+            return {"speeds": pd.DataFrame({"config_name": ["c"], "run_id": [0], "v": [1.0]})}
+
+    class Again(Speeds):
+        pass
+    ''')
+
+
+@pytest.mark.parametrize("table", ["Top-Speed", "../speeds", "0speeds", ""])
+def test_a_step_output_that_is_no_table_name_is_refused(tmp_path, table):
+    """A step's table is named as a run's own table is: its rows become a run's <table>.csv
+    and a query's table, which must read back by the same name."""
+    import pandas as pd
+
+    from robovast.results_processing.postprocessing import derive_step
+
+    class Named:
+        outputs = (table,)
+
+        def derive(self, data, runs, config_dir):
+            return {table: pd.DataFrame({"config_name": ["c"], "run_id": [0]})}
+
+    with pytest.raises(ValueError, match="is not a table name"):
+        derive_step(Named(), "named", {}, None, [], str(tmp_path), "camp")
+
+
+def test_validation_refuses_a_step_output_that_is_no_table_name(tmp_path):
+    from robovast.common.config_validation import _postprocessing_problems
+
+    (tmp_path / "steps.py").write_text(BAD_STEPS)
+    problems = _postprocessing_problems(["./steps.py:Named"], str(tmp_path),
+                                        "search.postprocessing", rows_only=True)
+    assert len(problems) == 1 and "'Top-Speed' is not a table name" in str(problems[0])
+
+
+def test_two_steps_that_produce_one_table_are_refused_naming_both(tmp_path):
+    from robovast.common.config_validation import _postprocessing_problems
+    from robovast.results_processing.postprocessing import derive_batch
+
+    (tmp_path / "steps.py").write_text(BAD_STEPS)
+    steps = ["./steps.py:Speeds", "./steps.py:Again"]
+    problems = _postprocessing_problems(steps, str(tmp_path), "search.postprocessing",
+                                        rows_only=True)
+    assert len(problems) == 1
+    assert "./steps.py:Speeds and ./steps.py:Again both produce speeds" in str(problems[0])
+    campaign = tmp_path / "camp"
+    (campaign / "c" / "0").mkdir(parents=True)
+    (campaign / "c" / "0" / "test.xml").write_text("<testsuite/>")
+    (campaign / "_transient").mkdir()
+    (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
+    with pytest.raises(ValueError, match=r"\./steps\.py:Speeds and \./steps\.py:Again both"):
+        derive_batch(steps, str(campaign), str(tmp_path), ["c/0"], output=lambda _line: None)

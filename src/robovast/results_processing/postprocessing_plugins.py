@@ -133,6 +133,16 @@ class BasePostprocessingPlugin:
         return []
 
 
+def output_name_problem(table) -> Optional[str]:
+    """Why *table* cannot name a step's output, or ``None``: it is named as a run's own table
+    is, ``[a-z0-9_]`` not starting with a digit, so a run's ``<table>.csv`` reads back as it."""
+    from robovast_decode.authored import table_name  # pylint: disable=import-outside-toplevel
+    if not isinstance(table, str) or not table or table_name(f"{table}.csv") != table:
+        return (f"{table!r} is not a table name: a step's table is named as a run's own table "
+                "is, in lower-case letters, digits and '_', not starting with a digit")
+    return None
+
+
 def hands_rows_over(plugin) -> bool:
     """Whether *plugin* is a step that hands rows over (:meth:`BasePostprocessingPlugin.derive`)."""
     return bool(getattr(plugin, "outputs", ())) and callable(getattr(plugin, "derive", None))

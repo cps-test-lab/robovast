@@ -64,10 +64,10 @@ def test_a_batch_runs_file_ref_steps_and_hands_their_rows_over(tmp_path):
     (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
 
     ok, rows, steps = derive_batch(
-        ["myplugin.py:MarkRuns", {"myplugin.py:MarkRuns": {"tag": "v2"}}],
+        [{"myplugin.py:MarkRuns": {"tag": "v2"}}],
         str(campaign), str(tmp_path), ["ca/0", "ca/1"], output=lambda *_: None)
     assert ok and steps == {"marks": "myplugin.py:MarkRuns"}
-    # The last step's rows are the table's; nothing is written into the runs.
+    # The step's rows, with its parameter; nothing is written into the runs.
     assert rows["marks"].column("tag").to_pylist() == ["v2", "v2"]
     assert rows["marks"].column("campaign_id").to_pylist() == ["campaign-x"] * 2
     assert not list(campaign.rglob("*.csv"))

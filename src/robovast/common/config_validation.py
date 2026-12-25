@@ -1221,10 +1221,11 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
     from robovast.results_processing.postprocessing import (  # pylint: disable=import-outside-toplevel
         POSTPROCESSING_GROUP, resolve_postprocessing_plugin)
     from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
-        hands_rows_over)
+        hands_rows_over, output_name_problem)
     from robovast_decode.registry import plan_for  # pylint: disable=import-outside-toplevel
 
     problems = []
+    producers = {}
     for i, command in enumerate(entries or []):
         if isinstance(command, str):
             name = command
@@ -1266,6 +1267,19 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                 f"states something nothing reads. Remove it.",
                 field=f"{field_prefix}[{i}].{param}")
                 for param in _unread_params(plugin.derive, command[name] or {}))
+        if hands_rows_over(plugin):
+            for table in plugin.outputs:
+                problem = output_name_problem(table)
+                if problem:
+                    problems.append(_problem("postprocessing", f"{name}: {problem}.",
+                                             field=f"{field_prefix}[{i}]"))
+                elif table in producers:
+                    problems.append(_problem(
+                        "postprocessing",
+                        f"{producers[table]} and {name} both produce {table}: a table is one "
+                        f"step's. Rename one step's output.", field=f"{field_prefix}[{i}]"))
+                else:
+                    producers[table] = name
     return problems
 
 
