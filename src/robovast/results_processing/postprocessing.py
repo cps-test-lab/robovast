@@ -42,8 +42,9 @@ import yaml
 from robovast.common.common import load_config
 from robovast.common.plugin_ref import is_file_ref, load_ref
 from robovast.common.results_utils import campaign_vast_or_none, find_campaign_vast_file
-from robovast.results_processing.campaign_tables import (build_tables, clear_tables,
-                                                         declared_tables, is_decoder_command,
+from robovast.results_processing.campaign_tables import (_name_and_params, build_tables,
+                                                         clear_tables, declared_tables,
+                                                         is_decoder_command,
                                                          replay_tables, compact_tables,
                                                          write_decoder_config,
                                                          write_postprocessing_steps,
@@ -133,6 +134,34 @@ def resolve_postprocessing_plugin(plugin_name: str, config_dir: str,
             f"Unknown postprocessing plugin: '{plugin_name}'. Available: {available}. "
             f"Use an entry-point name or a './path.py:Class' local file reference.")
     return plugins[plugin_name]
+
+
+def tables_read(commands, config_dir: str) -> Tuple[Optional[List[str]], List[str]]:
+    """The tables the steps of *commands* read, and the steps that do not say.
+
+    ``(tables, undeclared)``: *tables* is the union of what each step declares
+    (:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`),
+    or ``None`` when a step does not say -- then every table the runs' records give is what
+    the steps may read -- and *undeclared* names those steps. A step that cannot be resolved
+    reads nothing here: running it fails that step, which is where it is reported.
+    """
+    plugins = load_postprocessing_plugins()
+    names: set = set()
+    undeclared: List[str] = []
+    for command in commands:
+        if is_decoder_command(command):
+            continue
+        plugin_name, params = _name_and_params(command)
+        try:
+            plugin = resolve_postprocessing_plugin(plugin_name, config_dir, plugins)
+        except (KeyError, ValueError, ImportError, FileNotFoundError, AttributeError):
+            continue
+        declared = plugin.tables_for(params) if hasattr(plugin, "tables_for") else None
+        if declared is None:
+            undeclared.append(plugin_name)
+        else:
+            names.update(declared)
+    return (None if undeclared else sorted(names)), undeclared
 
 
 def run_postprocessing_commands(commands, results_dir: str, config_dir: str,
@@ -542,9 +571,10 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
             every run -- not only the declared ones -- before the campaign-end pass. A
             replay yields the rows a live watcher wrote as the runs went.
         table_builder: Builds the campaign-end pass's tables elsewhere than in this process
-            -- in parts, on the cluster the runs ran on -- as ``(tables or None for every
-            table) -> compact report``. What it did not build is built in this process, and a
-            failure of it is reported and leaves the building to this process.
+            -- in parts, on the cluster the runs ran on -- as ``(tables, runs=keys)`` for
+            the runs some declared table is missing for, or ``(None)`` for every table of
+            every run in a replay. A failure of it fails the pass, and a stop cancels it;
+            nothing it was given is then built in this process.
 
     Returns:
         ``(success, message)``. A cancelled run returns ``(False, POSTPROCESSING_CANCELLED)``.
@@ -670,16 +700,41 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
             output(f"  built {done}/{total} run(s)")
 
     problems = []
-    if table_builder is not None:
-        what = "every table" if replay else f"{len(tables)} declared table(s)"
-        output(f"Building {what} in parts on the cluster")
+    def cluster_failed(exc: Exception) -> Tuple[bool, str]:
+        # A stop that ended the builder is a stop; anything else fails the pass by name, never
+        # falling back to decoding every missing run in this process.
+        if should_stop is not None and should_stop():
+            output(f"⏹  {POSTPROCESSING_CANCELLED}")
+            return False, POSTPROCESSING_CANCELLED
+        output(f"✗ the tables could not be built on the cluster: {exc}")
+        return False, "; ".join(failures + [f"tables: the cluster build failed: {exc}"])
+
+    if table_builder is not None and replay:
+        output("Building every table in parts on the cluster")
         try:
-            built = table_builder(None if replay else tables)
+            built = table_builder(None)
         except Exception as exc:  # pylint: disable=broad-except
-            output(f"✗ the tables could not be built on the cluster, so they are built here: "
-                   f"{exc}")
+            return cluster_failed(exc)
+        output(f"✓ {len(built.compacted)} table(s) built on the cluster, one file each")
+    elif table_builder is not None:
+        # The runs a search's batches built already are not built again: only those some
+        # declared table is missing for go to the cluster.
+        from robovast_data import Engine, Scope  # noqa: PLC0415
+        from robovast_decode.build import find_runs, unsettled  # noqa: PLC0415
+        from robovast_decode.layout import decoder_config  # noqa: PLC0415
+        names = Engine([Scope(campaign_dir)]).tables_for(tables)
+        missing = unsettled(campaign_dir, [r.key for r in find_runs(campaign_dir)], names,
+                            decoder_config(campaign_dir))
+        if not missing:
+            output(f"✓ {len(tables)} declared table(s) built for every run already")
         else:
-            output(f"✓ {len(built.compacted)} table(s) built on the cluster, one file each")
+            output(f"Building {len(tables)} declared table(s) of {len(missing)} run(s) in "
+                   "parts on the cluster")
+            try:
+                table_builder(names, runs=missing)
+            except Exception as exc:  # pylint: disable=broad-except
+                return cluster_failed(exc)
+            output(f"✓ the tables of {len(missing)} run(s) built on the cluster")
     if replay:
         output("Replaying every table the records can give, for every run")
         problems = replay_tables(campaign_dir, progress=_progress)

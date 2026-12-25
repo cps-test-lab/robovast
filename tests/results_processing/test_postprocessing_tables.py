@@ -182,3 +182,63 @@ def test_a_write_that_fails_part_way_leaves_no_record(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         postprocessing._write_postprocessing_provenance_yaml(str(root), [])  # pylint: disable=protected-access
     assert list((root / "_transient").iterdir()) == []
+
+
+def test_the_campaign_end_builds_on_the_cluster_only_the_runs_still_missing_a_table(tmp_path):
+    """A search's batches built their runs' tables already; the campaign's end sends only
+    the runs some declared table is missing for, and none when there are none."""
+    from robovast_decode.build import build
+    root = _campaign_tree(tmp_path)
+    for run_dir in root.glob("cfg-*/*"):
+        (run_dir / "test.xml").write_text("<testsuite/>")     # final, so a built run is done
+    build(str(root), runs=["cfg-a/0", "cfg-a/1", "cfg-b/0"])
+    asked = []
+
+    def builder(tables, runs=None):
+        asked.append(sorted(runs))
+        build(str(root), tables=tables, runs=runs)
+        return runs
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
+    assert ok, message
+    assert asked == [["cfg-b/1"]]
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder,
+        force=False)
+    assert ok, message
+    assert asked == [["cfg-b/1"]], "nothing is missing the second time"
+
+
+def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
+                                                                           monkeypatch):
+    root = _campaign_tree(tmp_path)
+    stopped = []
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        stopped.append(1)
+        raise RuntimeError("the build was stopped")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder,
+        should_stop=lambda: bool(stopped))
+    assert not ok and message == postprocessing.POSTPROCESSING_CANCELLED
+    assert not decoded
+
+
+def test_a_failing_cluster_build_at_the_end_fails_the_pass_by_name(tmp_path, monkeypatch):
+    root = _campaign_tree(tmp_path)
+    decoded = []
+    monkeypatch.setattr(postprocessing, "build_tables",
+                        lambda *a, **k: decoded.append(1) or [])
+
+    def builder(tables, runs=None):
+        raise RuntimeError("no node could take a part")
+
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
+    assert not ok and "no node could take a part" in message
+    assert not decoded and not (root / POSTPROCESSING_RECORD).exists()

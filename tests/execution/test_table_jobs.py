@@ -130,15 +130,16 @@ def test_tables_built_in_parts_by_jobs_answer_as_the_campaign_built_whole(
     assert report.compacted["poses"] == len(RUNS)
     assert len(cluster.manifests) == 3
     assert compacted_runs(read_manifest(str(campaign)), "poses") == {f"{c}/{r}" for c, r in RUNS}
-    assert not (campaign / ".cache" / "parts").exists()
-    assert not (campaign / "_execution" / "table_parts").exists()
+    assert not [p for p in (campaign / ".cache" / "parts").rglob("*") if p.is_file()]
+    assert not list((campaign / "_execution" / "table_parts").glob("*"))
     assert Campaign(str(campaign), workers=1).sql(QUERY).to_dict("records") == want
 
 
 def test_a_part_that_runs_out_of_memory_is_built_again_smaller(campaign, tmp_path,
                                                                monkeypatch):
     want = _reference(campaign, tmp_path)
-    cluster = _Cluster(campaign, tmp_path, oom=lambda part, level: level == 0 and part == "g0-p1")
+    cluster = _Cluster(campaign, tmp_path,
+                       oom=lambda part, level: level == 0 and part.endswith("-g0-p1"))
     pods = _pods(campaign, cluster, monkeypatch, runs_per_part=4)
     pods.run(None)
     levels = [int(re.search(r"-g(\d+)-", m["metadata"]["name"]).group(1))
@@ -168,7 +169,7 @@ def test_a_job_pod_is_sized_like_the_system_under_test_and_stages_its_part(
     assert int(build["resources"]["requests"]["ephemeral-storage"]) > 0
     assert "--workers 3" in build["command"][2] and "--table poses" in build["command"][2]
     stage = pod["initContainers"][0]["command"][2]
-    assert "raw=true&part=g0-p0&uncompressed=true" in stage
+    assert f"raw=true&part={pods.build}-g0-p0&uncompressed=true" in stage
     assert manifest["metadata"]["labels"]["jobgroup"] == "table-build"
 
 
@@ -238,3 +239,63 @@ def test_a_second_build_of_a_campaign_does_not_collide_with_the_first(campaign, 
     second.run(["poses"])
     names = [m["metadata"]["name"] for m in cluster.manifests]
     assert len(names) == len(set(names)) == 2
+
+
+def test_a_batch_of_runs_is_built_in_jobs_and_entered_as_it_is(campaign, tmp_path, monkeypatch):
+    """Some runs -- a search's batch -- are built in Jobs and entered as segments of their own:
+    nothing is compacted and no other run's entry is written again."""
+    from robovast_decode.tables import SEGMENTS_DIR
+    want = _reference(campaign, tmp_path)
+    cluster = _Cluster(campaign, tmp_path)
+    first = ["cfg-a/0", "cfg-a/1", "cfg-a/2"]
+    entered = _pods(campaign, cluster, monkeypatch, runs_per_part=2).run(["poses"], runs=first)
+    assert entered == first
+    assert all("--no-compact" in m["spec"]["template"]["spec"]["containers"][0]["command"][2]
+               for m in cluster.manifests)
+    stages = [m["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
+              for m in cluster.manifests]
+    assert len(stages) == 2, "three runs in parts of two"
+    segments = campaign / ".cache" / SEGMENTS_DIR
+    before = {p.name: p.stat().st_mtime_ns for p in segments.iterdir()}
+    manifest = read_manifest(str(campaign))
+    assert sorted(manifest["tables"]["poses"]["runs"]) == first
+    assert "campaign" not in manifest["tables"]["poses"], "a batch is not compacted"
+
+    rest = [f"{c}/{r}" for c, r in RUNS if f"{c}/{r}" not in first]
+    _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(["poses"], runs=rest)
+    assert {n: (segments / n).stat().st_mtime_ns for n in before} == before
+    assert not [p for p in (campaign / ".cache" / "parts").rglob("*") if p.is_file()]
+    assert Campaign(str(campaign), workers=1).sql(QUERY).to_dict("records") == want
+
+
+def test_a_build_removes_its_own_parts_and_no_other_builds(campaign, tmp_path, monkeypatch):
+    cluster = _Cluster(campaign, tmp_path)
+    other = campaign / ".cache" / "parts" / "0" / "zzzzzz-g0-p0"
+    other.mkdir(parents=True)
+    planned = campaign / "_execution" / "table_parts" / "zzzzzz-g0-p0.json"
+    planned.parent.mkdir(parents=True)
+    planned.write_text('{"runs": [], "jobs": []}')
+    _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(["poses"], runs=["cfg-a/0"])
+    assert other.is_dir() and planned.is_file()
+    assert sorted(p.name for p in planned.parent.iterdir()) == ["zzzzzz-g0-p0.json"]
+
+
+def test_a_run_of_a_shared_job_built_in_a_job_takes_its_own_share(tmp_path, monkeypatch):
+    """A run built alone in a Job, of a job it shared with another run, reads its own share of
+    the job's records -- as the campaign built whole does -- not the whole job's."""
+    from tests.robovast_data.conftest import write_store
+    from tests.robovast_decode.conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "service" / "nav-2026-01-01-00000000",
+                             runs=(("cfg", 0), ("cfg", 1)), shared_job=True)
+    write_store(campaign, {"cfg": {"params": {}, "runs": {0: "passed", 1: "passed"}}})
+    whole = tmp_path / "reference" / campaign.name
+    shutil.copytree(campaign, whole, symlinks=True)
+    Campaign(str(whole)).build(tables=["run_log"], workers=1, progress=False)
+    cluster = _Cluster(campaign, tmp_path)
+    entered = _pods(campaign, cluster, monkeypatch, runs_per_part=1).run(["run_log"],
+                                                                        runs=["cfg/0"])
+    assert entered == ["cfg/0"]
+    query = "SELECT count(*) n FROM run_log WHERE run_id = 0"
+    assert (Campaign(str(campaign), workers=1).sql(query).to_dict("records")
+            == Campaign(str(whole), workers=1).sql(query).to_dict("records"))

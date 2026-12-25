@@ -123,12 +123,13 @@ class BuildReport:
 
 
 def find_runs(campaign_dir: str, keys: Optional[Iterable[str]] = None,
-              config_name: Optional[str] = None) -> List[Run]:
+              config_name: Optional[str] = None, job_mates: bool = False) -> List[Run]:
     """Every run directory of *campaign_dir*: ``<config>/<numeric run>``, with its job.
 
     *keys* (``config/run``) or *config_name* selects runs, and then only their directories
     are looked at, with those of the runs that share a job with them: what a query over one
     run costs does not grow with the campaign. A key without a run directory is left out.
+    Those job-mates are returned too with *job_mates*, and otherwise only looked at.
 
     A job linked by several runs held them one after another (``execution.runs_per_job``);
     each is marked :attr:`Run.shared_job`, so its derivation takes its own share of the
@@ -183,7 +184,7 @@ def find_runs(campaign_dir: str, keys: Optional[Iterable[str]] = None,
         in_order.sort(key=lambda pair: pair[0])
         for (_, run), (next_start, _) in zip(in_order, in_order[1:]):
             run.claim_end_epoch = next_start
-    if wanted is not None:
+    if wanted is not None and not job_mates:
         return [run for run in runs if run.key in wanted]
     return runs
 
@@ -788,14 +789,19 @@ def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
     return sum(entry.get("sources", {}).values()) == size
 
 
-def settled(campaign_dir: str, table: str, entry: Optional[dict]) -> bool:
+def settled(campaign_dir: str, table: str, entry: Optional[dict],
+            manifest: Optional[dict] = None, run_key: Optional[str] = None) -> bool:
     """Whether a reader may take *entry* as it is, without asking for a build.
 
     It may when this decoder wrote it under this contract and it is final (``complete``), or a
     live session's whose stamp is fresh. A final entry that carries a reason, and the
     recording report, are measured against their sources once more: the run's container
     writes the definitions sidecar after its verdict, so a sidecar can come after the entry
-    was final and decode what it could not.
+    was final and decode what it could not. A source that is a file is measured on disk; one
+    that is another of the run's tables (``table:<name>``), as a derived table's are, against
+    the rows *manifest* holds for *run_key* -- so a run that cannot give a derived table is
+    told so once, not built again at every read; the derivation's own configuration
+    (``source:...``) is what the entry was keyed on and is taken as it is.
     """
     if not written_here(entry):
         return False
@@ -804,6 +810,16 @@ def settled(campaign_dir: str, table: str, entry: Optional[dict]) -> bool:
     if not (entry.get("reason") or table == RECORDING_TABLE):
         return True
     for rel, size in entry.get("sources", {}).items():
+        if rel.startswith("source:"):
+            continue
+        if rel.startswith("table:"):
+            if manifest is None or run_key is None:
+                return False
+            held = (manifest.get("tables", {}).get(rel[len("table:"):], {}).get("runs", {})
+                    .get(run_key) or {})
+            if held.get("rows", 0) != size:
+                return False
+            continue
         path = os.path.join(campaign_dir, rel)
         now = (source_size(path) if os.path.isdir(path)
                else os.path.getsize(path) if os.path.isfile(path) else None)
@@ -844,20 +860,11 @@ def _write_recording(campaign_dir: str, campaign_id: str, run: Run, buf: TableBu
             schema=arrow.schema, sources=sizes, complete=True))
 
 
-def available_tables(campaign_dir: str, config: Optional[dict] = None,
-                     runs: Optional[Iterable[str]] = None) -> Dict[str, dict]:
-    """``{table: {"runs": n, "built": n, "failed": {run: reason}}}`` without building anything.
-
-    ``runs`` counts the runs whose records can yield the table, ``built`` those it is built
-    for. ``failed`` names the runs it has no rows for and why, and those whose rows stop
-    where a topic stopped decoding -- built, and incomplete. *runs* limits all three to those
-    ``config/run`` keys.
-    """
-    campaign_dir = os.path.abspath(campaign_dir)
+def _tables_of_runs(campaign_dir: str, config: Optional[dict],
+                    runs: Optional[List[str]]) -> Dict[str, set]:
+    """``{table: {run key}}`` of the tables each run's records can give, building nothing."""
     groups = plugin_groups(config)
     truth = ground_truth.source_of(config)
-    runs = list(runs) if runs is not None else None
-    manifest = read_manifest(campaign_dir, keys=runs)
     keys: Dict[str, set] = {}
     for run in find_runs(campaign_dir, keys=runs):
         bag_tables = set()
@@ -877,6 +884,48 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
             keys.setdefault(table, set()).add(run.key)
         if run.key in keys.get(truth["table"], ()):
             keys.setdefault(GROUND_TRUTH, set()).add(run.key)
+    return keys
+
+
+def unsettled(campaign_dir: str, runs: Iterable[str], tables: Optional[Iterable[str]] = None,
+              config: Optional[dict] = None) -> List[str]:
+    """The runs among *runs* (``config/run`` keys) that some of *tables* is not settled for
+    (:func:`settled`) -- every table the run's records can give, for ``None``: what a build of
+    those runs would do something for. Costs what those runs cost."""
+    campaign_dir = os.path.abspath(campaign_dir)
+    runs = sorted(set(runs))
+    manifest = read_manifest(campaign_dir, keys=runs)
+    if tables is None:
+        wanted = {key: set() for key in runs}
+        for table, keys in _tables_of_runs(campaign_dir, config, runs).items():
+            for key in keys:
+                wanted[key].add(table)
+    else:
+        names = set(tables) - CAMPAIGN_TABLES
+        wanted = {key: names for key in runs}
+    out = []
+    for key in runs:
+        for table in sorted(wanted[key]):
+            entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key)
+            if not settled(campaign_dir, table, entry, manifest, key):
+                out.append(key)
+                break
+    return out
+
+
+def available_tables(campaign_dir: str, config: Optional[dict] = None,
+                     runs: Optional[Iterable[str]] = None) -> Dict[str, dict]:
+    """``{table: {"runs": n, "built": n, "failed": {run: reason}}}`` without building anything.
+
+    ``runs`` counts the runs whose records can yield the table, ``built`` those it is built
+    for. ``failed`` names the runs it has no rows for and why, and those whose rows stop
+    where a topic stopped decoding -- built, and incomplete. *runs* limits all three to those
+    ``config/run`` keys.
+    """
+    campaign_dir = os.path.abspath(campaign_dir)
+    runs = list(runs) if runs is not None else None
+    manifest = read_manifest(campaign_dir, keys=runs)
+    keys = _tables_of_runs(campaign_dir, config, runs)
     out: Dict[str, dict] = {}
     for table, table_keys in keys.items():
         entries = manifest.get("tables", {}).get(table, {}).get("runs", {})
@@ -893,4 +942,4 @@ __all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "
            "derived_sources", "find_runs", "recorded_topics", "recording_clock",
            "recording_closed", "run_clock", "topics_of",
            "recordings_closed",
-           "roqsim_recording", "scenario_recording", "settled", "source_size"]
+           "roqsim_recording", "scenario_recording", "settled", "source_size", "unsettled"]

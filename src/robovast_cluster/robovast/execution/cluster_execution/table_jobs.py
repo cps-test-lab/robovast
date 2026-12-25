@@ -22,8 +22,9 @@ The decoding a table build is made of is per run, so the runs are split into par
 * ``stage`` (init container, the sidecar image) fetches the part's records from the data plane
   -- the archive route narrowed to the part, the records alone, a plain tar -- into an
   ``emptyDir``;
-* ``build`` (the controller image, the one that carries the decoder) builds and compacts the
-  part's tables there and delivers them into the campaign's cache over the outputs route.
+* ``build`` (the controller image, the one that carries the decoder) builds the part's tables
+  there -- and compacts them, for a build of the whole campaign -- and delivers them into the
+  campaign's cache over the outputs route.
 
 **A part is sized like the system under test on its node**: what the campaign recorded the SUT
 was given there (``campaign.db``, ``node.calibration_json``) where the campaign calibrated, its
@@ -40,8 +41,14 @@ runs; a part that is OOM-killed takes its level back, and what was not delivered
 in parts of half the runs with half the workers. Memory stays the SUT's. A part of one job's
 runs with one worker that is still killed does not fit, and the build fails naming it.
 
-The service merges the delivered parts into one compacted file per table and the parts are
-removed (:func:`~robovast.results_processing.table_parts.merge_parts`).
+**Some runs, or all of them.** A build of some runs -- a search's batch, or the runs a
+campaign's end still lacks -- leaves each part's tables one file per run, and the service enters
+each delivered part as a segment of the campaign's catalog as it is
+(:func:`~robovast.results_processing.table_parts.adopt_parts`): nothing of the campaign is
+written again, so a batch's build costs its own runs. A build of every run compacts each part
+and the service merges the parts into one compacted file per table
+(:func:`~robovast.results_processing.table_parts.merge_parts`). Either way a build's parts are
+named for it and removed afterwards, and no other build's are touched.
 """
 
 from __future__ import annotations
@@ -55,7 +62,8 @@ import shlex
 import uuid
 from typing import Callable, Iterable, List, Optional
 
-from robovast.results_processing.table_parts import (Part, clear_parts, merge_parts, pack_units,
+from robovast.results_processing.table_parts import (Part, adopt_parts, clear_parts,
+                                                     merge_parts, pack_units, part_name,
                                                      plan_units, write_part)
 
 from .campaign_job import campaign_job_manifest, pin_campaign_job
@@ -166,7 +174,8 @@ class TablePods:
         workers = self.workers(cpu, level)
         return (cpu if level == 0 else min(cpu, float(workers))), memory, workers
 
-    def _manifest(self, name: str, part: Part, level: int, tables, node_id) -> dict:
+    def _manifest(self, name: str, part: Part, level: int, tables, node_id,
+                  compact: bool = True) -> dict:
         cpu, memory, workers = self.size(node_id, level)
         ephemeral = int(_staged_bytes(self.campaign_dir, part) * EPHEMERAL_PER_STAGED_BYTE)
         env = campaign_pod_env(self.namespace, self.campaign_id)
@@ -176,7 +185,8 @@ class TablePods:
             ["python3", "-m", "robovast.results_processing.table_parts",
              f"{WORK_DIR}/{self.campaign_id}", "--part", part.name, "--generation", str(level),
              "--workers", str(workers), "--out", f"{WORK_DIR}/out"]
-            + [a for t in (tables or []) for a in ("--table", t)]))
+            + [a for t in (tables or []) for a in ("--table", t)]
+            + ([] if compact else ["--no-compact"])))
         # The build container runs the controller image, which carries robovast and so the
         # sender of the service that made this Job, whatever release composed the campaign.
         deliver = deliver_command(["python3", "-m", DELIVER_MODULE], f"{WORK_DIR}/out",
@@ -208,33 +218,40 @@ class TablePods:
             return JobSizing(cpu, memory)
         return sizing
 
-    def _items(self, tables):
+    def _items(self, tables, compact: bool = True):
         def make_items(units: List[Part], level: int) -> List[Item]:
             items = []
             for index, (part, members) in enumerate(
                     pack_units(list(units), max(1, self.budget >> level))):
-                part.name = f"g{level}-p{index}"
+                part.name = part_name(self.build, level, index)
                 write_part(self.campaign_dir, part)
                 name = job_name(self.campaign_id, self.build, level, index)
                 self.parts[name] = (level, part.name)
 
                 def create(node_id=None, name=name, part=part, level=level):
-                    self.create_job(self._manifest(name, part, level, tables, node_id))
+                    self.create_job(self._manifest(name, part, level, tables, node_id,
+                                                   compact=compact))
 
                 items.append(Item(name, self._sizing(level)(None), create, members))
             return items
         return make_items
 
     def run(self, tables: Optional[Iterable[str]],
-            should_stop: Optional[Callable[[], bool]] = None):
-        """Build the tables in parts, merge them, and clear the parts; what the merge compacted."""
+            should_stop: Optional[Callable[[], bool]] = None,
+            runs: Optional[Iterable[str]] = None):
+        """Build the tables in parts and enter them, then clear the parts.
+
+        *runs* (``config/run`` keys) builds those runs, with the runs that share a job with
+        them, and enters each part as it is; the run keys entered. ``None`` builds every run
+        and merges the parts compacted; what the merge compacted.
+        """
         tables = sorted(tables) if tables is not None else None
-        clear_parts(self.campaign_dir)
-        units = plan_units(self.campaign_dir)
+        whole = runs is None
+        units = plan_units(self.campaign_dir, keys=None if whole else sorted(set(runs)))
         work = ShrinkingJobs(
             admission=self.admission, owner_prefix=f"{self.campaign_id}#tables",
             batch_api=self.batch_api, core_api=self.core_api, namespace=self.namespace,
-            label_selector=self.label_selector, make_items=self._items(tables),
+            label_selector=self.label_selector, make_items=self._items(tables, compact=whole),
             at_floor=lambda item, level: (len(item.units) == 1
                                           and self.workers(self.max_workers, level) == 1),
             submit_kwargs=lambda level: {
@@ -245,10 +262,13 @@ class TablePods:
             delivered = work.run(units, should_stop=should_stop)
             for line in work.shrinks:
                 logger.warning("tables of %s: %s", self.campaign_id, line)
-            return merge_parts(self.campaign_dir, sorted(self.parts[n] for n in delivered),
+            parts = sorted(self.parts[n] for n in delivered)
+            if not whole:
+                return adopt_parts(self.campaign_dir, parts, only=runs)
+            return merge_parts(self.campaign_dir, parts,
                                workers=min(MERGE_WORKERS, os.cpu_count() or 1))
         finally:
-            clear_parts(self.campaign_dir)
+            clear_parts(self.campaign_dir, self.build)
 
 
 def _cpu_memory(resources) -> Optional[tuple]:
@@ -308,7 +328,8 @@ def recorded_sizing(campaign_dir: str):
 
 def pod_builder(campaign_id: str, campaign_dir: str, *, namespace: str, batch_api, core_api,
                 admission, images, pull_secret: str, should_stop=None):
-    """What builds *campaign_dir*'s tables in Jobs, as ``(tables) -> merge report``; ``None``
+    """What builds *campaign_dir*'s tables in Jobs, as ``(tables, runs=None) -> what it
+    entered`` (:meth:`TablePods.run`); ``None``
     when the record says nothing about how large a part may be (:func:`recorded_sizing`)."""
     from .node_admission import campaign_start_key  # noqa: PLC0415
     sizing = recorded_sizing(campaign_dir)
@@ -316,14 +337,14 @@ def pod_builder(campaign_id: str, campaign_dir: str, *, namespace: str, batch_ap
         return None
     sizing_on, max_cpu = sizing
 
-    def build(tables):
+    def build(tables, runs=None):
         return TablePods(
             campaign_id=campaign_id, campaign_dir=campaign_dir, namespace=namespace,
             batch_api=batch_api, core_api=core_api, admission=admission, images=images,
             pull_secret=pull_secret, started_at=campaign_start_key(campaign_id),
             sizing_on=sizing_on, max_cpu=max_cpu,
             create_job=lambda manifest: batch_api.create_namespaced_job(namespace, manifest),
-        ).run(tables, should_stop)
+        ).run(tables, should_stop, runs=runs)
 
     return build
 
@@ -342,7 +363,7 @@ def cluster_pod_builder(campaign_dir: str, *, namespace: str, kube_context, clus
     if recorded_sizing(campaign_dir) is None:
         return None
 
-    def build(tables):
+    def build(tables, runs=None):
         from kubernetes import client  # noqa: PLC0415
 
         from robovast.common.execution import resolve_controller_image  # noqa: PLC0415
@@ -359,7 +380,7 @@ def cluster_pod_builder(campaign_dir: str, *, namespace: str, kube_context, clus
             images=(sidecar_image or resolve_sidecar_image(), resolve_controller_image()),
             pull_secret=resolve_pull_secret(cluster_config(), core, namespace),
             should_stop=should_stop)
-        return builder(tables)
+        return builder(tables, runs=runs)
 
     return build
 

@@ -66,10 +66,12 @@ class Part:
     jobs: List[str] = field(default_factory=list)
 
 
-def plan_units(campaign_dir: str) -> List[Part]:
-    """The campaign's units, in run order: a job with its runs, or a run without a job."""
+def plan_units(campaign_dir: str, keys: Optional[Iterable[str]] = None) -> List[Part]:
+    """The campaign's units, in run order: a job with its runs, or a run without a job.
+    *keys* (``config/run``) plans those runs, with the runs that share a job with them."""
     units: Dict[str, Part] = {}
-    for run in sorted(find_runs(campaign_dir), key=lambda r: (r.config_name, r.run_id)):
+    for run in sorted(find_runs(campaign_dir, keys=keys, job_mates=True),
+                      key=lambda r: (r.config_name, r.run_id)):
         job = (os.path.relpath(run.job_dir, campaign_dir).replace(os.sep, "/")
                if run.job_dir else "")
         unit = units.setdefault(job or f"run:{run.key}", Part(name=""))
@@ -135,10 +137,28 @@ def read_part(campaign_dir: str, name: str) -> Part:
                 jobs=list(members.get("jobs") or []))
 
 
-def clear_parts(campaign_dir: str) -> None:
-    """Remove the planned membership and anything parts delivered."""
-    shutil.rmtree(os.path.join(campaign_dir, TABLE_PARTS_DIR), ignore_errors=True)
-    shutil.rmtree(os.path.join(campaign_dir, CACHE_DIR, PARTS_CACHE_DIR), ignore_errors=True)
+def clear_parts(campaign_dir: str, build: str) -> None:
+    """Remove the planned membership of build *build*'s parts and what they delivered.
+
+    A part's name starts with its build's (:func:`part_name`), so two builds of one campaign
+    -- a batch's and a postprocessing started meanwhile -- never remove each other's parts.
+    """
+    prefix = f"{build}-"
+    planned = os.path.join(campaign_dir, TABLE_PARTS_DIR)
+    for name in (os.listdir(planned) if os.path.isdir(planned) else []):
+        if name.startswith(prefix):
+            os.unlink(os.path.join(planned, name))
+    delivered = os.path.join(campaign_dir, CACHE_DIR, PARTS_CACHE_DIR)
+    for generation in (os.listdir(delivered) if os.path.isdir(delivered) else []):
+        for name in os.listdir(os.path.join(delivered, generation)):
+            if name.startswith(prefix):
+                shutil.rmtree(os.path.join(delivered, generation, name), ignore_errors=True)
+    # The directories the builds share stay: another build may be about to write into one.
+
+
+def part_name(build: str, level: int, index: int) -> str:
+    """Part *index* of *level* of build *build*: what a pod asks for."""
+    return f"{build}-g{level}-p{index}"
 
 
 def part_skip(campaign_dir: str, name: str) -> Callable[[str], bool]:
@@ -177,16 +197,19 @@ def part_cache_rel(generation: int, name: str) -> str:
 
 
 def build_part(campaign_dir: str, tables: Optional[Iterable[str]], workers: int,
-               generation: int, name: str, out: str, progress=None) -> str:
-    """Build and compact the tables of a staged part in *campaign_dir*, laid out under *out*.
+               generation: int, name: str, out: str, progress=None,
+               compact: bool = True) -> str:
+    """Build the tables of a staged part in *campaign_dir* -- and compact them, unless
+    *compact* is false -- laid out under *out*.
 
     *campaign_dir* holds only the part's runs (:func:`part_skip`), so building every run
     there builds the part. *out* then holds the part's cache at :func:`part_cache_rel`, to be
-    delivered into the campaign as it is; it is returned.
+    delivered into the campaign as it is; it is returned. A part built without compacting is
+    entered as it is (:func:`adopt_parts`); a compacted one is merged (:func:`merge_parts`).
     """
     from robovast_data import Engine, Scope  # pylint: disable=import-outside-toplevel
     engine = Engine([Scope(campaign_dir)], workers=workers)
-    built = engine.build(tables, progress=progress)
+    built = engine.build(tables, compact=compact, progress=progress)
     for problem in built.problems:
         print(f"  {problem}", flush=True)
     target = os.path.join(out, part_cache_rel(generation, name))
@@ -199,24 +222,50 @@ def build_part(campaign_dir: str, tables: Optional[Iterable[str]], workers: int,
     return out
 
 
-def merge_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]], *,
-                workers: int = 1, progress=None):
-    """Merge the delivered *parts* -- ``(generation, name)`` each -- into the campaign's
-    tables; what compacting did. The parts' deliveries are removed.
-
-    Every part must have delivered: a missing one raises ``FileNotFoundError`` naming it,
-    rather than a merge that leaves its runs out.
-    """
-    from robovast_decode.compact import merge  # pylint: disable=import-outside-toplevel
+def _delivered(campaign_dir: str, parts: Iterable[Tuple[int, str]]) -> List[str]:
+    """The cache roots *parts* delivered, relative to the campaign's cache; every part must
+    have delivered: a missing one raises ``FileNotFoundError`` naming it, rather than an
+    entry that leaves its runs out."""
     roots = []
     for generation, name in parts:
         rel = part_cache_rel(generation, name)
         if not os.path.isdir(os.path.join(campaign_dir, rel, SEGMENTS_DIR)):
             raise FileNotFoundError(f"table part {name} delivered nothing to {rel}")
         roots.append(rel[len(CACHE_DIR) + 1:])
+    return roots
+
+
+def merge_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]], *,
+                workers: int = 1, progress=None):
+    """Merge the delivered compacted *parts* -- ``(generation, name)`` each -- into the
+    campaign's tables; what compacting did. The parts' deliveries are removed."""
+    from robovast_decode.compact import merge  # pylint: disable=import-outside-toplevel
+    roots = _delivered(campaign_dir, parts)
     report = merge(campaign_dir, roots, workers=workers, progress=progress)
-    shutil.rmtree(os.path.join(campaign_dir, CACHE_DIR, PARTS_CACHE_DIR), ignore_errors=True)
+    _remove_delivered(campaign_dir, roots)
     return report
+
+
+def adopt_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]],
+                only: Optional[Iterable[str]] = None) -> List[str]:
+    """Enter the delivered *parts*, built without compacting, as segments of the campaign's
+    catalog; the run keys entered. Nothing of the campaign is written again, so this costs
+    the parts' runs, whatever the campaign holds (:func:`robovast_decode.compact.adopt`).
+    *only* enters those runs and leaves the job-mates a part built beside them.
+    The parts' deliveries are removed."""
+    from robovast_decode.compact import adopt  # pylint: disable=import-outside-toplevel
+    roots = _delivered(campaign_dir, parts)
+    adopted = adopt(campaign_dir, roots, only=only)
+    _remove_delivered(campaign_dir, roots)
+    return adopted
+
+
+def _remove_delivered(campaign_dir: str, roots: List[str]) -> None:
+    """Remove delivered caches (relative to the campaign's cache). The directories the builds
+    share stay: another build may be about to deliver into one."""
+    cache = os.path.join(campaign_dir, CACHE_DIR)
+    for rel in roots:
+        shutil.rmtree(os.path.join(cache, rel), ignore_errors=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -232,9 +281,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--out", required=True, help="where the delivery is laid out")
     parser.add_argument("--table", action="append", dest="tables")
+    parser.add_argument("--no-compact", action="store_false", dest="compact",
+                        help="leave the tables one file per run, to be entered as they are")
     args = parser.parse_args(argv)
     build_part(args.campaign_dir, args.tables, args.workers, args.generation, args.part,
-               args.out)
+               args.out, compact=args.compact)
     print(f"part {args.part}: built, delivering from {args.out}", file=sys.stderr)
     return 0
 

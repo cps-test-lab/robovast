@@ -230,6 +230,23 @@ def test_a_build_that_commits_between_the_check_and_the_commit_is_committed_agai
     assert (Path(cache_root(str(campaign))) / rows["files"][0]).is_file()
 
 
+def test_a_part_adopted_into_an_earlier_cache_is_kept(tmp_path):
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    (root / LEGACY_MANIFEST).write_text('{"version": 1, "tables": {}}')
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"]) == ["cfg/10"]
+    entry = read_manifest(str(campaign))["tables"]["metrics"]["runs"]["cfg/10"]
+    assert all((root / rel).is_file() for rel in entry["files"])
+
+
 def test_a_carried_run_built_again_while_its_table_is_compacted_is_not_lost(tmp_path,
                                                                             monkeypatch):
     """A run an earlier compaction holds is folded into the next one's file as it is; built
@@ -371,6 +388,24 @@ def test_a_run_built_again_while_parts_are_being_merged_is_not_lost(tmp_path, mo
     entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert (root / entry["files"][0]).is_file()
+
+
+def test_a_part_adopts_only_the_runs_asked_for_not_their_job_mates(tmp_path):
+    """A part built beside the asked-for runs the runs that share their job; the campaign
+    holds those already, and adopting them again would write over the files it names."""
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10, 11])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+    root = Path(cache_root(str(campaign)))
+    before = run_table_file(campaign, "metrics", "cfg", 11).stat().st_ino
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"], only=["cfg/10"]) == ["cfg/10"]
+    assert run_table_file(campaign, "metrics", "cfg", 11).stat().st_ino == before
 
 
 def test_a_compaction_between_a_builds_write_and_its_commit_leaves_its_file(tmp_path,

@@ -842,6 +842,12 @@ database beside them. SQL is answered over the directory itself:
   followed as it records (:mod:`robovast_decode.live`) has its tables written in parts an
   entry of that run's own names with a ``live`` stamp, read as they land and merged into one
   file when the run is done.
+* **A search's batch has its tables built before its steps read them**
+  (``CampaignController._build_batch_tables``): the tables its ``search.postprocessing`` steps
+  say they read, for the batch's runs that lack them, by the backend's ``table_builder`` --
+  Jobs on a cluster, each part entered as a segment of its own and nothing compacted -- or by
+  worker processes, never in the controller's thread, where every campaign's controller shares
+  one interpreter. A stop during the build stops the batch, as one during its steps does.
 * **The catalog is segments, each written once** (:mod:`robovast_decode.tables`). A build
   adds a segment with the entries it recorded — one per run it built, in this process or a
   bulk build's workers — and never changes one that exists; for a table and a run the
