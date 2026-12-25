@@ -74,7 +74,7 @@ class _Scorer:
     def __init__(self):
         self.scored = []
 
-    def evaluate(self, config_dir, ps):
+    def evaluate(self, config_dir, ps, rows):  # noqa: ARG002
         self.scored.append(ps.id)
         return Evaluation(params=ps, objectives={"f": _digits(ps, 0)},
                           measures={"m1": _digits(ps, 1), "m2": _digits(ps, 2)}, n_samples=1)

@@ -210,6 +210,52 @@ def test_the_campaign_end_builds_on_the_cluster_only_the_runs_still_missing_a_ta
     assert asked == [["cfg-b/1"]], "nothing is missing the second time"
 
 
+def test_a_step_that_hands_rows_over_leaves_each_run_its_table_at_the_campaigns_end(tmp_path):
+    """The rows become each run's own file -- the campaign's table of that name, a record
+    kept with the runs -- named as postprocessing's output, so a raw download leaves them."""
+    import textwrap
+
+    from robovast.execution import campaign_archive
+
+    root = _campaign_tree(tmp_path)
+    (root / "_config" / "steps.py").write_text(textwrap.dedent('''\
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Doubled(BasePostprocessingPlugin):
+            tables = ("nav_metrics",)
+            outputs = ("doubled",)
+
+            def derive(self, data, runs, config_dir):
+                rows = data.table("nav_metrics")[["config_name", "run_id", "duration_s"]]
+                rows = rows[rows["run_id"] == 1]
+                return {"doubled": rows.assign(twice=rows["duration_s"] * 2)}
+        '''))
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\n"
+        "results_processing:\n  postprocessing:\n  - ./steps.py:Doubled\n")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+
+    got = query_data_db(root, "SELECT config_name, run_id, twice FROM doubled ORDER BY 1")["rows"]
+    assert [(r["config_name"], r["run_id"], r["twice"]) for r in got] == [
+        ("cfg-a", 1, 22), ("cfg-b", 1, 22)]
+    assert not (root / "cfg-a" / "0" / "doubled.csv").exists(), "a run with no row has none"
+    skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
+    assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")
+
+    # Run again, the step writes over its own files and removes those it no longer has a row
+    # for; a run's own file of that name is never written over, and the step is refused.
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    (root / "cfg-a" / "0" / "doubled.csv").write_text("twice\n99\n")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and "cfg-a/0/doubled.csv" in message
+    assert (root / "cfg-a" / "0" / "doubled.csv").read_text() == "twice\n99\n"
+
+
 def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
                                                                            monkeypatch):
     root = _campaign_tree(tmp_path)
@@ -242,3 +288,36 @@ def test_a_failing_cluster_build_at_the_end_fails_the_pass_by_name(tmp_path, mon
         str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder)
     assert not ok and "no node could take a part" in message
     assert not decoded and not (root / POSTPROCESSING_RECORD).exists()
+
+
+def test_a_query_after_a_second_pass_reads_what_that_pass_wrote(tmp_path):
+    """The second pass writes each run's file anew -- here of the very same size -- and the
+    table a query reads is built from that file, not kept from the one before."""
+    import textwrap
+
+    root = _campaign_tree(tmp_path)
+    (root / "_config" / "steps.py").write_text(textwrap.dedent('''\
+        from pathlib import Path
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Scaled(BasePostprocessingPlugin):
+            tables = ("nav_metrics",)
+            outputs = ("scaled",)
+
+            def derive(self, data, runs, config_dir):
+                factor = int((Path(config_dir) / "factor.txt").read_text())
+                rows = data.table("nav_metrics")[["config_name", "run_id", "duration_s"]]
+                return {"scaled": rows.assign(v=rows["duration_s"] * factor)}
+        '''))
+    (root / "_config" / "factor.txt").write_text("2")
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\n"
+        "results_processing:\n  postprocessing:\n  - ./steps.py:Scaled\n")
+    query = "SELECT v FROM scaled WHERE config_name = 'cfg-a' AND run_id = 1"
+    assert postprocessing.run_postprocessing(str(tmp_path), campaign=root.name,
+                                             skip_metadata=True)[0]
+    assert query_data_db(root, query)["rows"][0]["v"] == 22
+    (root / "_config" / "factor.txt").write_text("3")
+    assert postprocessing.run_postprocessing(str(tmp_path), campaign=root.name,
+                                             skip_metadata=True)[0]
+    assert query_data_db(root, query)["rows"][0]["v"] == 33

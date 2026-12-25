@@ -16,9 +16,10 @@
 
 """Per-run navigation metrics: how close, how long, how it ended.
 
-Writes ``nav_metrics.csv`` beside each run -- the ``nav_metrics`` table. The search extractor
-reads it and so do the analysis notebooks -- one place computes a metric, which is what keeps
-the number in a figure the same as the number a search optimised.
+Hands over each run's row of the ``nav_metrics`` table. In a search it is the batch's trace
+(``search.nav_metrics``), which the extractor scores; at the campaign's end it is each run's
+``nav_metrics.csv``, which the analysis notebooks read -- one place computes a metric, which is
+what keeps the number in a figure the same as the number a search optimised.
 
 It reads the run's tables through :mod:`robovast_data`: ``ground_truth_poses`` (where the robot
 truly was, in the world frame), the recorded ``/clearance`` and ``/collision``
@@ -44,15 +45,19 @@ each sample is exact. ``contact_monitor`` reports a real contact force, so it de
 whether a run failed; clearance only grades how close it came.
 """
 
-import csv
 import math
 from pathlib import Path
 from typing import Tuple
 
+import pandas as pd
+
 from robovast.common.campaign_data import read_scenario_config
 from robovast.results_processing.postprocessing_plugins import \
     BasePostprocessingPlugin
-from robovast_data import Campaign, open_data
+
+#: The columns of a run's row, in order.
+METRICS = ('min_clearance', 'duration_s', 'final_distance_to_goal', 'collided',
+           'recovery_count', 'path_end_x', 'path_end_y')
 
 #: A topic's table as ``rosbags_to_csv`` names it, then the plain name a run's own file
 #: would give it. Tried in order; a run with neither is named, never read as empty.
@@ -64,8 +69,8 @@ _BEHAVIOR_TABLES = ('nav2_behaviors', 'behaviors')
 class _RunTables:
     """One run's tables: which it has, and their rows."""
 
-    def __init__(self, run_dir: Path):
-        self.data = open_data(str(run_dir))
+    def __init__(self, data):
+        self.data = data
         tables = self.data.tables
         self.present = set(tables.loc[tables['runs'].fillna(0) > 0, 'name'])
 
@@ -123,8 +128,8 @@ def goal_of(config_dir: Path) -> Tuple[float, float]:
             f"campaign has to state goal_pose as a scenario parameter") from exc
 
 
-def _metrics_for_run(run_dir: Path, poses_table: str, goal) -> dict | None:
-    tables = _RunTables(run_dir)
+def _metrics_for_run(data, run_dir: Path, poses_table: str, goal) -> dict | None:
+    tables = _RunTables(data)
     if poses_table not in tables.present:
         return None
     poses = tables.rows(poses_table)
@@ -148,8 +153,8 @@ def _metrics_for_run(run_dir: Path, poses_table: str, goal) -> dict | None:
         return None
 
     # The recorded clearance series. Empty means the world ran no clearance_monitor, which
-    # is a configuration mistake rather than an infinitely safe run -- reported as an empty
-    # cell so the extractor drops that margin instead of scoring a fabricated one.
+    # is a configuration mistake rather than an infinitely safe run -- reported as no value
+    # so the extractor drops that margin instead of scoring a fabricated one.
     clearances = _floats(tables.rows(tables.first(_CLEARANCE_TABLES)),
                          'data', 'current', 'clearance')
 
@@ -175,7 +180,7 @@ def _metrics_for_run(run_dir: Path, poses_table: str, goal) -> dict | None:
         and str(r.get('status_name') or '').upper().startswith('RUNNING'))
 
     return {
-        'min_clearance': round(min(clearances), 4) if clearances else '',
+        'min_clearance': round(min(clearances), 4) if clearances else None,
         'duration_s': round(max(times) - min(times), 3) if times else 0.0,
         'final_distance_to_goal': round(math.hypot(last[0] - goal[0], last[1] - goal[1]), 4),
         'collided': int(collided),
@@ -186,61 +191,41 @@ def _metrics_for_run(run_dir: Path, poses_table: str, goal) -> dict | None:
 
 
 class NavMetrics(BasePostprocessingPlugin):
-    """Derive ``nav_metrics.csv`` per run from its ground truth and the recorded oracles.
+    """Hand over each run's ``nav_metrics`` row from its ground truth and the recorded oracles."""
 
-    A run that already has its file is left as it is unless *force*: a run's recording does
-    not change once the run has ended.
-    """
+    outputs = ('nav_metrics',)
 
     def tables_for(self, params: dict) -> list:
-        # The behaviours table is the run's own file an earlier step writes, read as it is.
+        # The behaviours table is what the step before this one hands over.
         return [params.get('poses', 'ground_truth_poses'), *_CLEARANCE_TABLES,
                 *_COLLISION_TABLES]
 
-    def __call__(self, results_dir: str, config_dir: str,
-                 poses: str = 'ground_truth_poses', file: str = 'nav_metrics.csv',
-                 force: bool = False, provenance_file: str | None = None,
-                 debug: bool = False) -> Tuple[bool, str]:
-        # No **kwargs: a parameter this plugin does not take fails by name instead of being
+    def derive(self, data, runs, config_dir: str,
+               poses: str = 'ground_truth_poses') -> dict:
+        # No **kwargs: a parameter this step does not take fails by name instead of being
         # ignored. The goal is the configuration's, so a goal_x/goal_y stated here is refused.
         del config_dir  # every input is per-run or per-configuration: nothing is campaign-wide
-        del provenance_file, debug  # passed by postprocessing to every plugin; unused here
-        written = skipped = missing = no_clearance = 0
+        rows, missing, no_clearance = [], 0, 0
         goals: dict[str, Tuple[float, float]] = {}
-        runs = Campaign(results_dir).runs
-        for config_name, run_id in runs.loc[runs['run_id'].notna(),
-                                            ['config_name', 'run_id']].itertuples(index=False):
-            cfg_dir = Path(results_dir) / str(config_name)
-            run_dir = cfg_dir / str(int(run_id))
-            if not run_dir.is_dir():
-                continue
-            out = run_dir / file
-            if not force and out.exists():
-                skipped += 1
-                continue
-            if config_name not in goals:
-                goals[config_name] = goal_of(cfg_dir)
-            metrics = _metrics_for_run(run_dir, poses, goals[config_name])
+        for run in runs:
+            if run.config_name not in goals:
+                goals[run.config_name] = goal_of(Path(run.path).parent)
+            metrics = _metrics_for_run(data.of_run(run), Path(run.path), poses,
+                                       goals[run.config_name])
             if metrics is None:
                 missing += 1
                 continue
-            if metrics['min_clearance'] == '':
+            if metrics['min_clearance'] is None:
                 no_clearance += 1
-            with open(out, 'w', newline='', encoding='utf-8') as handle:
-                writer = csv.writer(handle)
-                writer.writerow(list(metrics))
-                writer.writerow([metrics[k] for k in metrics])
-            written += 1
-
-        note = f"NavMetrics wrote {file} for {written} run(s)"
-        if skipped:
-            note += f" ({skipped} up-to-date)"
+            rows.append({'config_name': run.config_name, 'run_id': run.run_id, **metrics})
         # Both counted and named. A campaign whose runs quietly stopped being measurable
         # would otherwise look like one whose cells all happened to score the same -- which
         # is exactly what a search would then optimise.
         if missing:
-            note += f"; {missing} run(s) had no ground-truth track in {poses}"
+            data.report(f"{missing} run(s) had no ground-truth track in {poses}")
         if no_clearance:
-            note += (f"; {no_clearance} run(s) recorded no /clearance -- is clearance_monitor "
-                     f"in the world and the topic recorded (execution.recording.ros2.topics)?")
-        return True, note
+            data.report(f"{no_clearance} run(s) recorded no /clearance -- is clearance_monitor "
+                        f"in the world and the topic recorded "
+                        f"(execution.recording.ros2.topics)?")
+        return {'nav_metrics': pd.DataFrame(rows, columns=['config_name', 'run_id',
+                                                            *METRICS])}

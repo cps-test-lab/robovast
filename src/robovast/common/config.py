@@ -2772,9 +2772,10 @@ class SearchConfig(BaseModel):
     #: Raw rather than :class:`ParametersConfig` for the reason the note above gives: a model
     #: that drops unknown keys would take the ``$name`` markers with them.
     parameters: Optional[dict[str, Any]] = None
-    # Postprocessing run over each batch's results before extract (e.g. to write
-    # metrics.csv). Same format/loader as results_processing.postprocessing:
-    # entry-point name, ``./path.py:Class`` file ref, or ``{name: {params}}``.
+    # Steps run over each batch's runs before extract, each handing its rows over (e.g. a
+    # metrics row per run), kept as the search's trace. Same format/loader as
+    # results_processing.postprocessing: entry-point name, ``./path.py:Class`` file ref, or
+    # ``{name: {params}}``.
     postprocessing: Optional[list[Union[str, dict[str, Any]]]] = None
     # Free-form; validated by the strategy plugin's own params model at load.
     strategy_parameters: dict[str, Any] = {}

@@ -24,6 +24,8 @@ import pathlib
 
 import pytest
 
+from tests.examples.nav_search_fixtures import rows_of
+
 EXAMPLE = pathlib.Path(__file__).resolve().parents[2] / "configs" / "examples" / "nav_search"
 
 
@@ -61,7 +63,7 @@ def _score(tmp_path, name, **run_kwargs):
     config_dir = tmp_path / name
     _run(config_dir, 0, **run_kwargs)
     extractor = _extractor_cls()()
-    return extractor.extract(config_dir).objectives["robustness"]
+    return extractor.extract(config_dir, rows_of(config_dir)).objectives["robustness"]
 
 
 # -- property 1: commensurable ----------------------------------------------

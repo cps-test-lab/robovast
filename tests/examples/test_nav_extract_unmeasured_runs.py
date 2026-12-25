@@ -30,6 +30,8 @@ import pathlib
 
 import pytest
 
+from tests.examples.nav_search_fixtures import rows_of
+
 EXAMPLE = pathlib.Path(__file__).resolve().parents[2] / "configs" / "examples" / "nav_search"
 
 
@@ -57,7 +59,7 @@ def _run(config_dir, index, *, metrics=True, clearance=0.9, duration=20.0, to_go
 
 
 def _extract(config_dir):
-    return _extractor_cls()(**{"timeout": 120.0}).extract(config_dir)
+    return _extractor_cls()(**{"timeout": 120.0}).extract(config_dir, rows_of(config_dir))
 
 
 def test_an_unmeasured_run_does_not_drag_a_safe_cell_onto_the_boundary(tmp_path):
@@ -84,7 +86,7 @@ def test_the_unmeasured_run_is_reported(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         _extract(config_dir)
 
-    assert "1 of 2 run(s) produced no 'nav_metrics.csv' row" in caplog.text
+    assert "1 of 2 run(s) produced no 'nav_metrics' row" in caplog.text
 
 
 def test_a_cell_whose_every_run_is_unmeasured_produces_no_sample(tmp_path):
@@ -100,7 +102,7 @@ def test_a_cell_whose_every_run_is_unmeasured_produces_no_sample(tmp_path):
         _extract(config_dir)
 
     message = str(excinfo.value)
-    assert "no 'nav_metrics.csv' row" in message
+    assert "no 'nav_metrics' row" in message
     assert "ground-truth pose track" in message           # names the likely cause
 
 

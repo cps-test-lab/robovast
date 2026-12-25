@@ -76,8 +76,8 @@ one that clipped the doorway average to "clean", and on a QD archive averaging c
 the very spread the archive exists to map.
 """
 
-import csv
 import logging
+import math
 from pathlib import Path
 
 from robovast.common.campaign_data import read_test_result
@@ -93,14 +93,15 @@ logger = logging.getLogger(__name__)
 FAILURE_MODES = ['none', 'collision', 'timeout', 'goal_miss']
 
 
-def _row(run_dir: Path, filename: str) -> dict:
-    """The single data row of a per-run metrics CSV, or ``{}`` when absent."""
-    path = run_dir / filename
-    if not path.exists():
+def _row(rows, run_dir: Path) -> dict:
+    """The run's metrics row, without the values it has none of; ``{}`` when it has no row."""
+    if rows is None:
         return {}
-    with open(path, newline='', encoding='utf-8') as handle:
-        rows = list(csv.DictReader(handle))
-    return rows[0] if rows else {}
+    mine = rows[rows['run_id'] == int(run_dir.name)]
+    if mine.empty:
+        return {}
+    return {k: v for k, v in mine.iloc[0].to_dict().items()
+            if v is not None and not (isinstance(v, float) and math.isnan(v))}
 
 
 def _f(row: dict, key: str, default=None):
@@ -114,7 +115,7 @@ class NavExtract(Extractor):
     """Turn a cell's runs into one robustness score plus the QD measures.
 
     ``params``:
-        ``metrics``            per-run CSV written by the postprocessing plugin
+        ``metrics``            the table the batch's postprocessing step hands over
         ``contact_threshold``  clearance [m] at which a crossing counts as unsafe
         ``arrival_radius``     [m]; ground-truth distance within which a track counts as
                                arrived. NOT nav2's ``xy_goal_tolerance`` -- see below
@@ -126,7 +127,7 @@ class NavExtract(Extractor):
         ``aggregate``          ``worst`` (default) / ``quantile`` / ``mean``
     """
 
-    def extract(self, config_dir: Path) -> ExtractResult:
+    def extract(self, config_dir: Path, rows) -> ExtractResult:
         runs = completed_run_dirs(config_dir)
         if not runs:
             # Not a score of zero. This cell produced no result at all, and any number
@@ -138,7 +139,8 @@ class NavExtract(Extractor):
                 f"{config_dir}: no run produced a result (no test.xml), so there is no "
                 f"crossing to score")
 
-        metrics_file = self.params.get('metrics', 'nav_metrics.csv')
+        metrics_table = self.params.get('metrics', 'nav_metrics')
+        metrics = rows.get(metrics_table)
         contact = float(self.params.get('contact_threshold', 0.05))
         # DELIBERATELY not nav2's xy_goal_tolerance, and larger than it. nav2 declares
         # success against its AMCL-ESTIMATED pose at the instant it stops; this is measured
@@ -186,7 +188,7 @@ class NavExtract(Extractor):
         robustness, clearances, durations, modes, recoveries = [], [], [], [], []
         unmeasured = []
         for run_dir in runs:
-            row = _row(run_dir, metrics_file)
+            row = _row(metrics, run_dir)
             passed = read_test_result(run_dir)['success']
 
             if not row:
@@ -197,7 +199,7 @@ class NavExtract(Extractor):
                 # a `failure_mode` of 'timeout'. That is the fabrication this whole objective
                 # exists to avoid, and it is the worst-placed one available: 0.0 is what an
                 # adversarial search minimizes toward and precisely what `boundary` traces,
-                # so a missing file reads as the most interesting cell in the space. The
+                # so a missing row reads as the most interesting cell in the space. The
                 # invented failure_mode is worse still -- it is a QD archive axis, so the
                 # fabrication lands in a real archive cell that the search then chases.
                 #
@@ -252,7 +254,7 @@ class NavExtract(Extractor):
             # world, and this cell may sit in a perfectly good one.
             raise NoSampleError(
                 f"{config_dir}: {len(runs)} run(s) produced a verdict but no "
-                f"'{metrics_file}' row (runs {', '.join(unmeasured)}), so there is no "
+                f"'{metrics_table}' row (runs {', '.join(unmeasured)}), so there is no "
                 f"crossing to score. NavMetrics skips a run whose ground-truth pose track "
                 f"is missing -- check that the run has a ground_truth_poses table "
                 f"(describe_campaign_data names why a run has none).")
@@ -263,7 +265,7 @@ class NavExtract(Extractor):
             logger.warning(
                 "%s: %d of %d run(s) produced no '%s' row (runs %s) and were left out of "
                 "the aggregation; the cell is scored over the remaining %d.",
-                config_dir, len(unmeasured), len(runs), metrics_file,
+                config_dir, len(unmeasured), len(runs), metrics_table,
                 ", ".join(unmeasured), len(robustness))
 
         if not clearances:

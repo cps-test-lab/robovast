@@ -491,10 +491,10 @@ class _EvaluatorRaising:
         self._fail_x = fail_x
         self._exc = exc
 
-    def evaluate(self, config_dir, params):
+    def evaluate(self, config_dir, params, rows):
         if params.values["x"] == self._fail_x:
             raise self._exc
-        return self._inner.evaluate(config_dir, params)
+        return self._inner.evaluate(config_dir, params, rows)
 
 
 def test_a_sample_less_cell_is_recorded_and_skipped_not_fatal(tmp_path):
@@ -806,7 +806,7 @@ def test_an_unmeasured_target_objective_publishes_no_number(tmp_path):
 class _ReportsExtras:
     """An extractor that returns diagnostics beside the objective, as a real one does."""
 
-    def extract(self, config_dir):
+    def extract(self, config_dir, rows):
         from robovast.search.extractor import ExtractResult, completed_run_dirs
         if not completed_run_dirs(config_dir):
             from robovast.search.extractor import NoSampleError

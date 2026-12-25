@@ -66,7 +66,7 @@ import pyarrow as pa
 from robovast_decode.authored import header, run_files
 from robovast_decode.build import (CAMPAIGN_TABLES, DERIVED_TABLES, RECORDING_TABLE, Run,
                                    available_tables, build, find_runs, settled)
-from robovast_decode.layout import decoder_config
+from robovast_decode.layout import SEARCH_TRACE, decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
@@ -83,6 +83,9 @@ DEFAULT_TIMEOUT_S = 120.0
 
 #: The record's tables, as a query names them.
 RECORD_SCHEMA = "campaign"
+
+#: A search's trace, as a query names it (``search.<table>``).
+TRACE_SCHEMA = "search"
 
 #: Up to this many runs to build, a build runs in this process: starting worker processes
 #: costs more than it saves.
@@ -238,7 +241,8 @@ class Engine:
     builds at most are done in this process rather than in worker processes: few runs build
     faster without starting workers, and a caller whose thread must not decode -- a search's
     controller -- asks for none. *should_stop*, read as each run's build ends, stops a build
-    of many runs: the runs being built finish and are entered, no other is started.
+    of many runs: the runs being built finish and are entered, no other is started. *trace*
+    false leaves the search's trace out of :meth:`catalog`.
     """
 
     def __init__(self, scopes: Iterable[Scope], *, workers: Optional[int] = None,
@@ -246,8 +250,11 @@ class Engine:
                  timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
                  progress: Optional[Callable[[int, int], None]] = None,
                  in_process: int = _IN_PROCESS,
-                 should_stop: Optional[Callable[[], bool]] = None):
+                 should_stop: Optional[Callable[[], bool]] = None, trace: bool = True):
         self.scopes = list(scopes)
+        #: Whether :meth:`catalog` lists the search's trace: a step reading its runs' tables
+        #: does not, and walks none of it.
+        self.trace = trace
         #: ``(campaign dir, run key)`` of the runs a clear refused the built tables of.
         self._cleared: set = set()
         if not self.scopes:
@@ -553,6 +560,39 @@ class Engine:
             where = " OR ".join(s.predicate() for s in self.scopes)
             con.execute(f"CREATE VIEW run_view AS SELECT * FROM ({run_view}) WHERE {where}")
 
+    def _trace_files(self, tables: Optional[Iterable[str]] = None
+                     ) -> Dict[str, Dict[str, List[str]]]:
+        """``{table: {campaign id: [files]}}`` of the scopes' campaigns' search traces, batch
+        by batch: of *tables*, or every table for ``None``. Nothing is looked at for none."""
+        wanted = None if tables is None else set(tables)
+        out: Dict[str, Dict[str, List[str]]] = {}
+        if wanted is not None and not wanted:
+            return out
+        for scope in {s.campaign_dir: s for s in self.scopes}.values():
+            root = os.path.join(scope.campaign_dir, SEARCH_TRACE)
+            for directory, dirs, names in os.walk(root):
+                dirs.sort()
+                for name in sorted(names):
+                    table = name[:-len(".parquet")]
+                    if name.endswith(".parquet") and (wanted is None or table in wanted):
+                        out.setdefault(table, {}).setdefault(
+                            scope.campaign_id, []).append(os.path.join(directory, name))
+        return out
+
+    def _define_trace(self, con, files: Dict[str, Dict[str, List[str]]]) -> None:
+        """The search's trace as the ``search`` schema: a view per table over every batch's
+        file, each row given the ``campaign_id`` of the campaign the file is in, narrowed to
+        the scopes' runs."""
+        con.execute(f"CREATE SCHEMA {TRACE_SCHEMA}")
+        where = ("" if all(s.whole for s in self.scopes)
+                 else " WHERE " + " OR ".join(s.predicate() for s in self.scopes))
+        for table, by_campaign in sorted(files.items()):
+            parts = [f"SELECT {_quote(campaign_id)} AS campaign_id, * FROM {_read_parquet(paths)}"
+                     for campaign_id, paths in sorted(by_campaign.items())]
+            body = " UNION ALL BY NAME ".join(parts)
+            con.execute(f"CREATE VIEW {TRACE_SCHEMA}.{_ident(table)} AS SELECT * FROM "
+                        f"({body}){where}")
+
     def _define_runs(self, con) -> None:
         parts = []
         for scope in self.scopes:
@@ -570,6 +610,7 @@ class Engine:
         con.unregister("_incoming")
 
     def connect(self, relations: Iterable[str] = (), *, writable: Optional[str] = None,
+                every_trace: bool = False,
                 tables: Optional[Dict[str, object]] = None) -> duckdb.DuckDBPyConnection:
         """A locked-down connection defining *relations* (and what they read) for the scopes.
 
@@ -578,6 +619,8 @@ class Engine:
         the connection reads the campaigns' table files and writes there and nowhere else.
         *tables* are the caller's own relations (a DataFrame or an Arrow table each),
         registered under their names; a campaign table of the same name is not defined.
+        *every_trace* defines every table of the search's trace, as a listing of what can be
+        read does; otherwise only those *relations* names.
         """
         config = {"threads": self.threads}
         if self.memory_limit:
@@ -589,6 +632,13 @@ class Engine:
             # ``runs`` first: ``run_view`` reads its ``live`` column.
             self._define_runs(con)
             self._define_record(con)
+            relations = set(relations)
+            # Only the trace tables the statement names: a query that reads none walks no
+            # batch of the search's trace, however many there are.
+            named = {r.split(".", 1)[1] for r in relations
+                     if r.lower().startswith(TRACE_SCHEMA + ".")}
+            trace = self._trace_files(None if every_trace else named)
+            self._define_trace(con, trace)
             for name, rows in (tables or {}).items():
                 con.register(name, rows)
             relations = set(relations)
@@ -609,6 +659,9 @@ class Engine:
                     con.execute("CREATE VIEW pose_track_view AS " + pose_track)
             directories = [os.path.join(cache_root(d), TABLES_DIR) + os.sep
                            for d in sorted({s.campaign_dir for s in self.scopes})]
+            if trace:
+                directories += [os.path.join(d, SEARCH_TRACE) + os.sep
+                                for d in sorted({s.campaign_dir for s in self.scopes})]
             if writable:
                 directories.append(os.path.abspath(writable) + os.sep)
             allowed = ", ".join(_quote(d) for d in directories)
@@ -714,7 +767,7 @@ class Engine:
         ready = [name for name, reads in views.VIEW_TABLES.items()
                  if all(out.get(t, {}).get("built", 0) >= out.get(t, {}).get("runs", 0)
                         for t in reads)]
-        con = self.connect(ready)
+        con = self.connect(ready, every_trace=self.trace)
         try:
             for name, kind in _relations(con):
                 if out.get(name, {}).get("kind") == "table":
@@ -743,11 +796,13 @@ def _relations(con) -> List[Tuple[str, str]]:
     rows = con.execute(
         "SELECT schema_name, table_name, 'table' FROM duckdb_tables() WHERE NOT internal "
         "UNION ALL SELECT schema_name, view_name, 'view' FROM duckdb_views() "
-        "WHERE NOT internal AND schema_name IN ('main', 'campaign') ORDER BY 1, 2").fetchall()
+        "WHERE NOT internal AND schema_name IN ('main', 'campaign', 'search') "
+        "ORDER BY 1, 2").fetchall()
     out = []
     for schema, name, kind in rows:
         qualified = name if schema == "main" else f"{schema}.{name}"
-        out.append((qualified, "record" if schema == RECORD_SCHEMA else kind))
+        # The trace is kept with the record, and listed as it is.
+        out.append((qualified, "record" if schema in (RECORD_SCHEMA, TRACE_SCHEMA) else kind))
     return out
 
 

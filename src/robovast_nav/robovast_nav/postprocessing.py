@@ -20,7 +20,8 @@ nav2's ``/behavior_tree_log`` (the ``nav2_behavior_tree`` table, built from the 
 where the ``rosbags_nav2bt_to_csv`` entry asks for it) is a flat stream of status transitions
 keyed by ``node_name`` -- it carries no parent/child topology. This plugin reconstructs the
 structure from the BT **XML** nav2 loaded (``bt_xml``), joins it with the transition log,
-and writes each run's ``nav2_behaviors.csv`` -- the ``nav2_behaviors`` table -- in the
+and hands over each run's rows of the ``nav2_behaviors`` table -- a run's ``nav2_behaviors.csv``
+when the campaign ends, a search's trace while it searches -- in the
 **same schema as scenario_execution's**
 ``behaviors`` table (``timestamp, behavior_name, behavior_id, parent_id, status,
 status_name, class_name``).
@@ -36,23 +37,27 @@ and simply renders less.
 Config (``results_processing.postprocessing``)::
 
     - rosbags_nav2bt_to_csv                       # the nav2_behavior_tree table
-    - nav2_bt_tree: { bt_xml: files/nav2_bt.xml } # this plugin: writes nav2_behaviors.csv
+    - nav2_bt_tree: { bt_xml: files/nav2_bt.xml } # this plugin: the nav2_behaviors table
 
 ``bt_xml`` must be the same file nav2 runs (``bt_navigator``'s
 ``default_nav_to_pose_bt_xml``), or the tree won't match the log.
 """
 
-import csv
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
+
+import pandas as pd
 
 from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
-from robovast_data import Campaign, QueryError
+from robovast_data import QueryError
 
 #: The raw transition log this step reads.
 RAW_TABLE = "nav2_behavior_tree"
+
+#: The table this step hands over.
+BEHAVIORS_TABLE = "nav2_behaviors"
 
 # BT.CPP status string -> (py_trees-style numeric code, panel status_name). The panel only
 # colors RUNNING/SUCCESS/FAILURE; IDLE and SKIPPED map to INVALID (grey = "not ticked").
@@ -157,65 +162,55 @@ def _behaviors_rows(nodes: "list[_Node]", transitions) -> "list[dict]":
 class Nav2BtTree(BasePostprocessingPlugin):
     """Reconstruct nav2's behavior tree from its BT XML + ``/behavior_tree_log``.
 
-    Reads the campaign's ``nav2_behavior_tree`` table (raw transitions) and the ``bt_xml``
-    tree definition, and writes each run's ``nav2_behaviors.csv`` in the shared
-    ``behaviors`` schema. A run whose file is newer than ``bt_xml`` is left as it is unless
-    *force*: a run's recording does not change once the run has ended.
+    Reads the runs' ``nav2_behavior_tree`` table (raw transitions) and the ``bt_xml`` tree
+    definition, and hands over each run's ``nav2_behaviors`` rows in the shared ``behaviors``
+    schema: a search keeps them in its trace, the campaign's end as each run's
+    ``nav2_behaviors.csv``.
     """
 
     scope = "run"
     tables = (RAW_TABLE,)
+    outputs = (BEHAVIORS_TABLE,)
 
-    def __call__(self, results_dir: str, config_dir: str,
-                 bt_xml: Optional[str] = None, file: str = "nav2_behaviors.csv",
-                 force: bool = False, **kwargs) -> Tuple[bool, str]:
+    def derive(self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:
+        # No **kwargs: a parameter this step does not take fails by name instead of being
+        # ignored.
+        del runs  # the transition log is read for the runs *data* holds
         if not bt_xml:
-            return False, "nav2_bt_tree requires a 'bt_xml' parameter (path to the BT XML)"
+            raise ValueError("nav2_bt_tree requires a 'bt_xml' parameter (path to the BT XML)")
         xml_path = Path(config_dir) / bt_xml
         if not xml_path.exists():
-            return False, f"nav2_bt_tree: bt_xml not found: {xml_path}"
-
-        try:
-            nodes = _parse_bt_xml(xml_path)
-        except ET.ParseError as e:
-            return False, f"nav2_bt_tree: failed to parse {xml_path}: {e}"
+            raise FileNotFoundError(f"nav2_bt_tree: bt_xml not found: {xml_path}")
+        nodes = _parse_bt_xml(xml_path)   # a malformed file raises ET.ParseError, naming it
         if not nodes:
-            return False, f"nav2_bt_tree: no BehaviorTree nodes in {xml_path}"
-        node_names = {n.name for n in nodes}
-
+            raise ValueError(f"nav2_bt_tree: no BehaviorTree nodes in {xml_path}")
         try:
-            log = Campaign(results_dir).table(
-                RAW_TABLE, columns=["config_name", "run_id", "timestamp", "node_name",
-                                    "current_status"])
+            log = data.table(RAW_TABLE, columns=["config_name", "run_id", "timestamp",
+                                                 "node_name", "current_status"])
         except QueryError as e:
-            return False, (f"nav2_bt_tree: no {RAW_TABLE} table to read ({e}); record "
-                           "/behavior_tree_log and declare rosbags_nav2bt_to_csv")
-
-        written = skipped = drift = 0
-        xml_mtime = xml_path.stat().st_mtime
+            raise LookupError(f"nav2_bt_tree: no {RAW_TABLE} table to read ({e}); record "
+                              "/behavior_tree_log and declare rosbags_nav2bt_to_csv") from e
+        node_names = {n.name for n in nodes}
+        rows, drift = [], 0
         for (config_name, run_id), transitions in log.groupby(["config_name", "run_id"],
                                                                 sort=True):
-            out = Path(results_dir) / str(config_name) / str(int(run_id)) / file
-            if not force and out.exists() and out.stat().st_mtime >= xml_mtime:
-                skipped += 1
-                continue
-            rows = _behaviors_rows(nodes, transitions.itertuples(index=False))
+            for row in _behaviors_rows(nodes, transitions.itertuples(index=False)):
+                rows.append({"config_name": str(config_name), "run_id": int(run_id), **row})
             drift += int((transitions["node_name"].notna()
                           & (transitions["node_name"] != "")
                           & ~transitions["node_name"].isin(node_names)).sum())
-            with open(out, "w", newline="", encoding="utf-8") as f:
-                w = csv.DictWriter(f, fieldnames=_BEHAVIORS_FIELDS)
-                w.writeheader()
-                w.writerows(rows)
-            written += 1
-
-        suffix = f" ({skipped} up-to-date)" if skipped else ""
         if drift:
-            suffix += f"; {drift} log rows had no matching XML node (name drift)"
-        return True, f"Nav2BtTree wrote {file} for {written} run(s){suffix}"
+            # Counted and named: a tree whose transitions silently drop reads as a calm run.
+            data.report(f"{drift} log rows had no matching XML node (name drift) in "
+                        f"{xml_path}")
+        frame = pd.DataFrame(rows, columns=["config_name", "run_id", *_BEHAVIORS_FIELDS])
+        # A root's parent is no node: null, and every other an id, as the shared schema has it.
+        frame["parent_id"] = pd.array([None if p in ("", None) else int(p)
+                                       for p in frame["parent_id"]], dtype="Int64")
+        return {BEHAVIORS_TABLE: frame}
 
     def get_files_to_copy(self, config_dir: str, params: dict) -> List[str]:
-        """Stage the BT XML into ``_config/`` so it's available at execution time."""
+        """Stage the BT XML into ``_config/``, where a campaign's end reads it."""
         bt_xml = params.get("bt_xml")
         if bt_xml and (Path(config_dir) / bt_xml).exists():
             return [bt_xml]

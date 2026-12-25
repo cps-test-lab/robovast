@@ -61,10 +61,10 @@ def test_an_external_stop_mid_stage_is_an_end_at_that_stage_too(tmp_path):
     evaluator = LandscapeEvaluator(["margin", "hardest"])
     original = evaluator.evaluate
 
-    def stop_in_human(config_dir, ps):
+    def stop_in_human(config_dir, ps, rows):
         if ps.values["speed"] != 0.0:
             state.request_stop()
-        return original(config_dir, ps)
+        return original(config_dir, ps, rows)
     evaluator.evaluate = stop_in_human
     controller, store, _, _ = _controller(tmp_path, _search(FOUR), state=state,
                                           evaluator=evaluator)
@@ -121,9 +121,9 @@ def test_a_stopped_search_without_stages_shows_no_stage_end_live_or_recovered(tm
     evaluator = LandscapeEvaluator(["margin"])
     original = evaluator.evaluate
 
-    def stop_at_once(config_dir, ps):
+    def stop_at_once(config_dir, ps, rows):
         state.request_stop()
-        return original(config_dir, ps)
+        return original(config_dir, ps, rows)
     evaluator.evaluate = stop_at_once
     controller, store, _, _ = _controller(tmp_path, cfg, state=state, evaluator=evaluator)
     controller.run()

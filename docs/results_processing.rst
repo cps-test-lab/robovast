@@ -37,6 +37,7 @@ Top-Level Layout
        ├── _execution/                       # Execution metadata and phase logs
        ├── _transient/                       # Resolved configurations and generated scripts
        ├── _jobs/                            # Per-job artifacts (sysinfo, resource usage, logs)
+       ├── _search/                          # A search's trace: each batch's handed-over rows
        ├── .cache/                           # Built tables; rebuilt from the records on demand
        └── <config-name-1>/                  # One directory per configuration variant
        └── <config-name-2>/
@@ -208,6 +209,38 @@ is what the decoder resolves a run's job through, including for a run still goin
 ``postprocessing.yaml`` names what each postprocessing step wrote and from what. It is written
 **last**, and its presence is what marks a campaign as postprocessed (see
 :ref:`results-postprocessing`).
+
+``_search/`` — A Search's Trace
+"""""""""""""""""""""""""""""""
+
+.. code-block:: text
+
+   _search/
+   └── batch-<n>/                            # One per batch (batch-<n>/reps-<k> per group)
+       └── <table>.parquet                   # The rows a step handed over for the batch's runs
+
+What a search's ``postprocessing:`` steps handed over for each batch, and its extractor scored.
+Each row names its run (``config_name``, ``run_id``), its batch (``batch``, and ``batch_id``,
+the ``campaign.batch`` row) and the ``step`` that handed it over. It is a record, kept with
+the campaign as ``campaign.db`` is -- a download, a share and an export carry it -- and a query
+reads it as the ``search`` schema, one view per table over every batch::
+
+   SELECT batch, config_name, run_id, min_clearance FROM search.nav_metrics ORDER BY batch;
+
+A campaign whose search began with a robovast that wrote each batch's metrics into its runs'
+directories keeps those files there for the batches it ran then; the batches after an upgrade
+are kept in ``_search/``. A search's own steps and extractor move to the forms above: a step
+that hands its rows over (``outputs``, ``derive()``), an extractor that takes the rows
+(``extract(config_dir, rows)``, ``requires_tables`` for ``requires_run_files``), and the
+quadrotor example's ``extract.params.metrics`` names a table rather than a file. ``vast config
+validate`` names a step or an extractor that still has the earlier form; an extractor's own
+``params`` are its own to check, and are not validated.
+
+A search's batches write no run's ``<table>.csv``: a step leaves it only where it is also listed
+under ``results_processing.postprocessing``, at the campaign's end. Run there
+over a campaign whose earlier batches wrote those files, the step stops with a
+``FileExistsError`` naming them, since postprocessing did not write them under this form;
+remove or rename those files, or the step's table, and run the postprocessing again.
 
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -1272,9 +1305,10 @@ no Kubernetes Job, no container, no execution image — in four parts:
 1. **The campaign's own steps**: the non-``rosbags_*`` entries of
    ``results_processing.postprocessing``, in order — plugins named by entry point
    (``robovast.postprocessing_commands``) or by ``./path.py:Class`` beside the config (see
-   :ref:`extending-postprocessing`). A step's output files are tables like any other run file.
-   Built in: ``command`` (run a script); ``robovast-nav`` adds ``nav2_bt_tree``, which reads
-   the ``nav2_behavior_tree`` table and writes each run's ``nav2_behaviors.csv``. List them
+   :ref:`extending-postprocessing`). A step that hands rows over leaves each run its
+   ``<table>.csv``, which is a table like any other run file, recorded as postprocessing's
+   output. Built in: ``command`` (run a script); ``robovast-nav`` adds ``nav2_bt_tree``, which
+   reads the ``nav2_behavior_tree`` table and hands over the ``nav2_behaviors`` rows. List them
    with ``vast results postprocess-commands``. A tarball of the campaign is not a step: the
    archive and an export (:ref:`results-export`) are built on request.
 2. **The campaign-end pass** (:ref:`results-campaign-end`).
@@ -1663,6 +1697,8 @@ no import step. The same engine answers the web UI's Data browser and run-view p
 * the campaign's record as the ``campaign`` schema: ``campaign.campaign``, ``campaign.unit``,
   ``campaign.run``, ``campaign.job``, ``campaign.batch``, ``campaign.node``,
   ``campaign.container_failure``;
+* a search's trace as the ``search`` schema: ``search.<table>`` for each table its steps
+  handed over, a row per run and batch with ``batch``, ``batch_id`` and ``step``;
 * the views: ``run_view`` (one row per run with its unit's ``params_json`` and
   ``channels_json``, batch and host, plus run-less units), ``config_view`` (the resolved
   configuration as one row per node, ``fullkey`` ``$.a.b``), ``container_failure_view``,

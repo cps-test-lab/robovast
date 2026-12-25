@@ -45,7 +45,7 @@ class LandscapeEvaluator:
         self.objective_names = objective_names
         self.seen = []
 
-    def evaluate(self, config_dir, ps):
+    def evaluate(self, config_dir, ps, rows):  # noqa: ARG002
         self.seen.append(dict(ps.values))
         m = margin(ps.values)
         objectives = {"margin": m, "hardest": m}
@@ -198,8 +198,8 @@ def test_an_answer_no_cell_satisfies_ends_the_campaign_there_by_name(tmp_path):
     evaluator = LandscapeEvaluator(["margin", "hardest"])
     original = evaluator.evaluate
 
-    def with_never(config_dir, ps):
-        ev = original(config_dir, ps)
+    def with_never(config_dir, ps, rows):
+        ev = original(config_dir, ps, rows)
         ev.measures["never"] = False
         return ev
     evaluator.evaluate = with_never
@@ -243,10 +243,10 @@ def test_a_stop_in_the_middle_of_a_stage_leaves_the_stages_after_it_not_run(tmp_
     evaluator = LandscapeEvaluator(["margin", "hardest"])
     original = evaluator.evaluate
 
-    def stop_in_human(config_dir, ps):
+    def stop_in_human(config_dir, ps, rows):
         if ps.values["speed"] != 0.0:                   # human searches speed
             state.request_stop()
-        return original(config_dir, ps)
+        return original(config_dir, ps, rows)
     evaluator.evaluate = stop_in_human
     controller, store, _, _ = _controller(tmp_path, _search(FOUR), state=state,
                                           evaluator=evaluator)
@@ -266,12 +266,12 @@ def test_a_stop_the_service_sends_in_the_second_stage_stops_its_runs(tmp_path):
     original = evaluator.evaluate
     seen = []
 
-    def stop_in_human(config_dir, ps):
+    def stop_in_human(config_dir, ps, rows):
         if ps.values["speed"] != 0.0 and not seen:      # human searches speed
             snap = state.snapshot()
             seen.append((snap.phase, snap.stop))
             state.request_stop(stop_scope_for_phase(snap.phase))
-        return original(config_dir, ps)
+        return original(config_dir, ps, rows)
     evaluator.evaluate = stop_in_human
     controller, store, _, _ = _controller(tmp_path, _search(FOUR), state=state,
                                           evaluator=evaluator)
@@ -299,12 +299,12 @@ def test_a_restart_in_the_middle_of_the_second_stage_carries_on_identically(tmp_
     original = evaluator.evaluate
     calls = {"human": 0}
 
-    def die_in_human(config_dir, ps):
+    def die_in_human(config_dir, ps, rows):
         if ps.values["speed"] != 0.0 and "form" in ps.values:
             calls["human"] += 1
             if calls["human"] == 6:                     # the second batch of human
                 raise _Killed()
-        return original(config_dir, ps)
+        return original(config_dir, ps, rows)
     evaluator.evaluate = die_in_human
     first, store, _, _ = _controller(tmp_path / "cut", _search(FOUR), evaluator=evaluator)
     try:
