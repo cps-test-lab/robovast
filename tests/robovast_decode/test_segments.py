@@ -554,3 +554,50 @@ def test_a_campaign_wide_segment_being_committed_keeps_the_one_it_replaces(tmp_p
                        {"version": tables.CATALOG_VERSION, "tables": first["tables"]})
     tables.drop_superseded(str(campaign))
     assert {p.stem for p in (root / SEGMENTS_DIR).iterdir()} == {old, newer}
+
+
+def test_a_committer_that_stalls_past_the_sweep_leaves_no_mark_of_nothing(tmp_path,
+                                                                          monkeypatch):
+    """A committer stalls between its segment's rename and its marks, long enough for a sweep
+    to take the segment for abandoned and drop it with its file. Once it has marked, it finds
+    the segment gone: it removes the marks and reports the run not built, and the run reads as
+    unbuilt and builds again -- it never reads as 'kept changing'."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+    real_touch, real_time = tables._touch, tables.time.time
+    swept = []
+
+    def touch(path):
+        if not swept and "cfg/10" in path.replace(os.sep, "/"):
+            swept.append(path)
+            monkeypatch.setattr(tables.time, "time", lambda: real_time() + 3600)
+            tables.drop_superseded(str(campaign))     # the writer's stamp looks stale now
+            monkeypatch.setattr(tables.time, "time", real_time)
+        real_touch(path)
+
+    monkeypatch.setattr(tables, "_touch", touch)
+    report = build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+    monkeypatch.setattr(tables, "_touch", real_touch)
+    assert swept and report.failed["metrics"]["cfg/10"] == tables.CLEARED
+    assert read_manifest(str(campaign), keys=["cfg/10"])["tables"].get("metrics", {}).get(
+        "runs", {}).get("cfg/10") is None
+    assert build(str(campaign), tables=["metrics"], runs=["cfg/10"]).built["metrics"] == [
+        "cfg/10"]
+
+
+def test_a_mark_whose_segment_stays_gone_is_removed_by_the_next_reader(tmp_path):
+    """What a committer that died after its segment was dropped leaves: a mark of nothing."""
+    from robovast_decode import tables
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = Path(cache_root(str(campaign)))
+    dangling = tables._new_seq()
+    tables._touch(str(root / "runs" / "cfg" / "10" / dangling))
+    entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
+    assert entry["rows"] == 1
+    assert not (root / "runs" / "cfg" / "10" / dangling).exists()
