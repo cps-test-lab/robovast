@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,8 +68,9 @@ def test_compacting_keeps_every_row_and_leaves_one_file_per_table(campaign):
     manifest = read_manifest(str(campaign))
     for table in report.compacted:
         entry = manifest["tables"][table]
-        assert entry["campaign"]["compacted"] == sorted(k for k, run in entry["runs"].items()
-                                                     if run.get("compacted"))
+        assert entry["campaign"]["compacted"] is True
+        assert compacted_runs(manifest, table) == {
+            k for k, run in entry["runs"].items() if run.get("compacted")}
         assert all(run["files"] == [] for run in entry["runs"].values() if run.get("compacted"))
         files = [f for f in _parquet_files(campaign) if f.startswith(f".cache/tables/{table}/")]
         assert files == [os.path.join(".cache", entry["campaign"]["files"][0])], table
@@ -160,8 +162,10 @@ def test_a_run_built_against_its_entries_in_memory_enters_what_a_file_build_does
     manifest = read_manifest(str(in_memory))
     merge_fragments(manifest, fragments)
     expected = read_manifest(str(on_file))
-    assert json.dumps(manifest["tables"], sort_keys=True) == json.dumps(
-        expected["tables"], sort_keys=True)
+    # Every build names its run's file anew: the entries agree but for those names.
+    def named(tables):
+        return re.sub(r"-[0-9a-f]{12}\.parquet", ".parquet", json.dumps(tables, sort_keys=True))
+    assert named(manifest["tables"]) == named(expected["tables"])
     assert manifest["schemas"] == expected["schemas"]
 
 

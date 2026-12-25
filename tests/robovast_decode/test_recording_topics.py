@@ -8,7 +8,6 @@ it: every topic, only what a recorder keeps once the recording gives the rest, a
 shorter span.
 """
 
-import json
 import shutil
 import sys
 from pathlib import Path
@@ -19,6 +18,8 @@ import yaml
 
 from robovast_decode.build import available_tables, build
 from robovast_decode.registry import ROQSIM_TOPICS
+from robovast_decode.tables import read_manifest
+from .conftest import run_table_file
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bridge_run"
 SIMULATOR_TABLES = ["rosbag2_odom", "rosbag2_scan"]
@@ -36,7 +37,7 @@ def _campaign(root: Path, bag: str) -> Path:
 
 
 def _rows(campaign: Path, table: str, columns=None) -> list:
-    rows = pq.read_table(campaign / ".cache" / "tables" / table / "cfg" / "0.parquet").to_pylist()
+    rows = pq.read_table(run_table_file(campaign, table, "cfg", 0)).to_pylist()
     drop = {"campaign_id", "config_name", "run_id"}
     return [{k: v for k, v in r.items() if k not in drop and (columns is None or k in columns)}
             for r in rows]
@@ -139,7 +140,7 @@ def test_while_the_live_bag_is_open_the_simulator_tables_wait_for_it(tmp_path, n
     meta.unlink()
     report = build(str(live), tables=["rosbag2_odom"])
     assert "not closed" in report.failed["rosbag2_odom"]["cfg/0"]
-    entry = json.loads((live / ".cache" / "MANIFEST.json").read_text())[
+    entry = read_manifest(str(live))[
         "tables"]["rosbag2_odom"]["runs"]["cfg/0"]
     assert not entry.get("complete") and "cfg/0/rosbag2" in entry["sources"]
     meta.write_text(closed)

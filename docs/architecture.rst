@@ -224,9 +224,9 @@ What a cancelled postprocess leaves is bounded by the check points rather than b
 step is never interrupted by the pipeline, only not started, so a step that declares no
 ``should_stop`` runs to its end before the stop is seen. The campaign-end table build is not
 interrupted either — the check after it is what ends the pass — and nothing it wrote needs
-undoing: each table file is written to a temporary name and renamed into place, and
-``.cache/MANIFEST.json`` is replaced whole under a lock, so a table is either cataloged for a
-run or not built for it, and the next query that names it builds what is missing.
+undoing: each table file is written to a temporary name and renamed into place, and the
+catalog segment that names it is renamed into place after it, so a table is either cataloged
+for a run or not built for it, and the next query that names it builds what is missing.
 
 What no cancelled pass leaves is a campaign that *claims* derived data it does not have. The
 provenance record (``_transient/postprocessing.yaml``) is written last, after the table build
@@ -716,7 +716,7 @@ plane for the same reason the deliveries are: this is the process the appends re
 is reading (:mod:`robovast_decode.live`), each on a daemon thread over an inotify watch of
 the campaign directory, so a pod's delivery extracted by this very process wakes the watcher
 like any other write, and no second process has to be told. The watcher writes what it
-decodes as parquet parts the manifest names, so a query during the run reads the same rows
+decodes as parquet parts the run's live entries name, so a query during the run reads the same rows
 the stream carries. A reader is a bounded queue: one that falls behind is dropped with the
 reason rather than buffered, and a watcher nobody reads is kept warm for the next reader
 until its campaign is over, then stopped. ``runs.live`` -- no ``test.xml`` in the run's
@@ -828,9 +828,9 @@ monitor's ``resource_usage_<container>.csv`` / ``system_usage_<container>.csv``;
 ``campaign.db``, the store the controller writes as the campaign runs. There is no second
 database beside them. SQL is answered over the directory itself:
 
-* **Tables are parquet files in** ``<campaign>/.cache/``, cataloged by
-  ``.cache/MANIFEST.json`` — per table and run, the files, their schema, and the reason when
-  a run has none. The decoder distribution ``robovast-decode`` builds them from the records:
+* **Tables are parquet files in** ``<campaign>/.cache/``, with a catalog beside them — per
+  table and run, the files, their schema, and the reason when a run has none. The decoder
+  distribution ``robovast-decode`` builds them from the records:
   pure Python over ``mcap``, ``rosbags`` and ``pyarrow``, a custom message type decoded from
   the definition embedded in the bag, so no ROS install, no image and no Docker. A topic it
   cannot decode is a row in the ``_recording`` table naming the topic, its type and why.
@@ -839,18 +839,26 @@ database beside them. SQL is answered over the directory itself:
   restricts them to by ``config_name``/``run_id`` equality or ``IN``), a notebook's
   ``table()``, or the campaign-end pass of postprocessing. A finished run's entry is final;
   a run still going is looked at again, which is why SQL works while a campaign runs. A run
-  followed as it records (:mod:`robovast_decode.live`) has its tables written in parts the
-  manifest names with a ``live`` stamp, read as they land and merged into one file when the
-  run is done.
+  followed as it records (:mod:`robovast_decode.live`) has its tables written in parts an
+  entry of that run's own names with a ``live`` stamp, read as they land and merged into one
+  file when the run is done.
+* **The catalog is segments, each written once** (:mod:`robovast_decode.tables`). A build
+  adds a segment with the entries it recorded — one per run it built, in this process or a
+  bulk build's workers — and never changes one that exists; for a table and a run the
+  newest segment wins. Each run is marked with the segments that hold it, so reading or
+  building one run reads that run's segments and the few holding campaign-wide entries,
+  whatever the campaign holds, and adding one takes no lock on the campaign. Schemas are
+  stored once by content.
 * **A finished campaign's table is compacted into one file** (:mod:`robovast_decode.compact`): the
   final run files merged, rows unchanged and in run order, and each compacted run's entry kept,
   naming no file of its own. A compacted run written again has its own file, and a view reads
   that run from there and every other from the compacted file; the next compaction folds it back in.
-  A bulk build gives each worker process its own run's entries and merges what they entered,
-  so the manifest is written a few times a build rather than several times a run.
+  Compaction commits each table's file in a small campaign-wide segment and every run's
+  entries in a segment of the run's own, then drops the segments nothing is read from any
+  more, so reading or building one run costs that run's entries after compaction too.
 * **Queries run in-process on DuckDB** (:mod:`robovast_data.engine`), over views defined
-  per query from the manifest, never from a directory listing — so a table being rewritten
-  is seen whole or not at all.
+  per query from the catalog, never from a directory listing of tables — so a table being
+  rewritten is seen whole or not at all.
 
 **The simulator's topics are tables of the bag whether or not the bag holds them.** A roqsim
 run's live bag leaves out what roqsim's recording gives (:ref:`recording-config`), and the
@@ -872,8 +880,9 @@ decoder reads its configuration from there.
 again, and every surface that clears it relies on exactly that: ``vast campaign tables
 clear``, the MCP ``clear_campaign_tables``, ``DELETE /campaigns/{id}/tables``, the admin
 page's table-cache entry, and ``force`` on a postprocessing re-run. A share archive carries
-the records and never ``.cache/``. A download carries the top-level cache's manifest and
-table files (``campaign_archive.download_skip``), so it opens without building anything;
+the records and never ``.cache/``. A download carries the top-level cache's catalog and
+table files (``campaign_archive.download_skip``), but not a live run's entries, so it opens
+without building anything;
 wherever it lands, an entry another decoder version wrote is not current there and is built
 again from the records, and ``--raw`` leaves the cache out altogether.
 
@@ -887,8 +896,8 @@ change. The public part — the **data contract**, numbered by ``robovast_decode
 and reported by ``describe`` — is the table names, the column names and types, the views and
 ``runs``, reached through ``robovast-data``, SQL, the HTTP routes and the MCP tools, and the
 export's layout (``export.json``, the records, ``tables/<name>.parquet``). The private part is
-``.cache/`` — its layout, ``MANIFEST.json``, the parts a live run writes, how a frame is found
-— and the recordings' own formats: a change there bumps the decoder's version and the cache
+``.cache/`` — its layout, the catalog's segments, the parts a live run writes, how a frame is
+found — and the recordings' own formats: a change there bumps the decoder's version and the cache
 rebuilds, and nothing outside notices. No documentation, example, notebook or route names a
 ``.cache`` path.
 
@@ -1035,14 +1044,16 @@ Analysis notebooks read the same tables through the ``robovast-data`` distributi
 notebook is the table the service reads, and the reverse.
 
 **Not migrated, because it is derived.** The table cache carries a version
-(``MANIFEST_VERSION`` in :mod:`robovast_decode.tables`) and no migration ladder — the
+(``CATALOG_VERSION`` in :mod:`robovast_decode.tables`) and no migration ladder — the
 deliberate difference from ``campaign.db``, whose
 :data:`~robovast.common.store.SCHEMA_VERSION` does carry one. The store is *authored*: written
 as the campaign runs, and the only record of what happened, so an old one must be upgraded in
-place. The tables are *derived* from records the campaign keeps, so a manifest of another
+place. The tables are *derived* from records the campaign keeps, so a segment of another
 version is refused with the instruction to clear the cache, and clearing it is the whole
 upgrade: every table is built again, by the installed decoder, the next time it is named. A
-migration here would be code maintained to reproduce what a build already does.
+cache laid out as one ``MANIFEST.json`` is removed by the first reader that finds it, with a
+warning naming the campaign, and rebuilt the same way. A migration here would be code
+maintained to reproduce what a build already does.
 
 **Views carry the joins, so a caller cannot omit one.** ``run_view`` (one row per run:
 config, status, duration, params, search round, host record, plus one run-less row per unit

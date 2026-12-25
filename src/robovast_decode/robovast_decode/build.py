@@ -70,7 +70,7 @@ from .layout import YAML_LOADER, job_links, run_dirs, runs_of_jobs
 from .recording_topics import (UNREADABLE, BagClock, bridge_topics, decode_recording,
                                promised_topics)
 from .registry import INFRA_BAG, ROQSIM_BAG, ROQSIM_TOPICS, SCENARIO_BAG, narrow, plan_for
-from .tables import (FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
+from .tables import (CLEARED, FileCatalog, TableBuffer, fixed, live_owned, read_manifest,
                      record_run_absent, record_run_table, run_lock, run_table_path, write_table,
                      written_here)
 
@@ -364,9 +364,10 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
     decoder configuration (``{"groups": [...]}``). A table already built for a run from the
     same source bytes by this decoder version is left alone unless *force*.
 
-    *catalog* holds the manifest the build reads and records into: the campaign's file
-    (:class:`~robovast_decode.tables.FileCatalog`, the default), or one run's entries in
-    memory (:class:`~robovast_decode.tables.RunCatalog`) for a bulk build that merges them.
+    *catalog* holds the entries the build reads and records into: the campaign's catalog,
+    one segment committed per run (:class:`~robovast_decode.tables.FileCatalog`, the
+    default), or one run's entries in memory (:class:`~robovast_decode.tables.RunCatalog`)
+    for a bulk build that commits them together.
     """
     campaign_dir = os.path.abspath(campaign_dir)
     catalog = catalog or FileCatalog(campaign_dir)
@@ -396,18 +397,29 @@ def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
             raise KeyError(f"no such run in {campaign_id}: {', '.join(sorted(missing))}")
 
     known_tables: set = set()
+    # Each run whole under its lock -- its recordings, its derived tables, its ground truth
+    # -- and what it recorded committed before the lock is let go, so a second build of the
+    # run finds it current.
     for run in selected:
         with run_lock(campaign_dir, run.key):
-            _build_run(campaign_dir, campaign_id, run, groups, wanted_tables, force, report,
-                       known_tables, catalog)
-    if derived_wanted:
-        _build_derived(campaign_dir, campaign_id, selected, derived_wanted,
-                       (config or {}).get("containers"), force, report, catalog)
-    if truth is not None:
-        for run in selected:
-            with run_lock(campaign_dir, run.key):
-                _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
-                                    catalog, demanded=tables is not None)
+            catalog.focus(run.key)
+            try:
+                _build_run(campaign_dir, campaign_id, run, groups, wanted_tables, force,
+                           report, known_tables, catalog)
+                if derived_wanted:
+                    _derive_run(campaign_dir, campaign_id, run, derived_wanted,
+                                (config or {}).get("containers"), force, report, catalog)
+                if truth is not None:
+                    _build_ground_truth(campaign_dir, campaign_id, run, truth, force, report,
+                                        catalog, demanded=tables is not None)
+            finally:
+                if not catalog.commit():
+                    # Cleared under it: what it built is not there, and is not reported so.
+                    for table, keys in list(report.built.items()):
+                        if run.key in keys:
+                            keys.remove(run.key)
+                            report.failed.setdefault(table, {})[run.key] = CLEARED
+                    report.built = {t: k for t, k in report.built.items() if k}
     if wanted_tables is not None:
         report.unknown = [t for t in wanted_tables
                           if t not in known_tables and t not in truth_inputs]
@@ -642,16 +654,17 @@ def _derive_run(campaign_dir: str, campaign_id: str, run: Run, tables: List[str]
     with catalog.update() as fresh:
         done = set()
         for table, rel, rows in written:
-            record_run_table(fresh, table, run.key, files=[rel], rows=rows.num_rows,
-                             schema=rows.schema, sources=sources, complete=complete)
+            catalog.discard(record_run_table(
+                fresh, table, run.key, files=[rel], rows=rows.num_rows, schema=rows.schema,
+                sources=sources, complete=complete))
             report.built.setdefault(table, []).append(run.key)
             done.add(table)
         for table in tables:
             if table not in done:
                 # A run with no verdict line has no scenario_timestamps row: a table
                 # it has, and that came out empty.
-                record_run_absent(fresh, table, run.key, sources=sources,
-                                  complete=complete, known=True)
+                catalog.discard(record_run_absent(fresh, table, run.key, sources=sources,
+                                                  complete=complete, known=True))
 
 
 def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: dict,
@@ -683,23 +696,15 @@ def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: d
         write_table(campaign_dir, rel, rows)
     with catalog.update() as fresh:
         if rows is not None:
-            record_run_table(fresh, GROUND_TRUTH, run.key, files=[rel], rows=rows.num_rows,
-                             schema=rows.schema, sources=sources, complete=complete)
+            catalog.discard(record_run_table(
+                fresh, GROUND_TRUTH, run.key, files=[rel], rows=rows.num_rows,
+                schema=rows.schema, sources=sources, complete=complete))
             report.built.setdefault(GROUND_TRUTH, []).append(run.key)
         else:
-            record_run_absent(fresh, GROUND_TRUTH, run.key, sources=sources,
-                              complete=complete, reason=reason, known=True)
+            catalog.discard(record_run_absent(
+                fresh, GROUND_TRUTH, run.key, sources=sources, complete=complete,
+                reason=reason, known=True))
             report.failed.setdefault(GROUND_TRUTH, {})[run.key] = reason
-
-
-def _build_derived(campaign_dir: str, campaign_id: str, selected: List[Run],
-                   tables: List[str], containers, force: bool, report: BuildReport,
-                   catalog) -> None:
-    """The derived tables of every selected run, from its job's records."""
-    for run in selected:
-        with run_lock(campaign_dir, run.key):
-            _derive_run(campaign_dir, campaign_id, run, tables, containers, force, report,
-                        catalog)
 
 
 def _build_files(campaign_dir: str, campaign_id: str, run: Run, wanted_tables, force: bool,
@@ -739,9 +744,9 @@ def _build_files(campaign_dir: str, campaign_id: str, run: Run, wanted_tables, f
     if written:
         with catalog.update() as fresh:
             for table, rel, arrow, source, size in written:
-                record_run_table(fresh, table, run.key, files=[rel], rows=arrow.num_rows,
-                                 schema=arrow.schema, sources={source: size},
-                                 complete=complete)
+                catalog.discard(record_run_table(
+                    fresh, table, run.key, files=[rel], rows=arrow.num_rows,
+                    schema=arrow.schema, sources={source: size}, complete=complete))
                 report.built.setdefault(table, []).append(run.key)
     return set(files.tables) | set(files.refused)
 
@@ -767,9 +772,9 @@ def _record_absent(campaign_dir: str, run: Run, wanted_tables, report: BuildRepo
     with catalog.update() as manifest:
         for table in missing:
             reason = report.failed.get(table, {}).get(run.key)
-            record_run_absent(manifest, table, run.key,
-                              sources=bag_sources.get(table, sizes), complete=complete,
-                              reason=reason, known=table in known)
+            catalog.discard(record_run_absent(
+                manifest, table, run.key, sources=bag_sources.get(table, sizes),
+                complete=complete, reason=reason, known=table in known))
 
 
 def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
@@ -834,8 +839,9 @@ def _write_recording(campaign_dir: str, campaign_id: str, run: Run, buf: TableBu
     rel = run_table_path(campaign_dir, RECORDING_TABLE, run.config_name, run.run_id)
     write_table(campaign_dir, rel, arrow)
     with catalog.update() as manifest:
-        record_run_table(manifest, RECORDING_TABLE, run.key, files=[rel], rows=arrow.num_rows,
-                         schema=arrow.schema, sources=sizes, complete=True)
+        catalog.discard(record_run_table(
+            manifest, RECORDING_TABLE, run.key, files=[rel], rows=arrow.num_rows,
+            schema=arrow.schema, sources=sizes, complete=True))
 
 
 def available_tables(campaign_dir: str, config: Optional[dict] = None,
@@ -850,7 +856,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
     campaign_dir = os.path.abspath(campaign_dir)
     groups = plugin_groups(config)
     truth = ground_truth.source_of(config)
-    manifest = read_manifest(campaign_dir)
+    runs = list(runs) if runs is not None else None
+    manifest = read_manifest(campaign_dir, keys=runs)
     keys: Dict[str, set] = {}
     for run in find_runs(campaign_dir, keys=runs):
         bag_tables = set()

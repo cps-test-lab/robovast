@@ -50,7 +50,10 @@ def _env(monkeypatch, tmp_path):
     (root / "_execution" / "execution.yaml").write_text("runs: 1\n", encoding="utf-8")
     (root / ".cache" / "tables" / "poses").mkdir(parents=True)
     (root / ".cache" / "tables" / "poses" / "_compacted-0.parquet").write_bytes(b"PAR1")
-    (root / ".cache" / "MANIFEST.json").write_text("{}", encoding="utf-8")
+    (root / ".cache" / "segments").mkdir()
+    (root / ".cache" / "segments" / "1-a.json").write_text("{}", encoding="utf-8")
+    (root / ".cache" / "live" / "cfg").mkdir(parents=True)
+    (root / ".cache" / "live" / "cfg" / "0.json").write_text("{}", encoding="utf-8")
     (root / ".cache" / ".lock").write_text("", encoding="utf-8")
     (root / ".cache" / "exports" / "e1").mkdir(parents=True)
     (root / ".cache" / "exports" / "e1" / "export.tar.gz").write_bytes(b"x")
@@ -88,7 +91,8 @@ def test_the_service_streams_a_campaign_from_its_results_root(env):
 def test_the_archive_carries_the_built_tables_and_nothing_else_of_the_cache(env):
     names = _members(env.get(Routes.campaign_archive(_CAMPAIGN)).content)
     cache = sorted(n for n in names if "/.cache" in n)
-    assert cache == [f"{_CAMPAIGN}/.cache", f"{_CAMPAIGN}/.cache/MANIFEST.json",
+    assert cache == [f"{_CAMPAIGN}/.cache", f"{_CAMPAIGN}/.cache/segments",
+                     f"{_CAMPAIGN}/.cache/segments/1-a.json",
                      f"{_CAMPAIGN}/.cache/tables", f"{_CAMPAIGN}/.cache/tables/poses",
                      f"{_CAMPAIGN}/.cache/tables/poses/_compacted-0.parquet"], cache
     assert f"{_CAMPAIGN}/cfg/0/derived.csv" in names

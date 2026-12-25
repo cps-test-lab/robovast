@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from robovast_decode.tables import cache_root, write_manifest, write_table
+from robovast_decode.tables import (SEGMENTS_DIR, cache_root, commit_segment, read_manifest,
+                                    record_run_table, write_table)
 
 
 def test_writers_of_the_same_table_do_not_rename_each_others_files(tmp_path):
@@ -28,16 +29,24 @@ def test_writers_of_the_same_table_do_not_rename_each_others_files(tmp_path):
     assert not left, f"temporary files left behind: {left}"
 
 
-def test_writers_of_the_manifest_leave_one_whole_file(tmp_path):
+def test_writers_of_the_catalog_each_add_a_whole_segment(tmp_path):
+    """Builds committing at once take no common lock and lose none of each other's entries."""
     campaign = str(tmp_path)
+    schema = pa.schema([("x", pa.int64())])
 
     def write(n):
-        write_manifest(campaign, {"version": n, "tables": {}})
+        fragment = {"schemas": {}, "tables": {}}
+        record_run_table(fragment, "t", f"cfg/{n}", files=[f"tables/t/cfg/{n}.parquet"],
+                         rows=1, schema=schema, sources={}, complete=True)
+        commit_segment(campaign, fragment)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(write, range(32)))
-    root = cache_root(campaign)
-    assert not [n for n in os.listdir(root) if n.endswith(".incoming")]
+    segments = os.path.join(cache_root(campaign), SEGMENTS_DIR)
+    assert not [n for n in os.listdir(segments) if n.endswith(".incoming")]
+    assert len(os.listdir(segments)) == 32
+    assert sorted(read_manifest(campaign)["tables"]["t"]["runs"]) == sorted(
+        f"cfg/{n}" for n in range(32))
 
 
 def test_a_run_lock_holds_a_second_builder_of_that_run_and_no_other(tmp_path):

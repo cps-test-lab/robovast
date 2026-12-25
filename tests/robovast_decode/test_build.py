@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A table is built for a run when something names it, once, and says what it could not do."""
 
-import json
 import shutil
 
 import pyarrow.parquet as pq
@@ -15,11 +14,12 @@ from robovast_decode.build import (available_tables, bag_information, build, fin
                                    scenario_recording)
 from robovast_decode.cli import main
 
-from .conftest import make_campaign
+from .conftest import make_campaign, run_table_file
+from robovast_decode.tables import commit_segment, read_manifest
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def test_every_recorded_topic_is_a_table_unless_there_is_a_reason(campaign):
@@ -33,7 +33,7 @@ def test_every_recorded_topic_is_a_table_unless_there_is_a_reason(campaign):
 
 def test_the_recording_report_says_what_was_not_tabulated_and_why(campaign):
     build(str(campaign), tables=["rosbag2_collision"])
-    rows = pq.read_table(campaign / ".cache" / "tables" / "_recording" / "cfg" / "0.parquet")
+    rows = pq.read_table(run_table_file(campaign, "_recording", "cfg", 0))
     by_topic = {r["topic"]: r for r in rows.to_pylist()}
     assert by_topic["/scan"]["table"] == "rosbag2_scan"    # a scan's ranges are one list cell
     assert by_topic["/scan"]["reason"] is None
@@ -64,8 +64,9 @@ def test_a_table_laid_out_under_another_contract_is_built_again(campaign):
     manifest = _manifest(campaign)
     entry = manifest["tables"]["rosbag2_collision"]["runs"]["cfg/0"]
     assert entry["contract"] == DATA_CONTRACT
-    entry["contract"] = DATA_CONTRACT - 1                # the same decoder version wrote it
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    # The same decoder version wrote it, under another contract.
+    commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {
+        "rosbag2_collision": {"runs": {"cfg/0": {**entry, "contract": DATA_CONTRACT - 1}}}}})
     report = build(str(campaign), tables=["rosbag2_collision"])
     assert report.built == {"rosbag2_collision": ["cfg/0"]}
     assert report.skipped == {"_recording": ["cfg/0"]}, "the report's own entry is current"
@@ -95,8 +96,8 @@ def test_rows_carry_their_run(tmp_path):
     campaign = make_campaign(tmp_path / "c-2026-01-01-00000000", runs=(("a", 0), ("b", 3)))
     build(str(campaign), tables=["rosbag2_collision"])
     for config, run_id in (("a", 0), ("b", 3)):
-        rows = pq.read_table(campaign / ".cache" / "tables" / "rosbag2_collision" / config /
-                             f"{run_id}.parquet").to_pylist()
+        rows = pq.read_table(run_table_file(campaign, "rosbag2_collision", config,
+                                            run_id)).to_pylist()
         assert {(r["campaign_id"], r["config_name"], r["run_id"]) for r in rows} == {
             (campaign.name, config, run_id)}
 
@@ -112,8 +113,7 @@ def test_runs_that_share_a_job_are_each_built_and_marked_as_sharing(tmp_path):
     build(str(campaign), tables=["rosbag2_collision"])
     assert available_tables(str(campaign))
     for run_id in (0, 1):
-        assert (campaign / ".cache" / "tables" / "rosbag2_collision" / "a" /
-                f"{run_id}.parquet").is_file()
+        assert run_table_file(campaign, "rosbag2_collision", "a", run_id).is_file()
 
 
 def test_a_run_without_its_verdict_is_built_but_not_complete(tmp_path):
@@ -139,11 +139,11 @@ def test_a_runs_own_data_files_are_tables_typed_by_their_values(campaign):
         '{"id": 1, "name": "root", "status": "RUNNING", "is_active": true}\n')
     report = build(str(campaign), tables=["out", "behaviors"])
     assert not report.failed
-    out = pq.read_table(campaign / ".cache" / "tables" / "out" / "cfg" / "0.parquet")
+    out = pq.read_table(run_table_file(campaign, "out", "cfg", 0))
     assert out.schema.field("distance").type == "double"
     assert out.column("label").to_pylist() == ["a", "007"]       # leading zero: text
     assert out.column("distance").to_pylist()[1] == float("inf")
-    behaviors = pq.read_table(campaign / ".cache" / "tables" / "behaviors" / "cfg" / "0.parquet")
+    behaviors = pq.read_table(run_table_file(campaign, "behaviors", "cfg", 0))
     row = behaviors.to_pylist()[0]
     assert (row["status"], row["status_name"], row["is_active"]) == (2, "RUNNING", 1)
 
@@ -164,7 +164,7 @@ def test_a_ragged_file_fails_its_own_table_only(campaign):
 
 def test_a_pose_table_gets_its_heading(campaign):
     build(str(campaign), tables=["poses"], config={"groups": []})
-    poses = pq.read_table(campaign / ".cache" / "tables" / "poses" / "cfg" / "0.parquet")
+    poses = pq.read_table(run_table_file(campaign, "poses", "cfg", 0))
     assert "orientation.yaw" in poses.column_names
 
 

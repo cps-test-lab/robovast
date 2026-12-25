@@ -14,8 +14,9 @@ import pyarrow.parquet as pq
 from robovast_decode.build import build
 from robovast_decode.definitions import SIDECAR_NAME
 from robovast_decode.live import Watcher
+from robovast_decode.tables import read_manifest
 
-from .conftest import make_campaign, string_cdr, write_bag
+from .conftest import make_campaign, run_table_file, string_cdr, write_bag
 
 TABLE = "rosbag2_opaque"
 #: A type no distribution defines, laid out as ``std_msgs/msg/String`` so its payloads decode
@@ -31,13 +32,13 @@ def _campaign(root, verdict=True):
 
 
 def _entry(campaign):
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     return manifest["tables"][TABLE]["runs"]["cfg/0"]
 
 
 def _recorded_reason(campaign):
     """The ``_recording`` table's reason for ``/opaque``."""
-    rows = pq.read_table(campaign / ".cache" / "tables" / "_recording" / "cfg" / "0.parquet")
+    rows = pq.read_table(run_table_file(campaign, "_recording", "cfg", 0))
     (row,) = [r for r in rows.to_pylist() if r["topic"] == "/opaque"]
     return row["reason"]
 

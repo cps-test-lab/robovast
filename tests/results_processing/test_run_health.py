@@ -3,7 +3,6 @@
 """The run-health contract: RoboVAST learns one word, absence is never a pass, and a check
 is called ``check(conn, campaign_id)`` with a connection to that campaign's tables."""
 
-import json
 
 import pyarrow.parquet as pq
 
@@ -11,6 +10,7 @@ from robovast.results_processing import campaign_tables, run_health
 from robovast.results_processing.data_query import open_data_db, query_data_db
 from robovast.results_processing.run_health import (LEVELS, TABLE, HealthRow,
                                                     load_health_checks, run_checks, to_table)
+from robovast_decode.tables import read_manifest
 
 from .conftest import write_campaign_db, write_results_tree
 
@@ -175,7 +175,7 @@ def test_the_table_is_there_for_a_campaign_whose_checks_said_nothing(tmp_path, m
     monkeypatch.setattr(run_health, "load_health_checks",
                         lambda declared=None, config_dir=None: {})
     assert campaign_tables.write_run_health(str(root), vast) == 0
-    manifest = json.loads((root / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(root))
     files = manifest["tables"][TABLE]["campaign"]["files"]
     table = pq.read_table(root / ".cache" / files[0])
     assert table.num_rows == 0 and "level" in table.column_names
