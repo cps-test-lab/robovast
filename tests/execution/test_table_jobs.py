@@ -278,3 +278,24 @@ def test_a_build_removes_its_own_parts_and_no_other_builds(campaign, tmp_path, m
     _pods(campaign, cluster, monkeypatch, runs_per_part=8).run(["poses"], runs=["cfg-a/0"])
     assert other.is_dir() and planned.is_file()
     assert sorted(p.name for p in planned.parent.iterdir()) == ["zzzzzz-g0-p0.json"]
+
+
+def test_a_run_of_a_shared_job_built_in_a_job_takes_its_own_share(tmp_path, monkeypatch):
+    """A run built alone in a Job, of a job it shared with another run, reads its own share of
+    the job's records -- as the campaign built whole does -- not the whole job's."""
+    from tests.robovast_data.conftest import write_store
+    from tests.robovast_decode.conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "service" / "nav-2026-01-01-00000000",
+                             runs=(("cfg", 0), ("cfg", 1)), shared_job=True)
+    write_store(campaign, {"cfg": {"params": {}, "runs": {0: "passed", 1: "passed"}}})
+    whole = tmp_path / "reference" / campaign.name
+    shutil.copytree(campaign, whole, symlinks=True)
+    Campaign(str(whole)).build(tables=["run_log"], workers=1, progress=False)
+    cluster = _Cluster(campaign, tmp_path)
+    entered = _pods(campaign, cluster, monkeypatch, runs_per_part=1).run(["run_log"],
+                                                                        runs=["cfg/0"])
+    assert entered == ["cfg/0"]
+    query = "SELECT count(*) n FROM run_log WHERE run_id = 0"
+    assert (Campaign(str(campaign), workers=1).sql(query).to_dict("records")
+            == Campaign(str(whole), workers=1).sql(query).to_dict("records"))

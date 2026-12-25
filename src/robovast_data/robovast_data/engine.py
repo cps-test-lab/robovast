@@ -483,13 +483,14 @@ class Engine:
             if whole and whole.get("files"):
                 out.campaign.extend(os.path.join(root, f) for f in whole["files"])
                 out.schemas.append(schema_of(manifest, whole))
-                # A run whose rows are read from its own files is not read from the compacted
-                # file: written again since it was compacted, or before its entry says it is.
+                # A run whose current entry is not the compacted one is not read from the
+                # compacted file: written again since -- with its own files, or with none, as a
+                # build that found no rows leaves it -- or before its entry says it is in it.
                 if whole.get("compacted"):
                     compacted = compacted_runs(manifest, table)
                     out.rewritten.extend(f"{scope.campaign_id}/{key}"
-                                         for key, entry in sorted(entries.items())
-                                         if key not in compacted and entry.get("files")
+                                         for key in sorted(entries)
+                                         if key not in compacted
                                          and (in_scope is None or key in in_scope))
         return out
 

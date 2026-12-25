@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rows into columns, columns into parquet, and the manifest that says what exists.
+"""Rows into columns, columns into parquet, and the catalog that says what exists.
 
 **A table is built column-wise from its first row on.** The row's keys fix the table's column
 plan, and every later row appends to the plan's lists; a key the plan has not seen extends it
@@ -69,7 +69,7 @@ from . import DATA_CONTRACT, __version__
 
 #: The campaign-level directory every derived file lives under. RoboVAST treats a ``.cache``
 #: directory as rebuildable: a share and an export leave it out, and a download carries only
-#: the manifest and the table files of the top-level one.
+#: the catalog and the table files of the top-level one.
 CACHE_DIR = ".cache"
 TABLES_DIR = "tables"
 #: The catalog: segments, the schemas they name, and the marks that say which segments hold
@@ -201,7 +201,7 @@ def run_table_path(campaign_dir: str, table: str, config_name: str, run_id) -> s
 def run_part_path(campaign_dir: str, table: str, config_name: str, run_id, index: int) -> str:
     """One part of a run's table while it is being written, relative to the cache root.
 
-    Parts are numbered in the order they were written; the manifest names the ones that
+    Parts are numbered in the order they were written; the catalog names the ones that
     make up the table, and :func:`run_table_path` is where they end up merged.
     """
     return os.path.join(TABLES_DIR, table, config_name, str(run_id), f"part-{index:04d}.parquet")
@@ -234,9 +234,9 @@ def write_table(campaign_dir: str, rel_path: str, table: pa.Table) -> int:
 
 
 def remove_files(campaign_dir: str, rel_paths: Iterable[str]) -> None:
-    """Delete table files the manifest no longer names, and the part directories left empty.
+    """Delete table files the catalog no longer names, and the part directories left empty.
 
-    Called after the manifest that dropped them is written, so a reader that arrives now
+    Called after the segment that dropped them is committed, so a reader that arrives now
     never names a file that is gone; a reader that has one open keeps its handle.
     """
     for rel in rel_paths:
@@ -536,7 +536,7 @@ def read_manifest(campaign_dir: str, keys: Optional[Iterable[str]] = None) -> di
     the reason a run has none. *keys* (``config/run``) reads only those runs' entries, and
     what that costs is the runs', not the campaign's.
 
-    The manifest is shared and must not be changed: a writer records into its own
+    The view returned is shared and must not be changed: a writer records into its own
     (:class:`FileCatalog`).
     """
     retire_earlier_cache(campaign_dir)
@@ -750,8 +750,24 @@ def _commit_over_compaction(campaign_dir: str, tables: dict, seq: str) -> None:
                 if held is not None and held.get("compacted") and not _same_build(held, run):
                     again.setdefault(table, {"runs": {}})["runs"][key] = run
                     break
-    if again:
-        commit_segment(campaign_dir, {"schemas": {}, "tables": again})
+    if not again:
+        return
+    files = [f for entry in again.values() for run in entry["runs"].values()
+             for f in run.get("files") or []]
+    keys = sorted({key for entry in again.values() for key in entry["runs"]})
+
+    def there() -> bool:
+        return all(os.path.exists(os.path.join(root, f)) for f in files)
+
+    # A sweep keeps this build's segment while it is young (:func:`_overtaken`); one that took
+    # it for abandoned -- the build stalled past LIVE_STALE_S before it got here -- removed its
+    # files, and an entry committed now would name files that are gone.
+    if not there():
+        raise CatalogCleared(keys)
+    redone = commit_segment(campaign_dir, {"schemas": {}, "tables": again})
+    if redone and not there():
+        _drop(root, redone, _segment(root, redone))
+        raise CatalogCleared(keys)
 
 
 def _retire_abandoned(campaign_dir: str, run_key: str, tables: List[str]) -> None:
@@ -781,7 +797,9 @@ def drop_superseded(campaign_dir: str) -> int:
     did, part-way), no reader of its runs finds it, and it goes with its files. A committer
     that was only stalled finds its segment gone once it has marked it, removes those marks
     and reports its runs' tables not built (:class:`CatalogCleared`); a reader that meets a
-    mark of a segment that stays gone removes the mark, and the run reads as without it.
+    mark of a segment that stays gone removes the mark, and the run reads as without it. A
+    young segment a compaction overtook before it was marked stays too, until its committer
+    has committed it again above that compaction (:func:`_overtaken`).
     """
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir):
@@ -801,7 +819,9 @@ def drop_superseded(campaign_dir: str) -> int:
             if seq in winning or seq in abandoned:
                 continue
             if segment is not None and (_not_marked(root, seq, segment)
-                                        or _replacement_unmarked(root, segment, origin)):
+                                        or _replacement_unmarked(root, segment, origin)
+                                        or (now - _seq_time(seq) <= LIVE_STALE_S
+                                            and _overtaken(view, origin, seq, segment))):
                 continue
             _drop(root, seq, segment)
             doomed.append(seq)
@@ -836,6 +856,22 @@ def _not_marked(root: str, seq: str, segment: dict) -> bool:
         if "campaign" in entry and not os.path.exists(
                 os.path.join(root, CAMPAIGN_MARKS_DIR, seq)):
             return True
+    return False
+
+
+def _overtaken(view: dict, origin: Dict[tuple, str], seq: str, segment: dict) -> bool:
+    """Whether a run entry segment *seq* holds is read from a newer compaction of another
+    build: one that ran between this segment's rename and its marks. Its committer commits
+    the entry again above it (:func:`_commit_over_compaction`), and until then the files it
+    names are named by no entry a reader takes."""
+    for table, entry in segment.get("tables", {}).items():
+        for key, run in entry.get("runs", {}).items():
+            winner = origin.get((table, key))
+            held = view.get("tables", {}).get(table, {}).get("runs", {}).get(key)
+            if (not run.get("compacted") and winner not in (None, LIVE_DIR) and winner > seq
+                    and held is not None and held.get("compacted")
+                    and not _same_build(held, run)):
+                return True
     return False
 
 
@@ -1128,7 +1164,7 @@ def record_run_table(manifest: dict, table: str, run_key: str, *, files: List[st
     ``None`` for an entry nobody is appending to. *reason* says why the rows are not all the
     recording holds (a topic that stopped decoding), which a reader reports beside them.
     Returns the files the entry named before and no longer does, for the caller to remove
-    once the manifest is written.
+    once the entry is committed.
     """
     entry = manifest["tables"].setdefault(table, {"runs": {}})
     before = entry["runs"].get(run_key) or {}
@@ -1248,7 +1284,7 @@ def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict
     it came out empty, as against a table this run never had. *live* is the stamp of a
     watcher that derives the table whole as the run goes and found no rows yet, so the
     entry stays its own. Returns the files the entry named before, for the caller to remove
-    once the manifest is written.
+    once the entry is committed.
     """
     entry = manifest["tables"].setdefault(table, {"runs": {}})
     before = entry["runs"].get(run_key) or {}
