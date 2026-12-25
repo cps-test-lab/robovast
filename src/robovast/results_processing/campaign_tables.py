@@ -41,6 +41,7 @@ import logging
 import os
 import shutil
 import time
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -344,8 +345,11 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                 continue
             return settled_now()
     output(f"Building {what} of {len(todo)} run(s) in worker processes")
-    built = Engine(scopes(todo), in_process=0, should_stop=should_stop,
-                   **query_limits()).build(names, compact=False)
+    try:
+        built = Engine(scopes(todo), in_process=0, should_stop=should_stop,
+                       **query_limits()).build(names, compact=False)
+    except BrokenProcessPool as exc:
+        raise TableBuildFailed(f"a worker process building the batch's tables died: {exc}") from exc
     if should_stop is not None and should_stop():
         output("The batch's table build stopped")
         return settled_now()

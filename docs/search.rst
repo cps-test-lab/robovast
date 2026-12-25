@@ -913,7 +913,8 @@ reference — through one shared loader. They are configured in two places:
   re-run (``vast campaign postprocess``, or the web UI's retrigger).
 * ``search.postprocessing`` — runs over each batch's results during a search,
   before ``extract``. The tables its steps say they read are built for the batch's runs
-  first, where the runs ran -- in Jobs on a cluster -- and only for runs that lack them, so
+  first, where the runs ran -- in Jobs on a cluster, by worker processes of the service where
+  there are no Jobs, never in the search's own thread -- and only for runs that lack them, so
   a batch resumed mid-way builds what is missing (:ref:`extending-postprocessing`). A stop
   during that build stops the batch. A cluster build that fails is asked again for the runs
   still missing, three times in all, after a pause of 30 s and then 60 s, and then the batch

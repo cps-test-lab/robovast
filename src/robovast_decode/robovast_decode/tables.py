@@ -461,14 +461,22 @@ def _assemble(root: str, keys: Optional[Iterable[str]]) -> Tuple[dict, dict]:
     *keys* ``None`` is every run; else only those runs' entries, with every campaign-wide
     entry. For one table and run the newest segment wins, and a live run's own entry wins
     over a segment committed before the session's last write. A listed segment that is gone
-    by the time it is read is never skipped: the catalog is listed again.
+    by the time it is read is never skipped: the catalog is listed again. A mark that names it
+    on that next listing too names nothing -- its segment was dropped before the mark was made,
+    and the committer that made it commits again -- and is removed.
     """
     keys = None if keys is None else list(keys)
+    gone = None
     for _attempt in range(_RELISTS):
         try:
             return _assemble_once(root, keys)
-        except _Relist:
-            continue
+        except _Relist as relist:
+            seq = relist.args[0]
+            if seq == gone:
+                for key in keys or []:
+                    _unlink(os.path.join(_run_marks(root, key), seq))
+                _unlink(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
+            gone = seq
     raise RuntimeError(f"the table catalog under {root} kept changing while it was read; "
                        "read it again")
 
@@ -622,11 +630,13 @@ def _clear_guard(campaign_dir: str, exclusive: bool):
 
 
 #: Why a run's tables built while the catalog was cleared are not there.
-CLEARED = "the campaign's tables were cleared while this run's were built; build them again"
+CLEARED = ("the campaign's tables were cleared, or this run's build was taken for abandoned, while "
+           "it was built; build them again")
 
 
 class CatalogCleared(RuntimeError):
-    """A commit refused because the catalog was cleared after its files were written."""
+    """A commit refused because the catalog was cleared after its files were written, or its
+    segment was taken for abandoned and dropped with them before it was marked."""
 
     def __init__(self, runs: List[str]):
         super().__init__(f"{CLEARED}: {', '.join(runs)}")
@@ -688,6 +698,20 @@ def _commit_segment(campaign_dir: str, fragment: dict, tables: dict) -> str:
         _touch(os.path.join(_run_marks(root, key), seq))
     if campaign_wide:
         _touch(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
+    if not os.path.exists(os.path.join(root, SEGMENTS_DIR, seq + ".json")):
+        # Dropped between the rename and the marks -- this committer stalled past what a sweep
+        # takes for abandoned: its marks name nothing, and they go. It commits again while the
+        # files it names are there; the sweep took those too, then it built nothing that stays.
+        for key in keys:
+            _unlink(os.path.join(_run_marks(root, key), seq))
+        _unlink(os.path.join(root, CAMPAIGN_MARKS_DIR, seq))
+        files = [f for entry in tables.values()
+                 for run in list(entry.get("runs", {}).values()) + [entry.get("campaign") or {}]
+                 for f in run.get("files") or []]
+        if all(os.path.exists(os.path.join(root, f)) for f in files):
+            return _commit_segment(campaign_dir, fragment, tables)
+        remove_files(campaign_dir, files)
+        raise CatalogCleared(keys)
     for key in keys:
         _retire_abandoned(campaign_dir, key, [t for t, e in tables.items()
                                               if key in e.get("runs", {})])
@@ -754,7 +778,10 @@ def drop_superseded(campaign_dir: str) -> int:
     A segment committed while this runs is not looked at, so nothing new is lost. One named
     but not yet marked is being committed and stays -- unless it is older than
     :data:`LIVE_STALE_S`: then its committer died between the rename and the marks (or a clear
-    did, part-way), no reader of its runs finds it, and it goes with its files.
+    did, part-way), no reader of its runs finds it, and it goes with its files. A committer
+    that was only stalled finds its segment gone once it has marked it, removes those marks
+    and reports its runs' tables not built (:class:`CatalogCleared`); a reader that meets a
+    mark of a segment that stays gone removes the mark, and the run reads as without it.
     """
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir):
