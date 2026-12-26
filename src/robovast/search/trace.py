@@ -36,6 +36,7 @@ record: a download (raw or not), a share and an export.
 """
 
 import os
+import shutil
 from typing import List, Mapping
 
 import pyarrow as pa
@@ -59,13 +60,25 @@ def write_trace(campaign_dir: str, batch: str, batch_id: int,
     *steps* names the step each table came from. Each file is written to a temporary name and
     renamed into place, so a reader sees a batch's table whole or not at all. A batch run again
     replaces its trace whole: a table an earlier run of it kept and this one did not hand over
-    is removed, so the trace says what this run scored and nothing else.
+    is removed, and so is what it kept under the other grouping, whole or in groups of
+    repetitions, so the trace says what this run scored and nothing else.
     """
     directory = trace_dir(campaign_dir, batch)
     if os.path.isdir(directory):
         for name in os.listdir(directory):
             if name.endswith(".parquet") and name[:-len(".parquet")] not in rows:
                 os.unlink(os.path.join(directory, name))
+    # Under another grouping than before -- whole, or in groups of repetitions -- the batch's
+    # trace of the other grouping goes, so no run of it is read twice.
+    top = trace_dir(campaign_dir, batch.split("/", 1)[0])
+    if "/" in batch:
+        for name in (os.listdir(top) if os.path.isdir(top) else []):
+            if name.endswith(".parquet"):
+                os.unlink(os.path.join(top, name))
+    elif os.path.isdir(directory):
+        for name in os.listdir(directory):
+            if os.path.isdir(os.path.join(directory, name)):
+                shutil.rmtree(os.path.join(directory, name))
     written = []
     for table, held in sorted(rows.items()):
         os.makedirs(directory, exist_ok=True)

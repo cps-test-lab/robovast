@@ -1503,6 +1503,7 @@ class CampaignController:
                 runs = self._batch_runs(sorted(set(name_by_id.values())))
                 self._build_batch_tables(tag, runs)
                 derived = self._run_postprocessing(tag, batch_id, runs)
+                frames = {table: rows.to_pandas() for table, rows in derived.items()}
 
                 for ps in group:
                     if ps.id in recorded:
@@ -1526,7 +1527,7 @@ class CampaignController:
                     result_dir = os.path.relpath(config_dir, self.campaign_root)
                     try:
                         ev = self.evaluator.evaluate(config_dir, ps,
-                                                     _rows_of(derived, config_name))
+                                                     _rows_of(frames, config_name))
                     except NoSampleError as exc:
                         # The cell ran but produced nothing measurable -- every run lost to
                         # infrastructure (container bringup, a crash before recording started)
@@ -1796,14 +1797,11 @@ def _finalize(backend: ExecutionBackend, campaign_root: str) -> None:
 NOT_A_VERDICT = ("killed", "invalid")
 
 
-def _rows_of(derived: dict, config_name: str) -> dict:
-    """``{table: DataFrame}`` of *derived*'s rows for one configuration's runs: what the
+def _rows_of(frames: dict, config_name: str) -> dict:
+    """``{table: DataFrame}`` of the batch's *frames* for one configuration's runs: what the
     extractor scores that configuration from."""
-    out = {}
-    for table, rows in derived.items():
-        frame = rows.to_pandas()
-        out[table] = frame[frame["config_name"] == config_name].reset_index(drop=True)
-    return out
+    return {table: frame[frame["config_name"] == config_name].reset_index(drop=True)
+            for table, frame in frames.items()}
 
 
 def _tally_outcomes(outcomes) -> tuple[int, int, int]:

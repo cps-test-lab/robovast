@@ -179,6 +179,21 @@ def test_a_batch_run_again_keeps_only_what_its_steps_handed_over_this_time(tmp_p
         "a.parquet"]
 
 
+def test_a_batch_run_again_under_another_grouping_keeps_one_trace(tmp_path):
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    rows = pa.table({"config_name": ["c"], "run_id": [0], "v": [1.0]})
+    batch = tmp_path / "_search" / "batch-0"
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"})
+    write_trace(str(tmp_path), "batch-0/reps-0", 1, {"a": rows}, {"a": "s"})
+    assert sorted(str(p.relative_to(batch)) for p in batch.rglob("*.parquet")) == [
+        os.path.join("reps-0", "a.parquet")]
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"})
+    assert sorted(str(p.relative_to(batch)) for p in batch.rglob("*.parquet")) == ["a.parquet"]
+
+
 def test_each_group_of_repetitions_keeps_its_own_runs_in_its_trace(tmp_path):
     """A batch run in groups of repetitions keeps a trace per group, each holding the runs
     of that group's configurations once, so a query over the trace counts each run once."""

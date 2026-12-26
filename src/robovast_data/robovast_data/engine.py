@@ -603,7 +603,6 @@ class Engine:
             self._define_trace(con, trace)
             for name, rows in (tables or {}).items():
                 con.register(name, rows)
-            relations = set(relations)
             columns: Dict[str, set] = {}
             for table in self.tables_for(relations):
                 if tables and table in tables:
