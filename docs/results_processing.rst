@@ -240,7 +240,10 @@ A search's batches write no run's ``<table>.csv``: a step leaves it only where i
 under ``results_processing.postprocessing``, at the campaign's end. Run there
 over a campaign whose earlier batches wrote those files, the step stops with a
 ``FileExistsError`` naming them, since postprocessing did not write them under this form;
-remove or rename those files, or the step's table, and run the postprocessing again.
+remove or rename those files, or the step's table, and run the postprocessing again. A step's
+table is named as a run's own table is, and never as one the decoder builds itself (``runs``,
+``run_health``, ``ground_truth_poses``, the derived tables) or from the runs' recordings:
+validation refuses the first, and the campaign's end refuses either before it writes a file.
 
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^

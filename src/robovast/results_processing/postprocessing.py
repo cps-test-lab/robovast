@@ -375,12 +375,30 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
     Only postprocessing's own files are written over or removed -- a run with no row loses the
     one an earlier pass wrote. A file of that name the run recorded, or anything else wrote,
     is refused, naming it: the step's table and the run's file would be one table twice, and
-    the run's records are never written over.
+    the run's records are never written over. So is a table the decoder builds itself, or
+    builds from the runs' recordings: the file would be written and never read.
     """
     from robovast.execution.campaign_archive import \
         postprocessing_outputs  # pylint: disable=import-outside-toplevel
+    from robovast_decode.build import \
+        recorded_tables  # pylint: disable=import-outside-toplevel
+    from robovast_decode.layout import \
+        decoder_config  # pylint: disable=import-outside-toplevel
     results_dir = os.path.dirname(os.path.normpath(campaign_dir))
     since = generation(campaign_dir)
+    for table in sorted(rows):
+        problem = output_name_problem(table)
+        if problem:
+            raise ValueError(f"{plugin_name}: {problem}")
+    recorded_by = recorded_tables(campaign_dir, decoder_config(campaign_dir),
+                                  [run.key for run in runs])
+    taken = {table: sorted(recorded_by[table]) for table in rows if table in recorded_by}
+    if taken:
+        table, keys = sorted(taken.items())[0]
+        raise ValueError(
+            f"{plugin_name}: {table!r} is a table the decoder builds from the recordings of "
+            f"{', '.join(keys[:3])}{' and more' if len(keys) > 3 else ''}, and a run's file of "
+            f"that name is not read as it; name the step's table otherwise")
     recorded = postprocessing_outputs(campaign_dir)
     collisions = []
     for table in sorted(rows):
@@ -396,7 +414,10 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             f"{plugin_name} hands over {', '.join(sorted(rows))}, and the runs already have a "
             f"file of that name postprocessing did not write: {shown}. Rename the step's table, "
             f"or the run's file.")
-    entries = []
+    # Each run's table is entered as not current before its file changes, so a pass that
+    # stops part-way leaves the runs it reached to be built again, never a table read as
+    # current from the file before; and again after, over a build that read the file before.
+    writes, removals = [], []
     stale = {"schemas": {}, "tables": {}}
     for table, held in sorted(rows.items()):
         frame = held.to_pandas()
@@ -406,20 +427,23 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             path = os.path.join(run.path, f"{table}.csv")
             if mine.empty:
                 if os.path.exists(path):
-                    os.unlink(path)            # postprocessing's own, checked above
+                    removals.append(path)       # postprocessing's own, checked above
                     record_run_absent(stale, table, run.key, sources={}, complete=False)
                 continue
-            tmp = f"{path}.incoming"
-            with open(tmp, "w", encoding="utf-8", newline="") as fh:
-                fh.write(f"{RUN_FILE_MARK}{plugin_name}\n")
-                mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(
-                    fh, index=False)
-            os.replace(tmp, path)
-            # The run's file is new: the table built from the one before is not its table any
-            # more, whatever the sizes say, and is built again when next read.
+            writes.append((path, mine))
             record_run_absent(stale, table, run.key, sources={}, complete=False)
-            entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
-                            "plugin": plugin_name, "params": params})
+    commit_segment(campaign_dir, stale, since)
+    for path in removals:
+        os.unlink(path)
+    entries = []
+    for path, mine in writes:
+        tmp = f"{path}.incoming"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(f"{RUN_FILE_MARK}{plugin_name}\n")
+            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(fh, index=False)
+        os.replace(tmp, path)
+        entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
+                        "plugin": plugin_name, "params": params})
     commit_segment(campaign_dir, stale, since)
     return entries
 

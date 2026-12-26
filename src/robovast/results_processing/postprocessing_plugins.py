@@ -135,11 +135,18 @@ class BasePostprocessingPlugin:
 
 def output_name_problem(table) -> Optional[str]:
     """Why *table* cannot name a step's output, or ``None``: it is named as a run's own table
-    is, ``[a-z0-9_]`` not starting with a digit, so a run's ``<table>.csv`` reads back as it."""
-    from robovast_decode.authored import table_name  # pylint: disable=import-outside-toplevel
+    is, ``[a-z0-9_]`` not starting with a digit, so a run's ``<table>.csv`` reads back as it,
+    and is none the decoder builds itself (``runs``, ``run_health``, ``ground_truth_poses``
+    and the others), whose name the decoder would read a run's file of as its own table."""
+    # pylint: disable=import-outside-toplevel
+    from robovast_decode.authored import table_name
+    from robovast_decode.build import DERIVED_TABLES
     if not isinstance(table, str) or not table or table_name(f"{table}.csv") != table:
         return (f"{table!r} is not a table name: a step's table is named as a run's own table "
                 "is, in lower-case letters, digits and '_', not starting with a digit")
+    if table in DERIVED_TABLES:
+        return (f"{table!r} is a table the decoder builds itself, and a run's file of that "
+                "name is not read as it; name the step's table otherwise")
     return None
 
 

@@ -858,6 +858,33 @@ def _write_recording(campaign_dir: str, campaign_id: str, run: Run, buf: TableBu
             schema=arrow.schema, sources=sizes, complete=True))
 
 
+def _bag_tables(campaign_dir: str, run: Run, groups: Dict[str, list]) -> set:
+    """The tables *run*'s recordings give."""
+    tables = set()
+    held: Dict[str, str] = {}
+    promised = promised_topics(campaign_dir, run.config_name)
+    for role, bag_dir in _sources(run):
+        recorded = topics_of(role, bag_dir, promised)
+        plan = plan_for(role, recorded, groups.get(role),
+                        taken=held if role == ROQSIM_TOPICS else None)
+        held.update(_held(role, plan, recorded))
+        tables.update(plan.tables)
+    return tables
+
+
+def recorded_tables(campaign_dir: str, config: Optional[dict] = None,
+                    runs: Optional[Iterable[str]] = None) -> Dict[str, set]:
+    """``{table: {run key}}`` of the tables the runs' recordings give, building nothing: a
+    file of that name in a run's directory is not read as the run's table."""
+    groups = plugin_groups(config)
+    keys: Dict[str, set] = {}
+    for run in find_runs(os.path.abspath(campaign_dir),
+                         keys=list(runs) if runs is not None else None):
+        for table in _bag_tables(campaign_dir, run, groups):
+            keys.setdefault(table, set()).add(run.key)
+    return keys
+
+
 def _tables_of_runs(campaign_dir: str, config: Optional[dict],
                     runs: Optional[List[str]]) -> Dict[str, set]:
     """``{table: {run key}}`` of the tables each run's records can give, building nothing."""
@@ -865,17 +892,9 @@ def _tables_of_runs(campaign_dir: str, config: Optional[dict],
     truth = ground_truth.source_of(config)
     keys: Dict[str, set] = {}
     for run in find_runs(campaign_dir, keys=runs):
-        bag_tables = set()
-        held: Dict[str, str] = {}
-        promised = promised_topics(campaign_dir, run.config_name)
-        for role, bag_dir in _sources(run):
-            recorded = topics_of(role, bag_dir, promised)
-            plan = plan_for(role, recorded, groups.get(role),
-                            taken=held if role == ROQSIM_TOPICS else None)
-            held.update(_held(role, plan, recorded))
-            for table in plan.tables:
-                bag_tables.add(table)
-                keys.setdefault(table, set()).add(run.key)
+        bag_tables = _bag_tables(campaign_dir, run, groups)
+        for table in bag_tables:
+            keys.setdefault(table, set()).add(run.key)
         for table in run_files(run.path, reserved=bag_tables | DERIVED_TABLES).tables:
             keys.setdefault(table, set()).add(run.key)
         for table in DERIVED:
@@ -937,7 +956,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
 
 __all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "RECORDING_TABLE",
            "Run", "available_tables", "bag_clock", "bag_information", "build",
-           "derived_sources", "find_runs", "recorded_topics", "recording_clock",
+           "derived_sources", "find_runs", "recorded_tables", "recorded_topics",
+           "recording_clock",
            "recording_closed", "run_clock", "topics_of",
            "recordings_closed",
            "roqsim_recording", "scenario_recording", "settled", "source_size", "unsettled"]

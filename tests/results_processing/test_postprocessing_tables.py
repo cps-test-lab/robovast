@@ -340,3 +340,60 @@ def test_a_query_after_a_second_pass_reads_what_that_pass_wrote(tmp_path):
     assert postprocessing.run_postprocessing(str(tmp_path), campaign=root.name,
                                              skip_metadata=True)[0]
     assert query_data_db(root, query)["rows"][0]["v"] == 33
+
+
+def test_a_run_file_a_step_writes_is_refused_for_a_table_the_decoder_builds(tmp_path):
+    """At the campaign's end too: a table the decoder builds itself, or from the runs'
+    recordings, is refused before any run's file is written."""
+    import pyarrow as pa
+
+    from robovast_decode.build import find_runs
+    from tests.robovast_decode.conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "camp")
+    runs = find_runs(str(campaign))
+    rows = pa.table({"campaign_id": ["camp"], "config_name": ["cfg"], "run_id": [0],
+                     "x": [1.0]})
+    for table, said in (("runs", "builds itself"), ("poses", "from the recordings of cfg/0")):
+        with pytest.raises(ValueError, match=said):
+            postprocessing._write_run_files(  # pylint: disable=protected-access
+                str(campaign), "Step", {}, {table: rows}, runs)
+        assert not (campaign / "cfg" / "0" / f"{table}.csv").exists()
+
+
+def test_a_pass_that_stops_part_way_leaves_no_table_read_from_the_file_before(tmp_path,
+                                                                             monkeypatch):
+    """A run whose file a step's rows replace has its table entered as not current first, so
+    a pass that fails between two runs' files leaves none read as current."""
+    import pyarrow as pa
+
+    from robovast_decode.build import build, find_runs
+
+    root = _campaign_tree(tmp_path)
+    for run_dir in root.glob("cfg-*/*"):
+        (run_dir / "test.xml").write_text("<testsuite/>")     # final, so a built run is done
+    rows = pa.table({"campaign_id": [root.name] * 2, "config_name": ["cfg-a", "cfg-b"],
+                     "run_id": [0, 0], "twice": [1.0, 2.0]})
+    runs = [r for r in find_runs(str(root)) if r.run_id == 0]
+    postprocessing._write_run_files(  # pylint: disable=protected-access
+        str(root), "Step", {}, {"doubled": rows}, runs)
+    build(str(root), tables=["doubled"])
+    assert all(_manifest(root)["tables"]["doubled"]["runs"][r.key]["complete"] for r in runs)
+    real = postprocessing.os.replace
+    written = []
+
+    def fails_second(src, dst):
+        if dst.endswith("doubled.csv"):
+            written.append(dst)
+            if len(written) == 2:
+                raise OSError(28, "No space left on device")
+        return real(src, dst)
+
+    monkeypatch.setattr(postprocessing.os, "replace", fails_second)
+    with pytest.raises(OSError):
+        postprocessing._write_run_files(  # pylint: disable=protected-access
+            str(root), "Step", {}, {"doubled": rows.set_column(3, "twice", pa.array([5.0, 6.0]))},
+            runs)
+    entries = _manifest(root)["tables"]["doubled"]["runs"]
+    assert not any(entries[r.key]["complete"] for r in runs), "read as current from before"
+

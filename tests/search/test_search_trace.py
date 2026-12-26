@@ -350,6 +350,37 @@ def test_validation_refuses_a_step_output_that_is_no_table_name(tmp_path):
     assert len(problems) == 1 and "'Top-Speed' is not a table name" in str(problems[0])
 
 
+@pytest.mark.parametrize("table", ["runs", "run_health", "ground_truth_poses", "run_log"])
+def test_a_step_output_the_decoder_builds_itself_is_refused(tmp_path, table):
+    """The decoder builds these tables itself and reads no run's file of their name as them:
+    a step producing one would report success and its rows would never be read."""
+    import pandas as pd
+
+    from robovast.common.config_validation import _postprocessing_problems
+    from robovast.results_processing.postprocessing import derive_step
+
+    class Named:
+        outputs = (table,)
+
+        def derive(self, data, runs, config_dir):
+            return {table: pd.DataFrame({"config_name": ["c"], "run_id": [0]})}
+
+    with pytest.raises(ValueError, match="the decoder builds itself"):
+        derive_step(Named(), "named", {}, None, [], str(tmp_path), "camp")
+    (tmp_path / "steps.py").write_text(textwrap.dedent(f"""\
+        from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+        class Builtin(BasePostprocessingPlugin):
+            outputs = ({table!r},)
+
+            def derive(self, data, runs, config_dir):
+                return {{}}
+        """))
+    problems = _postprocessing_problems(["./steps.py:Builtin"], str(tmp_path),
+                                        "search.postprocessing", rows_only=True)
+    assert len(problems) == 1 and "the decoder builds itself" in str(problems[0])
+
+
 def test_two_steps_that_produce_one_table_are_refused_naming_both(tmp_path):
     from robovast.common.config_validation import _postprocessing_problems
     from robovast.results_processing.postprocessing import derive_batch
