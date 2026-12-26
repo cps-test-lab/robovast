@@ -817,9 +817,9 @@ def drop_superseded(campaign_dir: str) -> int:
     its segment and its marks, nor finds files a dropped segment named. A segment whose run's
     lock another holds -- a build under way -- waits for the next sweep. No decision rests on
     a listing alone: a run's listed newest mark must be its :func:`head`, read by name, or
-    its segments wait for the next sweep. Then a segment not marked for all its runs, its
-    marks looked up by name, and newer than a run's head lost its committer, which died
-    between its rename and its marks: no reader of its runs finds it, and it goes.
+    its segments wait for the next sweep. Then a segment goes once no reader of its runs takes
+    an entry from it: superseded, or never marked because its committer died between its
+    rename and its marks, whether or not the run was committed again since.
     """
     root = cache_root(campaign_dir)
     dropped = 0
@@ -840,10 +840,13 @@ def drop_superseded(campaign_dir: str) -> int:
                     heads[None] = head(campaign_dir, None)
                 if any(_listed_head(root, key) != at for key, at in heads.items()):
                     continue                    # a listing behind its run's head: later
-                if _not_marked(root, seq, segment):
-                    if not any(seq > at for at in heads.values()):
-                        continue
-                elif seq in _assemble(root, keys)[1].values():
+                # Newer than a run's head and not marked: its committer died before it
+                # finished. Anything else goes only once no reader of its runs takes an entry
+                # from it -- an unmarked one never had a reader, and a marked one a stale
+                # lookup missed is in the listing, which matches the head.
+                abandoned = (_not_marked(root, seq, segment)
+                             and any(seq > at for at in heads.values()))
+                if not abandoned and seq in _assemble(root, keys)[1].values():
                     continue
                 _drop(root, seq, segment)
                 view = _assemble(root, keys)[0]

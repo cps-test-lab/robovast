@@ -940,13 +940,13 @@ sweep, and never loses a file or a segment.
      - generation read under the run lock before it read the catalog; its segment is
        named above the run's head, and it deletes only what the entry it read named
    * - A commit over a compaction
-     - does not occur
+     - none: a compaction commits a run's entries only under the run's lock, so it never
+       lands between a build's segment and its marks, and no build commits again above it
      - --
      - --
      - --
      - --
-     - a compaction commits a run's entries only under its lock, so never between a
-       build's segment and its marks
+     - --
    * - A compaction (``compact.compact``)
      - none (new names; a run file gone meanwhile leaves its table)
      - none
@@ -976,15 +976,18 @@ sweep, and never loses a file or a segment.
      - none
      - run lock, clear guard (``finalise``)
      - parts: live lock, clear guard; ``finalise``: run lock, clear guard
-     - parts: after ``finalise`` commits, run lock
+     - parts its live entry named before, as it writes: none, they are its own and no
+       segment names them; all its parts, after ``finalise`` commits: run lock
      - generation read when it began; it deletes only the parts its own live entry
        named, read by name
-   * - The live watcher's final commits (``live.Watcher``)
+   * - The live watcher (``live.Watcher``), its derived tables
      - none (new names)
      - none
-     - run lock, clear guard
-     - run lock, clear guard; then its live entries, live lock
-     - what its entries named before: run lock, after the commit
+     - run lock, clear guard (final)
+     - as the run goes: its live entries, live lock, clear guard; final: run lock, clear
+       guard, then its live entries, live lock
+     - what its live entries named before: none as the run goes, they are its own; final:
+       run lock, after the commit
      - generation read before it derived; it deletes only what its live entries named,
        read by name
    * - A campaign-wide table (``run_health``, an imported export)
@@ -1004,7 +1007,7 @@ sweep, and never loses a file or a segment.
      - per run, that the newest mark listed is its head, else the run waits for the next
        sweep, as does one whose lock another holds; superseded: a newer segment, read, wins
        for each entry; abandoned: a mark looked up by name is missing and the segment is
-       newer than the run's head
+       newer than the run's head, or no reader of its runs takes an entry from it
    * - A clear (``tables.clear_catalog``)
      - --
      - --

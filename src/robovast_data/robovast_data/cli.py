@@ -109,6 +109,9 @@ def build(campaign, tables, jobs, no_compact, quiet, verbose):
     for report in built.compacted.values():
         for table, why in sorted(report.skipped.items()):
             click.echo(f"not compacted: {table}: {why}", err=True)
+        for table, keys in sorted(report.left.items()):
+            click.echo(f"left with their own files, built again meanwhile: {table}: "
+                       f"{', '.join(keys)}", err=True)
     if built.problems:
         names = sorted({p.table for p in built.problems})
         click.echo(f"{len(built.problems)} table(s) could not be built for some run: "

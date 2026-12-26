@@ -103,6 +103,9 @@ class CompactReport:
     compacted: Dict[str, int] = field(default_factory=dict)
     #: ``{table: why it was left as it is}``.
     skipped: Dict[str, str] = field(default_factory=dict)
+    #: ``{table: runs a build committed while it was compacted}``: they keep their own entry,
+    #: and a reader takes none of their rows from the compacted file.
+    left: Dict[str, List[str]] = field(default_factory=dict)
     #: Bytes of the files replaced, and of the files that replaced them.
     bytes_before: int = 0
     bytes_after: int = 0
@@ -130,6 +133,8 @@ class _Written:
     replaced: List[str]
     bytes_before: int
     error: str = ""
+    #: ``{run key: bytes of its files read}``: what removing them frees.
+    sizes: Dict[str, int] = field(default_factory=dict)
 
 
 def compacted_path(table: str) -> str:
@@ -269,7 +274,9 @@ def _write_compacted(campaign_dir: str, plan: _Plan, level: int) -> _Written:
     rel = compacted_path(plan.table)
     path = os.path.join(root, rel)
     replaced = list(plan.previous) + [r for key in sorted(plan.runs) for r in plan.runs[key]]
-    before = sum(os.path.getsize(os.path.join(root, r)) for r in replaced)
+    sizes = {key: sum(os.path.getsize(os.path.join(root, r)) for r in plan.runs[key])
+             for key in plan.runs}
+    before = sum(os.path.getsize(os.path.join(root, r)) for r in plan.previous)
     keys = sorted(set(plan.carried) | set(plan.runs))
     try:
         schema = _schema(root, plan)
@@ -321,7 +328,7 @@ def _write_compacted(campaign_dir: str, plan: _Plan, level: int) -> _Written:
             writer.close()
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return _Written(plan.table, rel, rows, schema, keys, replaced, before)
+    return _Written(plan.table, rel, rows, schema, keys, replaced, before, sizes=sizes)
 
 
 def _write_all(campaign_dir: str, plans: List[_Plan], level: int, workers: int,
@@ -384,15 +391,24 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
                 report.skipped[plan.table] = "its entries changed while it was compacted"
             else:
                 held.append((plan, out))
-        _commit_held(campaign_dir, held, manifest, since, heads)
+        left = _commit_held(campaign_dir, held, manifest, since, heads)
         for plan, out in held:
-            report.compacted[plan.table] = len(out.keys)
-            report.bytes_before += out.bytes_before
+            _report_left(report, plan, out, left)
+            report.bytes_before += out.bytes_before + sum(
+                size for key, size in out.sizes.items() if key not in left)
             report.bytes_after += os.path.getsize(os.path.join(cache_root(campaign_dir),
                                                                out.rel))
     if report.compacted:
         drop_superseded(campaign_dir)
     return report
+
+
+def _report_left(report: CompactReport, plan: _Plan, out: _Written, left: Set[str]) -> None:
+    """Count in *report* the runs *out*'s file holds that a reader takes from it."""
+    mine = sorted(key for key in out.keys if key in left)
+    report.compacted[plan.table] = len(out.keys) - len(mine)
+    if mine:
+        report.left[plan.table] = mine
 
 
 def _carry_schemas(segment: dict, manifest: dict) -> None:
@@ -567,11 +583,11 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     os.replace(os.path.join(root, rel, file_rel), target)
 
-        _commit_held(campaign_dir, written, manifest, since, heads, entry_of, place)
+        left = _commit_held(campaign_dir, written, manifest, since, heads, entry_of, place)
         for plan, out in written:
             if not out.rel:
                 continue
-            report.compacted[plan.table] = len(out.keys)
+            _report_left(report, plan, out, left)
             report.bytes_after += os.path.getsize(os.path.join(root, out.rel))
     drop_superseded(campaign_dir)
     return report

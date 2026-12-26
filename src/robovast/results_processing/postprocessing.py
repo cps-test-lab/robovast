@@ -703,6 +703,8 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
     else:
         for table, why in sorted(compacted.skipped.items()):
             output(f"  {table} left one file per run: {why}")
+        for table, keys in sorted(compacted.left.items()):
+            output(f"  {table}: {len(keys)} run(s) built again meanwhile keep their own files")
         if compacted.compacted:
             output(f"✓ {len(compacted.compacted)} table(s) compacted into one file each "
                    f"({compacted.bytes_before / 1e6:.0f} MB -> {compacted.bytes_after / 1e6:.0f} MB)")

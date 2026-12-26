@@ -147,8 +147,8 @@ def test_a_compaction_waits_for_a_build_whose_derived_stage_reads_its_inputs(tmp
 
 def test_a_compaction_never_commits_between_a_builds_segment_and_its_marks(tmp_path,
                                                                             monkeypatch):
-    """What a commit over a compaction once repaired cannot happen: a compaction commits a
-    run's entries only under the run's lock, which the build holds through its marks."""
+    """A compaction commits a run's entries only under the run's lock, which the build holds
+    through its marks, so it never lands between the two."""
     campaign = tmp_path / "camp"
     make_runs(campaign, [10, 11])
     build(str(campaign), tables=["metrics"])
@@ -201,7 +201,8 @@ def test_a_run_built_after_a_compaction_planned_it_is_left_with_its_entry(tmp_pa
     build(str(campaign), tables=["metrics"])
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,5.0\n10,6.0\n")
     report = compact(str(campaign))
-    assert done and report.compacted == {"metrics": 2}
+    assert done and report.compacted == {"metrics": 1}
+    assert report.left == {"metrics": ["cfg/10"]}, "a run left is said so, not counted"
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert _run(campaign, "cfg/11")["compacted"]
@@ -218,7 +219,8 @@ def test_a_carried_run_built_after_a_compaction_planned_it_keeps_its_entry(tmp_p
     build(str(campaign), tables=["metrics"], runs=["cfg/12"])
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,7.0\n10,8.0\n")
     report = compact(str(campaign))
-    assert done and report.compacted == {"metrics": 3}
+    assert done and report.compacted == {"metrics": 2}
+    assert report.left == {"metrics": ["cfg/10"]}
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     named_files_exist(campaign)
@@ -306,7 +308,8 @@ def test_a_run_built_while_parts_are_merged_keeps_its_entry(tmp_path, monkeypatc
     part = _part(tmp_path, campaign, 12)
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,7.0\n10,8.0\n")
     report = merge(str(campaign), [part])
-    assert done and report.compacted == {"metrics": 3}
+    assert done and report.compacted == {"metrics": 2}
+    assert report.left == {"metrics": ["cfg/10"]}
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert _run(campaign, "cfg/12")["compacted"]
@@ -429,6 +432,31 @@ def test_a_segment_its_committer_left_unmarked_goes_with_its_file(tmp_path):
     assert dead not in {p.stem for p in (root / SEGMENTS_DIR).iterdir()}
     assert not orphan.exists()
     assert _run(campaign)["rows"] == 1
+    named_files_exist(campaign)
+
+
+def test_a_dead_committers_segment_goes_after_its_run_was_committed_again(tmp_path):
+    """The run was committed again after its committer died: the segment is older than the
+    run's head, never marked, and no reader takes an entry from it; it goes with its file."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = Path(cache_root(str(campaign)))
+    entry = dict(_run(campaign))
+    orphan = root / "tables" / "other" / "cfg" / "10-deadbeef0000.parquet"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes((root / entry["files"][0]).read_bytes())
+    dead = tables._new_seq([tables.head(str(campaign), "cfg/10")])
+    tables._write_json(str(root / SEGMENTS_DIR / f"{dead}.json"), {
+        "version": tables.CATALOG_VERSION,
+        "tables": {"other": {"runs": {"cfg/10": {**entry, "files": [
+            str(orphan.relative_to(root))]}}}}})
+    _rebuilt(campaign, "run,value\n10,7.0\n10,8.0\n")
+    assert tables.head(str(campaign), "cfg/10") > dead
+    drop_superseded(str(campaign))
+    assert dead not in {p.stem for p in (root / SEGMENTS_DIR).iterdir()}
+    assert not orphan.exists()
+    assert "other" not in read_manifest(str(campaign))["tables"], "a whole read takes none"
     named_files_exist(campaign)
 
 
