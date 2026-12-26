@@ -456,12 +456,15 @@ def test_a_bulk_build_whose_commit_a_clear_refused_says_so(tmp_path, monkeypatch
 
 # -- a listing behind a commit --------------------------------------------------------------
 
-def _listing_behind(monkeypatch, campaign, hidden: str) -> None:
-    """Directory listings that do not show segment *hidden* yet, as a shared volume may serve
-    them right after another host renamed it into place; a lookup by name finds it."""
+def _listing_behind(monkeypatch, campaign, hidden: str, marks_only: bool = False) -> None:
+    """Directory listings that do not show segment *hidden* yet -- or only its run's marks --
+    as a shared volume may serve them right after another host renamed it into place; a
+    lookup by name finds it."""
     real = tables._listing
 
     def listing(directory):
+        if marks_only and os.path.basename(directory) == SEGMENTS_DIR:
+            return real(directory)
         return [name for name in real(directory) if name != hidden]
 
     monkeypatch.setattr(tables, "_listing", listing)
@@ -480,7 +483,7 @@ def test_a_sweep_behind_a_listing_drops_nothing_of_that_run(tmp_path, monkeypatc
     make_runs(campaign, [10, 11])
     build(str(campaign), tables=["metrics"])
     newest = _rebuilt(campaign, "run,value\n10,7.0\n10,8.0\n")
-    _listing_behind(monkeypatch, campaign, newest)
+    _listing_behind(monkeypatch, campaign, newest, marks_only=True)
     drop_superseded(str(campaign))
     monkeypatch.undo()
     assert (Path(cache_root(str(campaign))) / SEGMENTS_DIR / f"{newest}.json").is_file()

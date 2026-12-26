@@ -907,11 +907,18 @@ taken in this order and each re-entrant within a thread:
   its runs not built (``CatalogCleared``);
 * a **live run's lock**: the entries a session following the run keeps in a file of their own.
 
-Two rules follow, and every actor holds them. A run's entries are committed, and a file one of
-them names is moved into place or deleted, only under that run's lock, so a build, which holds
-it from reading the run's catalog to committing, never finds a file it read removed. A segment
-is dropped and the files only it names are deleted under the same locks, so no committer finds
-the files of a dropped segment and commits over them.
+Each commit also writes the run's **head**, the name of the newest segment it committed for
+the run (``tables.head``), in place under the run's lock, the catalog lock for campaign-wide
+entries. Read by name under that lock it is current where a directory listing of a shared
+volume may still lag a rename by another host.
+
+Three rules follow, and every actor holds them. A run's entries are committed, and a file one
+of them names is moved into place or deleted, only under that run's lock, so a build, which
+holds it from reading the run's catalog to committing, never finds a file it read removed. A
+segment is dropped and the files only it names are deleted under the same locks, so no
+committer finds the files of a dropped segment and commits over them. And no decision to drop
+or delete rests on a listing alone: a listing behind a run's head delays a read, a build or a
+sweep, and never loses a file or a segment.
 
 .. list-table::
    :header-rows: 1
@@ -930,7 +937,8 @@ the files of a dropped segment and commits over them.
      - run lock, clear guard
      - run lock, clear guard
      - the files it superseded: run lock, after the commit
-     - generation read under the run lock before it read the catalog
+     - generation read under the run lock before it read the catalog; its segment is
+       named above the run's head, and it deletes only what the entry it read named
    * - A commit over a compaction
      - does not occur
      - --
@@ -946,14 +954,16 @@ the files of a dropped segment and commits over them.
      - files: catalog lock; each folded run: its lock, one segment for all tables
      - a folded run's files: catalog and run lock; the earlier compacted file: catalog lock,
        once every run it held was locked
-     - generation; per run, that its entry is the one planned, else the run is left
+     - generation; per run, that its head is the one it planned from and its entry the
+       planned one, else the run is left
    * - A merge (``compact.merge``)
      - none (from the parts' directories)
      - catalog and run lock
      - catalog lock, then each run's lock in turn
      - as a compaction
      - as a compaction
-     - generation; per run, that its entry is the one planned, else its part is left
+     - generation; per run, that its head is the one it planned from and its entry the
+       planned one, else its part is left
    * - The adoption of a part (``compact.adopt``)
      - none (built elsewhere)
      - run lock, clear guard
@@ -967,14 +977,16 @@ the files of a dropped segment and commits over them.
      - run lock, clear guard (``finalise``)
      - parts: live lock, clear guard; ``finalise``: run lock, clear guard
      - parts: after ``finalise`` commits, run lock
-     - generation read when it began
+     - generation read when it began; it deletes only the parts its own live entry
+       named, read by name
    * - The live watcher's final commits (``live.Watcher``)
      - none (new names)
      - none
      - run lock, clear guard
      - run lock, clear guard; then its live entries, live lock
      - what its entries named before: run lock, after the commit
-     - generation read before it derived
+     - generation read before it derived; it deletes only what its live entries named,
+       read by name
    * - A campaign-wide table (``run_health``, an imported export)
      - catalog lock
      - catalog lock
@@ -989,15 +1001,17 @@ the files of a dropped segment and commits over them.
      - --
      - a segment, its marks first, and the files only it names: catalog lock and the
        locks of its runs, together
-     - its runs' entries read again; a segment whose run's lock another holds waits for the
-       next sweep; one still unmarked under the lock lost its committer and goes
+     - per run, that the newest mark listed is its head, else the run waits for the next
+       sweep, as does one whose lock another holds; superseded: a newer segment, read, wins
+       for each entry; abandoned: a mark looked up by name is missing and the segment is
+       newer than the run's head
    * - A clear (``tables.clear_catalog``)
      - --
      - --
      - --
      - a new generation: catalog lock, clear guard whole
-     - every table and segment, marks first: catalog lock, clear guard whole
-     - none
+     - every table and segment, marks first, and the heads: catalog lock, clear guard whole
+     - none: it removes everything, as asked
 
 A run's lock is held by a running build for as long as it decodes, so a compaction or a
 merge waits for the builds of the runs it holds; the sweep never waits, and a reader takes no
