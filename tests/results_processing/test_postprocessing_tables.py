@@ -396,4 +396,3 @@ def test_a_pass_that_stops_part_way_leaves_no_table_read_from_the_file_before(tm
             runs)
     entries = _manifest(root)["tables"]["doubled"]["runs"]
     assert not any(entries[r.key]["complete"] for r in runs), "read as current from before"
-

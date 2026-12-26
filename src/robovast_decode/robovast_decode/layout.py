@@ -29,7 +29,7 @@ import yaml
 #: PyYAML's C parser where it is built: the job-link manifest is read on every query and every
 #: recording's ``metadata.yaml`` on every listing, and the pure-Python parser spends most of their
 #: time on a campaign of hundreds of runs.
-YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)  # pylint: disable=invalid-name
 
 #: What the main container is called. The runtime container is ``robovast`` (the pod's
 #: container) -- NOT ``scenario``, which is the container plan's

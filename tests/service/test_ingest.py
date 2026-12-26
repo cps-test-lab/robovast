@@ -687,8 +687,6 @@ def test_a_dot_rooted_archive_extracts_under_its_campaign_name(tmp_path):
 def test_a_search_trace_is_no_configuration_to_a_rebuilt_store(campaign):
     """``_search/`` holds what a search derived per batch, not runs: neither the walk for
     configurations nor a store rebuilt from the results tree takes it for one."""
-    import sqlite3
-
     from robovast.common.campaign_data import list_config_dirs
     from robovast.common.campaign_index import build_campaign_store
 
