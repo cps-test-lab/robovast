@@ -367,8 +367,8 @@ def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(
     def measured(self, tag, config_names):
         tally = {"read": 0, "written": 0}
 
-        def counting_open(file, mode="r", *args, **kwargs):
-            fh = real_open(file, mode, *args, **kwargs)
+        def counting_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
             if isinstance(file, (str, bytes, os.PathLike)) and is_catalog(file, cache):
                 return _Counting(fh, tally)
             return fh

@@ -314,10 +314,7 @@ def test_runs_given_as_a_generator_are_built_and_entered(campaign, tmp_path, mon
 def test_a_clear_while_a_batch_is_built_in_jobs_enters_none_of_its_parts(campaign, tmp_path,
                                                                          monkeypatch):
     """A clear after the parts were planned refuses them, even when they were delivered."""
-    import pytest
-
     from robovast_decode.tables import CatalogCleared, clear_catalog
-    from robovast.results_processing import table_parts
 
     cluster = _Cluster(campaign, tmp_path)
     real = table_parts._delivered
