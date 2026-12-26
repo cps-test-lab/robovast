@@ -414,8 +414,8 @@ def _commit_held(campaign_dir: str, held: List[Tuple[_Plan, _Written]], manifest
     saying it is compacted finds the file holding its rows. Then each run the files hold, in
     turn, holding its lock: the run's :func:`~robovast_decode.tables.head` is still the one
     *heads* planned from, and its entries still the planned ones -- or it is left, so no
-    listing behind a commit replaces what that commit entered; a run folded now gets one segment for every table, and its run files go
-    under the same lock. A carried run keeps its entry. The files the plans replaced last,
+    listing behind a commit replaces what that commit entered; a run folded now gets one
+    segment for every table, and its run files go under the same lock. A carried run keeps its entry. The files the plans replaced last,
     once every run they held was locked, so no build still reads one.
 
     *entries* gives the entry a run gets for a table (``None``: it keeps its own), by default
