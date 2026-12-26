@@ -357,20 +357,18 @@ def plugin_groups(config: Optional[dict]) -> Dict[str, list]:
 
 def build(campaign_dir: str, tables: Optional[Iterable[str]] = None,
           runs: Optional[Iterable[str]] = None, config: Optional[dict] = None,
-          force: bool = False, catalog=None) -> BuildReport:
+          force: bool = False) -> BuildReport:
     """Build *tables* (every one the recordings can give, for ``None``) for *runs*.
 
     *runs* are ``config/run`` keys (every run, for ``None``); *config* is the campaign's
     decoder configuration (``{"groups": [...]}``). A table already built for a run from the
     same source bytes by this decoder version is left alone unless *force*.
 
-    *catalog* holds the entries the build reads and records into: the campaign's catalog,
-    one segment committed per run (:class:`~robovast_decode.tables.FileCatalog`, the
-    default), or one run's entries in memory (:class:`~robovast_decode.tables.RunCatalog`)
-    for a bulk build that commits them together.
+    Each run's entries are read and recorded through a
+    :class:`~robovast_decode.tables.FileCatalog`, one segment committed per run.
     """
     campaign_dir = os.path.abspath(campaign_dir)
-    catalog = catalog or FileCatalog(campaign_dir)
+    catalog = FileCatalog(campaign_dir)
     campaign_id = os.path.basename(campaign_dir)
     wanted_runs = set(runs) if runs is not None else None
     derived_wanted = [t for t in DERIVED if tables is None or t in tables]

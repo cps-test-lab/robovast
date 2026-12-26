@@ -72,8 +72,9 @@ from .framing import Channel, McapTail, Message, Metadata, Schema
 from .handlers import Handler, HandlerError, Videos
 from .layout import decoder_config
 from .registry import INFRA_BAG, ROQSIM_BAG, SCENARIO_BAG, narrow, plan_for
-from .tables import (LIVE_STALE_S, cache_root, commit_segment, committed_since, live_update,
-                     read_manifest, record_run_absent, record_run_table, remove_files,
+from .tables import (LIVE_STALE_S, CatalogCleared, cache_root, commit_segment, committed_since,
+                     committing, generation, live_update,
+                     read_manifest, record_run_absent, record_run_table, remove_files, run_lock,
                      run_part_path, run_table_path, write_table)
 
 _LOG = logging.getLogger(__name__)
@@ -389,6 +390,8 @@ class PartWriter:
         self._since: Optional[float] = None
         #: Set by :meth:`finalise`.
         self.finalised = False
+        #: The catalog's generation when this writer began: a clear since removed its parts.
+        self._generation = generation(self.campaign_dir)
 
     @property
     def parts(self) -> Dict[str, List[str]]:
@@ -432,6 +435,21 @@ class PartWriter:
             return []
         now = time.time()
         superseded: List[str] = []
+        try:
+            with committing(self.campaign_dir, self._generation,
+                            [rel for _, rel, _ in written], [self.key]):
+                superseded = self._record(new, now, sources, incomplete)
+        except CatalogCleared as exc:
+            raise LostOwnership(f"{self.key}: {exc}") from None
+        if self._since is None:
+            self._since = now
+        remove_files(self.campaign_dir, superseded)
+        return [rel for _, rel, _ in written]
+
+    def _record(self, new: Dict[str, tuple], now: float, sources: Optional[dict],
+                incomplete: Optional[Dict[str, str]]) -> List[str]:
+        """Name the parts in the run's live entries; the files they named before."""
+        superseded: List[str] = []
         with live_update(self.campaign_dir, self.key) as manifest:
             if self._since is not None:
                 taken = committed_since(self.campaign_dir, self.key, self._parts, self._since)
@@ -455,10 +473,7 @@ class PartWriter:
                     manifest, table, self.key, files=self._parts[table], rows=self._rows[table],
                     schema=self._schemas[table], sources=dict(sources or {}), complete=False,
                     live=now, reason=(incomplete or {}).get(table))
-        if self._since is None:
-            self._since = now
-        remove_files(self.campaign_dir, superseded)
-        return [rel for _, rel, _ in written]
+        return superseded
 
     def finalise(self, sources: Optional[dict] = None,
                  failed: Optional[Dict[str, str]] = None,
@@ -502,14 +517,16 @@ class PartWriter:
             record_run_absent(manifest, table, self.key, sources=dict(sources or {}),
                               complete=True, reason=reason, known=True)
             superseded += [p for p in self._parts.get(table, []) if p not in superseded]
-        # Committed, the final entries are newer than the live ones; then the live ones go.
-        commit_segment(self.campaign_dir, manifest)
-        with live_update(self.campaign_dir, self.key) as live:
-            for table in set(manifest["tables"]) | set(self._parts):
-                live["tables"].get(table, {}).get("runs", {}).pop(self.key, None)
-        remove_files(self.campaign_dir, superseded)
-        self._parts = {}
+        # Committed, the final entries are newer than the live ones; then the live ones go,
+        # and the parts, under the run's lock.
         self.finalised = True
+        parts, self._parts = self._parts, {}
+        with run_lock(self.campaign_dir, self.key):
+            commit_segment(self.campaign_dir, manifest, since=self._generation)
+            with live_update(self.campaign_dir, self.key) as live:
+                for table in set(manifest["tables"]) | set(parts):
+                    live["tables"].get(table, {}).get("runs", {}).pop(self.key, None)
+            remove_files(self.campaign_dir, superseded)
         return [rel for _, rel, _ in final]
 
 
@@ -842,8 +859,13 @@ class Watcher:
                 if writer is not None:
                     for batch in final:
                         writer.append(batch)
-                    writer.finalise(session.sources(), failed=session.failed,
-                                    incomplete=session.incomplete)
+                    try:
+                        writer.finalise(session.sources(), failed=session.failed,
+                                        incomplete=session.incomplete)
+                    except CatalogCleared as exc:
+                        # The tables were cleared under it: a build makes them when read.
+                        _LOG.warning("%s: the run's tables are not entered: %s",
+                                     live.run.key, exc)
                 live.following.remove(following)
                 continue
             if writer is not None and now - following.last_write >= self.part_s:
@@ -914,6 +936,7 @@ class Watcher:
         """
         deriving = live.derived
         run = live.run
+        since = generation(self.campaign_dir)
         manifest = read_manifest(self.campaign_dir, keys=[run.key])
         sources = derived_sources(self.campaign_dir, run, manifest)
         tables = [t for t in DERIVED if t in deriving.tables]
@@ -954,20 +977,30 @@ class Watcher:
                         into, table, run.key, files=[rel], rows=rows.num_rows,
                         schema=rows.schema, sources=sources, complete=complete, live=stamp))
 
-        if final:
-            # Committed as a build would have, then taken out of the live entries.
-            fragment = {"schemas": {}, "tables": {}}
-            record(fragment)
-            commit_segment(self.campaign_dir, fragment)
-            with live_update(self.campaign_dir, run.key) as held:
-                for table, rel, _rows in written:
-                    before = held["tables"].get(table, {}).get("runs", {}).pop(run.key, None)
-                    superseded.extend(f for f in (before or {}).get("files") or []
-                                      if f != rel)
-        else:
-            with live_update(self.campaign_dir, run.key) as held:
-                record(held)
-        remove_files(self.campaign_dir, superseded)
+        files = [rel for _table, rel, _rows in written if rel is not None]
+        try:
+            if final:
+                # Committed as a build would have, then taken out of the live entries.
+                fragment = {"schemas": {}, "tables": {}}
+                record(fragment)
+                with run_lock(self.campaign_dir, run.key):
+                    commit_segment(self.campaign_dir, fragment, since=since)
+                    with live_update(self.campaign_dir, run.key) as held:
+                        for table, rel, _rows in written:
+                            before = held["tables"].get(table, {}).get("runs", {}).pop(
+                                run.key, None)
+                            superseded.extend(f for f in (before or {}).get("files") or []
+                                              if f != rel)
+                    remove_files(self.campaign_dir, superseded)
+            else:
+                with committing(self.campaign_dir, since, files, [run.key]), \
+                        live_update(self.campaign_dir, run.key) as held:
+                    record(held)
+                remove_files(self.campaign_dir, superseded)
+        except CatalogCleared as exc:
+            # Its files are gone with the tables: a build makes the run's tables when they
+            # are next read.
+            _LOG.warning("%s: the derived tables are not entered: %s", run.key, exc)
         deriving.dirty = False
         deriving.last_run = time.monotonic()
         deriving.finalised = final

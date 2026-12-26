@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A finished campaign's tables are merged into one file each, and no row changes."""
 
-import json
 import os
-import re
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,8 +11,8 @@ import pytest
 from robovast_decode.build import build, find_runs
 from robovast_decode.layout import decoder_config
 from robovast_decode.compact import compact
-from robovast_decode.tables import (CONTEXT_COLUMNS, RunCatalog, cache_root, merge_fragments,
-                                    read_manifest, read_run_table, run_fragment, compacted_runs)
+from robovast_decode.tables import (CONTEXT_COLUMNS, cache_root, compacted_runs, read_manifest,
+                                    read_run_table)
 
 from .conftest import make_campaign
 
@@ -145,28 +143,6 @@ def test_a_derived_table_of_a_compacted_run_is_built_from_the_compacted_inputs(c
           config=config)
     for table, rows in derived.items():
         assert _rows(campaign, table) == rows, table
-
-
-def test_a_run_built_against_its_entries_in_memory_enters_what_a_file_build_does(tmp_path):
-    on_file = tmp_path / "a" / "nav-2026-01-01-00000000"
-    in_memory = tmp_path / "b" / "nav-2026-01-01-00000000"
-    for root in (on_file, in_memory):
-        make_campaign(root, runs=RUNS)
-    build(str(on_file), tables=["poses", "rosbag2_collision"])
-    fragments = []
-    for run in find_runs(str(in_memory)):
-        catalog = RunCatalog(run_fragment(read_manifest(str(in_memory)), run.key))
-        build(str(in_memory), tables=["poses", "rosbag2_collision"], runs=[run.key],
-              catalog=catalog)
-        fragments.append(catalog.manifest)
-    manifest = read_manifest(str(in_memory))
-    merge_fragments(manifest, fragments)
-    expected = read_manifest(str(on_file))
-    # Every build names its run's file anew: the entries agree but for those names.
-    def named(tables):
-        return re.sub(r"-[0-9a-f]{12}\.parquet", ".parquet", json.dumps(tables, sort_keys=True))
-    assert named(manifest["tables"]) == named(expected["tables"])
-    assert manifest["schemas"] == expected["schemas"]
 
 
 def test_runs_whose_columns_cannot_be_unified_are_left_and_reported(campaign):

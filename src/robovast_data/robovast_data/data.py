@@ -43,7 +43,7 @@ import yaml
 from robovast_decode import DATA_CONTRACT
 from robovast_decode.layout import STORE
 from robovast_decode.runs import RUNS_TABLE
-from robovast_decode.tables import (cache_root, campaign_table_path, commit_segment,
+from robovast_decode.tables import (cache_root, campaign_table_path, commit_segment, generation,
                                     manifest_lock, read_manifest, record_campaign_table)
 
 from . import bulk
@@ -112,6 +112,7 @@ def _exported_campaign(export_dir: str) -> str:
             f"{export_dir} is an export without the campaign's records (made with "
             f"--no-records); nothing can be read from it without {export['campaign_id']}/{STORE}")
     with manifest_lock(campaign_dir):
+        since = generation(campaign_dir)
         manifest = read_manifest(campaign_dir)
         segment = {"schemas": {}, "tables": {}}
         for table, entry in export.get("tables", {}).items():
@@ -134,7 +135,7 @@ def _exported_campaign(export_dir: str) -> str:
                 schema=pq.read_schema(target),
                 sources={f"export:{export.get('export_id', '')}": int(entry.get("rows", 0))},
                 runs=held.group_by(["config_name", "run_id"]).aggregate([]).num_rows)
-        commit_segment(campaign_dir, segment)
+        commit_segment(campaign_dir, segment, since)
     return campaign_dir
 
 

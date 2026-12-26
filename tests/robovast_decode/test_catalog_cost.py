@@ -71,7 +71,7 @@ def is_catalog(path, cache: str) -> bool:
     if not path.startswith(cache + os.sep):
         return False
     rel = os.path.relpath(path, cache)
-    if rel.split(os.sep)[0] in (".locks",) or os.path.basename(rel) == ".lock":
+    if rel.split(os.sep, maxsplit=1)[0] in (".locks",) or os.path.basename(rel) == ".lock":
         return False
     return ".parquet" not in os.path.basename(rel)
 
@@ -81,8 +81,8 @@ def catalog_bytes(monkeypatch, cache: str):
     tally = {"read": 0, "written": 0}
     real_open = builtins.open
 
-    def counting_open(file, mode="r", *args, **kwargs):
-        fh = real_open(file, mode, *args, **kwargs)
+    def counting_open(file, *args, **kwargs):
+        fh = real_open(file, *args, **kwargs)
         if isinstance(file, (str, bytes, os.PathLike)) and is_catalog(file, cache):
             return _Counting(fh, tally)
         return fh

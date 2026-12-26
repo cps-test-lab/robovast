@@ -54,7 +54,6 @@ from __future__ import annotations
 import multiprocessing
 import os
 import threading
-import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -70,10 +69,8 @@ from robovast_decode.layout import decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
-from robovast_decode.tables import (CLEARED, LIVE_STALE_S, TABLES_DIR, CatalogCleared,
-                                    RunCatalog, cache_root, commit_segment, compacted_runs,
-                                    generation, read_manifest, remove_files, run_fragment,
-                                    schema_of, written_here)
+from robovast_decode.tables import (CLEARED, LIVE_STALE_S, TABLES_DIR, cache_root,
+                                    compacted_runs, read_manifest, schema_of, written_here)
 
 from . import record, views
 from .statement import Narrowing, QueryError, Statement, parse
@@ -87,10 +84,6 @@ RECORD_SCHEMA = "campaign"
 #: Up to this many runs to build, a build runs in this process: starting worker processes
 #: costs more than it saves.
 _IN_PROCESS = 2
-
-#: While worker processes build, what they built is committed at most this often, a segment
-#: per run: a reader sees progress, and the parent commits in a few passes, not after each run.
-_MERGE_EVERY_S = 2.0
 
 _MACROS = (
     "CREATE MACRO percentile(v, p) AS quantile_cont(v, greatest(0, least(100, p)) / 100.0)",
@@ -188,45 +181,11 @@ def _read_parquet(files: List[str]) -> str:
     return "read_parquet([" + ", ".join(_quote(f) for f in files) + "], union_by_name = true)"
 
 
-def _build_one(campaign_dir: str, tables: Sequence[str], run_key: str, config: dict,
-               fragment: dict):
-    """One run's build in a worker process, against its own entries in memory; what it
-    entered, for the parent to merge."""
-    catalog = RunCatalog(fragment)
-    build(campaign_dir, tables=list(tables), runs=[run_key], config=config, catalog=catalog)
-    return campaign_dir, catalog.changed(), catalog.superseded
-
-
-class _Merger:
-    """What worker processes built, committed to each campaign's catalog a segment at a time."""
-
-    def __init__(self, generations: Dict[str, str]):
-        #: ``{campaign dir: the generation its runs were built in}``: what a clear since
-        #: removed is not committed.
-        self.generations = generations
-        #: ``(campaign dir, run key)`` of the runs a clear refused the commit of.
-        self.cleared: set = set()
-        self.pending: Dict[str, List[Tuple[dict, List[str]]]] = {}
-        self.last = time.monotonic()
-
-    def add(self, campaign_dir: str, fragment: dict, superseded: List[str]) -> None:
-        self.pending.setdefault(campaign_dir, []).append((fragment, superseded))
-        if time.monotonic() - self.last >= _MERGE_EVERY_S:
-            self.flush()
-
-    def flush(self) -> None:
-        # A segment per run, as a build in this process commits it: a reader of one run, or
-        # the next build of one, then reads that run's entries and not its batch-mates'.
-        for campaign_dir, done in self.pending.items():
-            for fragment, superseded in done:
-                try:
-                    commit_segment(campaign_dir, fragment, since=self.generations[campaign_dir])
-                except CatalogCleared as exc:
-                    self.cleared.update((campaign_dir, key) for key in exc.runs)
-                else:
-                    remove_files(campaign_dir, superseded)
-        self.pending.clear()
-        self.last = time.monotonic()
+def _build_one(campaign_dir: str, tables: Sequence[str], run_key: str, config: dict) -> bool:
+    """One run's build in a worker process, committed there under the run's lock as a build
+    in this process commits it; whether a clear refused what it built."""
+    report = build(campaign_dir, tables=list(tables), runs=[run_key], config=config)
+    return any(failed.get(run_key) == CLEARED for failed in report.failed.values())
 
 
 class Engine:
@@ -303,8 +262,7 @@ class Engine:
                         continue
                     todo.append(table)
                 if todo:
-                    work.append((scope, config, run.key, tuple(todo),
-                                 run_fragment(manifest, run.key)))
+                    work.append((scope, config, run.key, tuple(todo)))
         self._run_builds(work)
         return self._problems(demanded)
 
@@ -313,31 +271,24 @@ class Engine:
         if not total:
             return
         if self.workers <= 1 or total <= _IN_PROCESS:
-            for done, (scope, config, key, todo, _) in enumerate(work, 1):
-                report = build(scope.campaign_dir, tables=list(todo), runs=[key], config=config)
-                if any(failed.get(key) == CLEARED for failed in report.failed.values()):
+            for done, (scope, config, key, todo) in enumerate(work, 1):
+                if _build_one(scope.campaign_dir, todo, key, config):
                     self._cleared.add((scope.campaign_dir, key))
                 if self.progress:
                     self.progress(done, total)
             return
-        merger = _Merger({scope.campaign_dir: generation(scope.campaign_dir)
-                          for scope, *_rest in work})
         # Spawned, not forked: the caller may hold DuckDB's threads, which a fork copies
         # mid-flight.
-        try:
-            with ProcessPoolExecutor(max_workers=min(self.workers, total),
-                                     mp_context=multiprocessing.get_context("spawn")) as pool:
-                futures = [pool.submit(_build_one, scope.campaign_dir, todo, key, config,
-                                       fragment)
-                           for scope, config, key, todo, fragment in work]
-                for done, future in enumerate(as_completed(futures), 1):
-                    merger.add(*future.result())
-                    if self.progress:
-                        self.progress(done, total)
-        finally:
-            # What finished is entered even when a worker failed, so it is not built again.
-            merger.flush()
-            self._cleared |= merger.cleared
+        with ProcessPoolExecutor(max_workers=min(self.workers, total),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            futures = {pool.submit(_build_one, scope.campaign_dir, todo, key, config):
+                       (scope.campaign_dir, key)
+                       for scope, config, key, todo in work}
+            for done, future in enumerate(as_completed(futures), 1):
+                if future.result():
+                    self._cleared.add(futures[future])
+                if self.progress:
+                    self.progress(done, total)
 
     def build(self, tables: Optional[Iterable[str]] = None, *, compact: bool = True,
               progress: Optional[Callable[[str, int, int], None]] = None) -> "Built":

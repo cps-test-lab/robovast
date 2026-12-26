@@ -8,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from robovast_decode.tables import (SEGMENTS_DIR, cache_root, commit_segment, read_manifest,
-                                    record_run_table, write_table)
+from robovast_decode.tables import (SEGMENTS_DIR, cache_root, commit_segment, generation,
+                                    read_manifest, record_run_table, write_table)
 
 
 def test_writers_of_the_same_table_do_not_rename_each_others_files(tmp_path):
@@ -38,7 +38,7 @@ def test_writers_of_the_catalog_each_add_a_whole_segment(tmp_path):
         fragment = {"schemas": {}, "tables": {}}
         record_run_table(fragment, "t", f"cfg/{n}", files=[f"tables/t/cfg/{n}.parquet"],
                          rows=1, schema=schema, sources={}, complete=True)
-        commit_segment(campaign, fragment)
+        commit_segment(campaign, fragment, generation(campaign))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(write, range(32)))
