@@ -847,15 +847,20 @@ database beside them. SQL is answered over the directory itself:
   bulk build's workers — and never changes one that exists; for a table and a run the
   newest segment wins. Each run is marked with the segments that hold it, so reading or
   building one run reads that run's segments and the few holding campaign-wide entries,
-  whatever the campaign holds, and adding one takes no lock on the campaign. Schemas are
-  stored once by content.
+  whatever the campaign holds, and adding one takes that run's lock, not the campaign's
+  (:ref:`catalog-protocol`). Schemas are stored once by content. A process keeps the last
+  ``HELD_SEGMENTS`` segments it parsed; a whole-campaign read of a catalog holding more
+  parses the rest from disk each time, a cost in the segments, not in the rows.
 * **A finished campaign's table is compacted into one file** (:mod:`robovast_decode.compact`): the
   final run files merged, rows unchanged and in run order, and each compacted run's entry kept,
   naming no file of its own. A compacted run written again has its own file, and a view reads
   that run from there and every other from the compacted file; the next compaction folds it back in.
-  Compaction commits each table's file in a small campaign-wide segment and every run's
-  entries in a segment of the run's own, then drops the segments nothing is read from any
-  more, so reading or building one run costs that run's entries after compaction too.
+  Compaction writes every table's file first, then commits the files in one campaign-wide
+  segment and each run it folded in one segment of the run's own, for all its tables; a run
+  it carries over from an earlier compaction gets none. It then drops the segments nothing is
+  read from any more, so a compacted campaign holds about one segment per run, and reading or
+  building one run costs that run's entries after compaction too. Until it commits, the
+  campaign holds both the run files and the compacted ones.
 * **Queries run in-process on DuckDB** (:mod:`robovast_data.engine`), over views defined
   per query from the catalog, never from a directory listing of tables — so a table being
   rewritten is seen whole or not at all.
@@ -885,6 +890,119 @@ table files (``campaign_archive.download_skip``), but not a live run's entries, 
 without building anything;
 wherever it lands, an entry another decoder version wrote is not current there and is built
 again from the records, and ``--raw`` leaves the cache out altogether.
+
+.. _catalog-protocol:
+
+Who changes the catalog, and under which lock
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Four locks order every change of a campaign's catalog (:mod:`robovast_decode.tables`), always
+taken in this order and each re-entrant within a thread:
+
+* the **catalog lock** (``manifest_lock``): a change of the campaign as a whole;
+* a **run's lock** (``run_lock``), several in run-key order: one run's entries and files;
+* the **clear guard**, shared by every commit and taken whole by a clear, and the
+  **generation** a clear writes anew: a writer reads the generation before it writes its files
+  and, holding the guard, commits only while it is the same, else removes its files and reports
+  its runs not built (``CatalogCleared``);
+* a **live run's lock**: the entries a session following the run keeps in a file of their own.
+
+Two rules follow, and every actor holds them. A run's entries are committed, and a file one of
+them names is moved into place or deleted, only under that run's lock, so a build, which holds
+it from reading the run's catalog to committing, never finds a file it read removed. A segment
+is dropped and the files only it names are deleted under the same locks, so no committer finds
+the files of a dropped segment and commits over them.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 14 14 14 14 14 16
+
+   * - Actor
+     - Writes its files
+     - Moves them into place
+     - Marks its runs
+     - Commits
+     - Deletes
+     - Checks, holding the lock
+   * - A build's commit (``build.build``, a query's worker processes)
+     - run lock
+     - run lock (each file a new name)
+     - run lock, clear guard
+     - run lock, clear guard
+     - the files it superseded: run lock, after the commit
+     - generation read under the run lock before it read the catalog
+   * - A commit over a compaction
+     - does not occur
+     - --
+     - --
+     - --
+     - --
+     - a compaction commits a run's entries only under its lock, so never between a
+       build's segment and its marks
+   * - A compaction (``compact.compact``)
+     - none (new names; a run file gone meanwhile leaves its table)
+     - none
+     - catalog lock, then each run's lock in turn
+     - files: catalog lock; each folded run: its lock, one segment for all tables
+     - a folded run's files: catalog and run lock; the earlier compacted file: catalog lock,
+       once every run it held was locked
+     - generation; per run, that its entry is the one planned, else the run is left
+   * - A merge (``compact.merge``)
+     - none (from the parts' directories)
+     - catalog and run lock
+     - catalog lock, then each run's lock in turn
+     - as a compaction
+     - as a compaction
+     - generation; per run, that its entry is the one planned, else its part is left
+   * - The adoption of a part (``compact.adopt``)
+     - none (built elsewhere)
+     - run lock, clear guard
+     - run lock, clear guard
+     - run lock, clear guard, one segment per run
+     - none
+     - generation the part was planned in
+   * - The live part writer (``live.PartWriter``)
+     - none (its run's parts, which only it writes)
+     - none
+     - run lock, clear guard (``finalise``)
+     - parts: live lock, clear guard; ``finalise``: run lock, clear guard
+     - parts: after ``finalise`` commits, run lock
+     - generation read when it began
+   * - The live watcher's final commits (``live.Watcher``)
+     - none (new names)
+     - none
+     - run lock, clear guard
+     - run lock, clear guard; then its live entries, live lock
+     - what its entries named before: run lock, after the commit
+     - generation read before it derived
+   * - A campaign-wide table (``run_health``, an imported export)
+     - catalog lock
+     - catalog lock
+     - catalog lock, clear guard
+     - catalog lock, clear guard
+     - none
+     - generation
+   * - The sweep of superseded and abandoned segments (``tables.drop_superseded``)
+     - --
+     - --
+     - --
+     - --
+     - a segment, its marks first, and the files only it names: catalog lock and the
+       locks of its runs, together
+     - its runs' entries read again; a segment whose run's lock another holds waits for the
+       next sweep; one still unmarked under the lock lost its committer and goes
+   * - A clear (``tables.clear_catalog``)
+     - --
+     - --
+     - --
+     - a new generation: catalog lock, clear guard whole
+     - every table and segment, marks first: catalog lock, clear guard whole
+     - none
+
+A run's lock is held by a running build for as long as it decodes, so a compaction or a
+merge waits for the builds of the runs it holds; the sweep never waits, and a reader takes no
+lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
+when one is gone: a segment is dropped only after its marks.
 
 .. _data-contract:
 
