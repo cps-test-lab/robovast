@@ -247,15 +247,15 @@ def merge_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]], *,
 
 
 def adopt_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]],
-                only: Optional[Iterable[str]] = None) -> List[str]:
+                only: Optional[Iterable[str]] = None, since: Optional[str] = None) -> List[str]:
     """Enter the delivered *parts*, built without compacting, as segments of the campaign's
     catalog; the run keys entered. Nothing of the campaign is written again, so this costs
     the parts' runs, whatever the campaign holds (:func:`robovast_decode.compact.adopt`).
-    *only* enters those runs and leaves the job-mates a part built beside them.
-    The parts' deliveries are removed."""
+    *only* enters those runs and leaves the job-mates a part built beside them; *since* is
+    the catalog's generation the parts were planned in. The parts' deliveries are removed."""
     from robovast_decode.compact import adopt  # pylint: disable=import-outside-toplevel
     roots = _delivered(campaign_dir, parts)
-    adopted = adopt(campaign_dir, roots, only=only)
+    adopted = adopt(campaign_dir, roots, only=only, since=since)
     _remove_delivered(campaign_dir, roots)
     return adopted
 

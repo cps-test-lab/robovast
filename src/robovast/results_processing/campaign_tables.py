@@ -58,7 +58,8 @@ from robovast_decode.derived import DERIVED
 from robovast_decode.layout import DECODER_CONFIG, MAIN_CONTAINER, decoder_config
 from robovast_decode.compact import CompactReport, compact
 from robovast_decode.tables import (CACHE_DIR, TABLES_DIR, cache_root, campaign_table_path,
-                                    clear_catalog, commit_segment, manifest_lock, read_manifest,
+                                    clear_catalog, commit_segment, generation, manifest_lock,
+                                    read_manifest,
                                     record_campaign_table, write_table)
 
 logger = logging.getLogger(__name__)
@@ -427,12 +428,15 @@ def table_cache_bytes(campaign_dir: str) -> int:
 
 
 def _write_campaign_table(campaign_dir: str, table: str, rows: pa.Table, sources: dict) -> None:
-    rel = campaign_table_path(table)
-    write_table(campaign_dir, rel, rows)
-    segment = {"schemas": {}, "tables": {}}
-    record_campaign_table(segment, table, files=[rel], rows=rows.num_rows,
-                          schema=rows.schema, sources=sources)
-    commit_segment(campaign_dir, segment)
+    # Under the catalog lock, which a clear takes too: the file has one name per table.
+    with manifest_lock(campaign_dir):
+        since = generation(campaign_dir)
+        rel = campaign_table_path(table)
+        write_table(campaign_dir, rel, rows)
+        segment = {"schemas": {}, "tables": {}}
+        record_campaign_table(segment, table, files=[rel], rows=rows.num_rows,
+                              schema=rows.schema, sources=sources)
+        commit_segment(campaign_dir, segment, since)
 
 
 def write_run_health(campaign_dir: str, vast_path: str) -> int:
