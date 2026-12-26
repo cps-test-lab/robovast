@@ -55,6 +55,7 @@ import multiprocessing
 import os
 import threading
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -305,12 +306,20 @@ class Engine:
                     return
 
             for _ in range(min(self.workers, total)):
+                if self.should_stop is not None and self.should_stop():
+                    break
                 submit_next()
             while running:
                 finished, _pending = wait(set(running), return_when=FIRST_COMPLETED)
                 for future in finished:
                     where = running.pop(future)
-                    if future.result():
+                    try:
+                        cleared = future.result()
+                    except BrokenProcessPool as exc:
+                        building = sorted(key for _dir, key in [where, *running.values()])
+                        raise BrokenProcessPool(
+                            f"{exc} -- building the tables of {', '.join(building)}") from exc
+                    if cleared:
                         self._cleared.add(where)
                     done += 1
                     if self.progress:

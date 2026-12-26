@@ -311,6 +311,9 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
     if not todo:
         output("The batch's tables are built already")
         return []
+    if should_stop is not None and should_stop():
+        output("The batch's table build stopped before it started")
+        return []
 
     def settled_now(built: bool = False) -> List[str]:
         left = unsettled(campaign_dir, todo, names, config)
