@@ -299,3 +299,35 @@ def test_a_run_of_a_shared_job_built_in_a_job_takes_its_own_share(tmp_path, monk
     query = "SELECT count(*) n FROM run_log WHERE run_id = 0"
     assert (Campaign(str(campaign), workers=1).sql(query).to_dict("records")
             == Campaign(str(whole), workers=1).sql(query).to_dict("records"))
+
+
+def test_runs_given_as_a_generator_are_built_and_entered(campaign, tmp_path, monkeypatch):
+    """The runs are read once: planned and adopted from the same keys."""
+    cluster = _Cluster(campaign, tmp_path)
+    first = ["cfg-a/0", "cfg-a/1"]
+    entered = _pods(campaign, cluster, monkeypatch, runs_per_part=2).run(
+        ["poses"], runs=(key for key in first))
+    assert entered == first
+    assert sorted(read_manifest(str(campaign))["tables"]["poses"]["runs"]) == first
+
+
+def test_a_clear_while_a_batch_is_built_in_jobs_enters_none_of_its_parts(campaign, tmp_path,
+                                                                         monkeypatch):
+    """A clear after the parts were planned refuses them, even when they were delivered."""
+    import pytest
+
+    from robovast_decode.tables import CatalogCleared, clear_catalog
+    from robovast.results_processing import table_parts
+
+    cluster = _Cluster(campaign, tmp_path)
+    real = table_parts._delivered
+
+    def delivered_then_cleared(campaign_dir, parts):
+        roots = real(campaign_dir, parts)
+        clear_catalog(campaign_dir)
+        return roots
+
+    monkeypatch.setattr(table_parts, "_delivered", delivered_then_cleared)
+    with pytest.raises(CatalogCleared):
+        _pods(campaign, cluster, monkeypatch, runs_per_part=2).run(["poses"], runs=["cfg-a/0"])
+    assert read_manifest(str(campaign))["tables"] == {}
