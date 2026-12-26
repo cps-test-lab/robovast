@@ -15,7 +15,7 @@ from robovast_decode.build import (available_tables, bag_information, build, fin
 from robovast_decode.cli import main
 
 from .conftest import make_campaign, run_table_file
-from robovast_decode.tables import commit_segment, read_manifest
+from robovast_decode.tables import commit_segment, generation, read_manifest
 
 
 def _manifest(campaign):
@@ -66,7 +66,8 @@ def test_a_table_laid_out_under_another_contract_is_built_again(campaign):
     assert entry["contract"] == DATA_CONTRACT
     # The same decoder version wrote it, under another contract.
     commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {
-        "rosbag2_collision": {"runs": {"cfg/0": {**entry, "contract": DATA_CONTRACT - 1}}}}})
+        "rosbag2_collision": {"runs": {"cfg/0": {**entry, "contract": DATA_CONTRACT - 1}}}}},
+        generation(str(campaign)))
     report = build(str(campaign), tables=["rosbag2_collision"])
     assert report.built == {"rosbag2_collision": ["cfg/0"]}
     assert report.skipped == {"_recording": ["cfg/0"]}, "the report's own entry is current"

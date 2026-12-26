@@ -191,7 +191,8 @@ class Command(BasePostprocessingPlugin):
             return [script]
         return []
 
-    def __call__(
+    # The base takes a step's parameters as keywords; this step's are named.
+    def __call__(  # pylint: disable=arguments-differ
         self,
         results_dir: str,
         config_dir: str,

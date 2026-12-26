@@ -657,3 +657,43 @@ def test_a_build_leaves_a_live_derivation_alone_and_takes_a_stale_one(tmp_path):
     report = build(str(campaign), tables=["run_log"], config=NAV_CONFIG)
     assert report.built["run_log"] == ["cfg/0"]
     assert "live" not in _entry(campaign, "run_log")
+
+
+def test_a_clear_before_the_watchers_final_derivation_commits_enters_nothing(tmp_path,
+                                                                            monkeypatch):
+    """The watcher writes a run's final derived tables, then commits them: a clear between
+    the two leaves no entry naming a file it removed."""
+    from robovast_decode import live as live_module
+    from robovast_decode.tables import cache_root, clear_catalog
+
+    lines = [_log_line(1780000000.0, "Executing scenario 'nav-0'"),
+             _log_line(1780000001.0, "Scenario 'nav-0' succeeded.")]
+    campaign, bag = open_campaign(tmp_path / "c")
+    job = _job_files(campaign, lines[:1])
+    watcher = Watcher(str(campaign), NAV_CONFIG, part_s=0.0)
+    watcher.subscribe("cfg/0", DERIVED_TABLES, lambda batch: None)
+    for cut in cuts(bag.data, 3):
+        bag.grow(cut)
+        watcher.changed([str(bag.segment)])
+    bag.close()
+    real = live_module.write_table
+    cleared = []
+
+    def write_table(campaign_dir, rel, rows):
+        size = real(campaign_dir, rel, rows)
+        if "run_log" in rel and not cleared:
+            cleared.append(rel)
+            clear_catalog(str(campaign))
+        return size
+
+    (job / "logs" / "system.log").write_text("".join(lines))
+    (campaign / "cfg" / "0" / "test.xml").write_text("<testsuite/>")
+    monkeypatch.setattr(live_module, "write_table", write_table)
+    watcher.changed([str(job / "logs" / "system.log"), str(campaign / "cfg" / "0" / "test.xml")])
+    assert cleared
+    root = cache_root(str(campaign))
+    manifest = _manifest(campaign)
+    named = [f for entry in manifest["tables"].values() for run in entry["runs"].values()
+             for f in run.get("files") or []]
+    assert all(os.path.isfile(os.path.join(root, f)) for f in named), named
+    assert "run_log" not in manifest["tables"]

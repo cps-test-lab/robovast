@@ -57,7 +57,7 @@ from robovast.results_processing.postprocessing_plugins import hands_rows_over, 
 from robovast.search.trace import TRACE_COLUMNS
 from robovast_data import Data, Scope
 from robovast_decode.build import find_runs
-from robovast_decode.tables import commit_segment, record_run_absent
+from robovast_decode.tables import commit_segment, generation, record_run_absent
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +380,7 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
     from robovast.execution.campaign_archive import \
         postprocessing_outputs  # pylint: disable=import-outside-toplevel
     results_dir = os.path.dirname(os.path.normpath(campaign_dir))
+    since = generation(campaign_dir)
     recorded = postprocessing_outputs(campaign_dir)
     collisions = []
     for table in sorted(rows):
@@ -419,7 +420,7 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
             record_run_absent(stale, table, run.key, sources={}, complete=False)
             entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
                             "plugin": plugin_name, "params": params})
-    commit_segment(campaign_dir, stale)
+    commit_segment(campaign_dir, stale, since)
     return entries
 
 
@@ -952,8 +953,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
         from robovast_decode.build import unsettled  # noqa: PLC0415
         from robovast_decode.layout import decoder_config  # noqa: PLC0415
         names = Engine([Scope(campaign_dir)]).tables_for(tables)
+        config = decoder_config(campaign_dir)
         missing = unsettled(campaign_dir, [r.key for r in find_runs(campaign_dir)], names,
-                            decoder_config(campaign_dir))
+                            config)
         if not missing:
             output(f"✓ {len(tables)} declared table(s) built for every run already")
         else:
@@ -963,7 +965,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                 table_builder(names, runs=missing)
             except Exception as exc:  # pylint: disable=broad-except
                 return cluster_failed(exc)
-            output(f"✓ the tables of {len(missing)} run(s) built on the cluster")
+            left = unsettled(campaign_dir, missing, names, config)
+            output(f"✓ the tables of {len(missing) - len(left)} run(s) built on the cluster"
+                   + (f", {len(left)} still lacking some" if left else ""))
     if replay:
         output("Replaying every table the records can give, for every run")
         problems = replay_tables(campaign_dir, progress=_progress)

@@ -256,6 +256,25 @@ def test_a_step_that_hands_rows_over_leaves_each_run_its_table_at_the_campaigns_
     assert (root / "cfg-a" / "0" / "doubled.csv").read_text() == "twice\n99\n"
 
 
+def test_the_campaign_end_counts_the_runs_the_cluster_built_not_those_asked(tmp_path):
+    from robovast_decode.build import build
+    root = _campaign_tree(tmp_path)
+    for run_dir in root.glob("cfg-*/*"):
+        (run_dir / "test.xml").write_text("<testsuite/>")
+    build(str(root), runs=["cfg-a/0", "cfg-a/1"])
+
+    def builder(tables, runs=None):
+        build(str(root), tables=tables, runs=sorted(runs)[:1])      # one of the two asked
+        return runs
+
+    lines = []
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True, table_builder=builder,
+        output_callback=lines.append)
+    assert ok, message
+    assert "✓ the tables of 1 run(s) built on the cluster, 1 still lacking some" in lines
+
+
 def test_a_stop_that_ends_the_cluster_build_at_the_end_builds_nothing_here(tmp_path,
                                                                            monkeypatch):
     root = _campaign_tree(tmp_path)

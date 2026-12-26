@@ -62,6 +62,7 @@ import shlex
 import uuid
 from typing import Callable, Iterable, List, Optional
 
+from robovast_decode.tables import generation
 from robovast.results_processing.table_parts import (Part, adopt_parts, clear_parts,
                                                      merge_parts, pack_units, part_name,
                                                      plan_units, write_part)
@@ -246,8 +247,11 @@ class TablePods:
         and merges the parts compacted; what the merge compacted.
         """
         tables = sorted(tables) if tables is not None else None
+        runs = sorted(set(runs)) if runs is not None else None
         whole = runs is None
-        units = plan_units(self.campaign_dir, keys=None if whole else sorted(set(runs)))
+        # What a clear after this removed, the parts' entries are not entered over.
+        since = generation(self.campaign_dir)
+        units = plan_units(self.campaign_dir, keys=runs)
         work = ShrinkingJobs(
             admission=self.admission, owner_prefix=f"{self.campaign_id}#tables",
             batch_api=self.batch_api, core_api=self.core_api, namespace=self.namespace,
@@ -264,7 +268,7 @@ class TablePods:
                 logger.warning("tables of %s: %s", self.campaign_id, line)
             parts = sorted(self.parts[n] for n in delivered)
             if not whole:
-                return adopt_parts(self.campaign_dir, parts, only=runs)
+                return adopt_parts(self.campaign_dir, parts, only=runs, since=since)
             return merge_parts(self.campaign_dir, parts,
                                workers=min(MERGE_WORKERS, os.cpu_count() or 1))
         finally:

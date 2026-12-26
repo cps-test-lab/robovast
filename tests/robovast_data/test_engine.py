@@ -307,13 +307,14 @@ def test_threads_and_memory_limit_bound_the_connection(campaign):
 
 def test_a_table_laid_out_under_another_contract_is_built_again_not_described(campaign):
     from robovast_decode import DATA_CONTRACT
-    from robovast_decode.tables import commit_segment, read_manifest
+    from robovast_decode.tables import commit_segment, generation
     engine = Engine([Scope(str(campaign))], workers=1)
     assert engine.ensure(["poses"]) == []
     manifest = read_manifest(str(campaign))
     commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {"poses": {"runs": {
         key: {**entry, "contract": DATA_CONTRACT - 1}
-        for key, entry in manifest["tables"]["poses"]["runs"].items()}}}})
+        for key, entry in manifest["tables"]["poses"]["runs"].items()}}}},
+        generation(str(campaign)))
     catalog = engine.catalog()["poses"]
     assert (catalog["built"], catalog["rows"], catalog["columns"]) == (0, 0, None)
     engine.ensure(["poses"])

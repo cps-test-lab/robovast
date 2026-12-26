@@ -308,14 +308,46 @@ def test_worker_processes_start_no_run_after_a_stop(tmp_path):
                          batch_tag="b", runs=4, options=None)
     calls = []
 
-    def stop_after_first():
+    def stopped():
         calls.append(1)
         return True
 
     Engine([Scope(str(tmp_path), "a", i) for i in range(4)], workers=2, in_process=0,
-           should_stop=stop_after_first).build(["metrics"], compact=False)
+           should_stop=stopped).build(["metrics"], compact=False)
     built = read_manifest(str(tmp_path))["tables"].get("metrics", {}).get("runs", {})
-    assert calls and len(built) < 4
+    assert calls and not built, "a stop asked before the build starts no run"
+
+
+def test_a_batch_whose_stop_came_before_its_build_starts_no_run(tmp_path):
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=2, options=None)
+    asked = []
+
+    def table_builder(tables, runs=None):
+        asked.append(runs)
+
+    lines = []
+    for builder in (table_builder, None):
+        assert build_batch_tables(str(tmp_path), ["a/0", "a/1"], ["metrics"],
+                                  table_builder=builder, should_stop=lambda: True,
+                                  output=lines.append) == []
+    assert not asked
+    assert read_manifest(str(tmp_path))["tables"].get("metrics", {}).get("runs", {}) == {}
+    assert lines == ["The batch's table build stopped before it started"] * 2
+
+
+def test_a_worker_that_dies_names_the_runs_it_was_building(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+
+    from robovast_data import Engine, Scope
+    from robovast_data import engine as engine_module
+
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=2, options=None)
+    monkeypatch.setattr(engine_module, "_build_one", _dies)
+    with pytest.raises(BrokenProcessPool, match="a/0"):
+        Engine([Scope(str(tmp_path), "a", i) for i in range(2)], workers=2,
+               in_process=0).build(["metrics"], compact=False)
 
 
 def test_a_step_that_reads_no_table_has_nothing_built_and_nothing_said(tmp_path):
@@ -336,8 +368,8 @@ def test_a_batch_build_costs_the_same_per_run_in_the_last_batch_as_in_the_first(
     def measured(self, tag, config_names):
         tally = {"read": 0, "written": 0}
 
-        def counting_open(file, mode="r", *args, **kwargs):
-            fh = real_open(file, mode, *args, **kwargs)
+        def counting_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
             if isinstance(file, (str, bytes, os.PathLike)) and is_catalog(file, cache):
                 return _Counting(fh, tally)
             return fh
@@ -395,3 +427,7 @@ def test_a_worker_process_that_dies_fails_the_batch_by_name(tmp_path, monkeypatc
     monkeypatch.setattr(campaign_tables.Engine, "build", died)
     with pytest.raises(TableBuildFailed, match="a worker process building the batch's tables died"):
         build_batch_tables(str(tmp_path), ["a/0"], ["metrics"], output=lambda _line: None)
+
+
+def _dies(*_args):
+    os._exit(1)  # pylint: disable=protected-access
