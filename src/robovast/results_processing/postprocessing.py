@@ -723,8 +723,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
         from robovast_decode.build import find_runs, unsettled  # noqa: PLC0415
         from robovast_decode.layout import decoder_config  # noqa: PLC0415
         names = Engine([Scope(campaign_dir)]).tables_for(tables)
+        config = decoder_config(campaign_dir)
         missing = unsettled(campaign_dir, [r.key for r in find_runs(campaign_dir)], names,
-                            decoder_config(campaign_dir))
+                            config)
         if not missing:
             output(f"✓ {len(tables)} declared table(s) built for every run already")
         else:
@@ -734,7 +735,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                 table_builder(names, runs=missing)
             except Exception as exc:  # pylint: disable=broad-except
                 return cluster_failed(exc)
-            output(f"✓ the tables of {len(missing)} run(s) built on the cluster")
+            left = unsettled(campaign_dir, missing, names, config)
+            output(f"✓ the tables of {len(missing) - len(left)} run(s) built on the cluster"
+                   + (f", {len(left)} still lacking some" if left else ""))
     if replay:
         output("Replaying every table the records can give, for every run")
         problems = replay_tables(campaign_dir, progress=_progress)
