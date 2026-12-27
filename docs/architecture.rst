@@ -909,13 +909,16 @@ taken in this order and each re-entrant within a thread:
 
 Each commit also writes the run's **head**, the name of the newest segment it committed for
 the run (``tables.head``), in place under the run's lock, the catalog lock for campaign-wide
-entries. Read by name under that lock it is current where a directory listing of a shared
+entries, under ``.cache/heads/`` with the catalog, so what carries the catalog carries the
+heads. Read by name under that lock it is current where a directory listing of a shared
 volume may still lag a rename by another host.
 
-Three rules follow, and every actor holds them. A run's entries are committed, and a file one
-of them names is moved into place or deleted, only under that run's lock, so a build, which
-holds it from reading the run's catalog to committing, never finds a file it read removed. A
-segment is dropped and the files only it names are deleted under the same locks, so no
+Three rules follow, and every actor holds them. A run's entries are committed to a segment,
+and a file one of them names is moved into place or deleted, only under that run's lock, so a
+build, which holds it from reading the run's catalog to committing, never finds a file it read
+removed by another commit. Two actors are the exceptions the table names: a live session
+changes only its run's own live entries and parts, under the live lock, and a clear removes
+everything, after which a build's commit is refused. A segment is dropped and the files only it names are deleted under the same locks, so no
 committer finds the files of a dropped segment and commits over them. And no decision to drop
 or delete rests on a listing alone: a listing behind a run's head delays a read, a build or a
 sweep, and never loses a file or a segment.
@@ -1010,8 +1013,8 @@ sweep, and never loses a file or a segment.
      - none: it removes everything, as asked
 
 A run's lock is held by a running build for as long as it decodes, so a compaction or a
-merge waits for the builds of the runs it holds; the sweep never waits, and a reader takes no
-lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
+merge waits for the builds of the runs it holds; the sweep waits for the catalog lock only,
+never for a run's, and a reader takes no lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
 when one is gone: a segment is dropped only after its marks.
 
 .. _data-contract:

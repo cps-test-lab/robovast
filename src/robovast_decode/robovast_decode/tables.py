@@ -81,7 +81,9 @@ SEGMENTS_DIR = "segments"
 SCHEMAS_DIR = "schemas"
 RUNS_DIR = "runs"
 CAMPAIGN_MARKS_DIR = "campaign"
-CATALOG_DIRS = (SEGMENTS_DIR, SCHEMAS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR)
+#: Each run's head: the newest segment committed for it (:func:`head`).
+HEADS_DIR = "heads"
+CATALOG_DIRS = (SEGMENTS_DIR, SCHEMAS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR, HEADS_DIR)
 #: The entries a live session holds for its run, one file per run.
 LIVE_DIR = "live"
 CATALOG_VERSION = 2
@@ -393,9 +395,13 @@ _SEQ = re.compile(r"\d{20}-[0-9a-f]{8}")
 
 
 def _head_path(campaign_dir: str, run_key: Optional[str]) -> str:
+    """Where *run_key*'s head is kept, with the catalog it belongs to: what carries the
+    catalog -- a download, a delivered part -- carries the heads too."""
+    root = os.path.join(cache_root(campaign_dir), HEADS_DIR)
     if run_key is None:
-        return os.path.join(cache_root(campaign_dir), ".locks", "campaign.head")
-    return _lock_path(campaign_dir, run_key, ".head")
+        return os.path.join(root, ".campaign")
+    config_name, _, run_id = run_key.rpartition("/")
+    return os.path.join(root, config_name, run_id)
 
 
 def head(campaign_dir: str, run_key: Optional[str]) -> str:
@@ -899,13 +905,9 @@ def clear_catalog(campaign_dir: str) -> None:
         with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
             fh.write(uuid.uuid4().hex)
         for name in (RUNS_DIR, CAMPAIGN_MARKS_DIR, LIVE_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
-                     TABLES_DIR):
+                     HEADS_DIR, TABLES_DIR):
             shutil.rmtree(os.path.join(root, name), ignore_errors=True)
         _unlink(os.path.join(root, LEGACY_MANIFEST))
-        locks = os.path.join(root, ".locks")
-        for name in _listing(locks):
-            if name.endswith(".head"):
-                _unlink(os.path.join(locks, name))
     with _HELD_LOCK:
         _VIEWS.pop(root, None)
 
@@ -1235,7 +1237,8 @@ def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict
 
 
 __all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION", "CLEARED",
-           "CONTEXT_COLUMNS", "CatalogCleared", "FileCatalog", "LIVE_DIR", "LIVE_STALE_S",
+           "CONTEXT_COLUMNS", "CatalogCleared", "FileCatalog", "HEADS_DIR", "LIVE_DIR",
+           "LIVE_STALE_S",
            "SCHEMAS_DIR", "SEGMENTS_DIR", "TableBuffer", "cache_root",
            "campaign_table_path", "changed_entries", "clear_catalog", "commit_segment",
            "committed_since", "committing", "compacted_runs", "drop_superseded", "fixed",

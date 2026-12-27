@@ -628,3 +628,26 @@ def test_a_build_behind_a_listing_commits_above_the_runs_head(tmp_path, monkeypa
     monkeypatch.undo()
     assert _rows(campaign, "cfg/10") == [1.0, 2.0, 3.0]
     named_files_exist(campaign)
+
+
+def test_a_downloaded_cache_compacts_and_sweeps_as_its_source_does(tmp_path):
+    """A download carries the catalog and the tables; the runs' heads go with the catalog, so
+    a compaction of the copy folds every run rather than leaving them all."""
+    import shutil
+
+    from robovast.execution.campaign_archive import WITH_TABLES, download_skip
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11, 12])
+    build(str(campaign), tables=["metrics"])
+    skip = download_skip(str(campaign), WITH_TABLES)
+    copy = tmp_path / "copy" / "camp"
+    for path in campaign.rglob("*"):
+        rel = path.relative_to(campaign).as_posix()
+        if path.is_file() and not skip(rel):
+            (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, copy / rel)
+    report = compact(str(copy))
+    assert report.compacted == {"metrics": 3} and not report.left
+    assert _rows(copy, "cfg/12") == [6.0]
+    named_files_exist(copy)
