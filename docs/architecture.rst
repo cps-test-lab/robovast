@@ -977,6 +977,13 @@ sweep, and never loses a file or a segment.
      - generation; the campaign-wide head the one it planned from, else it refuses; per
        run, that its head is the one it planned from and its entry the planned one, else
        its part is left
+   * - The adoption of a part (``compact.adopt``)
+     - none (built elsewhere)
+     - run lock, clear guard
+     - run lock, clear guard
+     - run lock, clear guard, one segment per run
+     - none
+     - generation the part was planned in
    * - The live part writer (``live.PartWriter``)
      - none (its run's parts, which only it writes)
      - none
