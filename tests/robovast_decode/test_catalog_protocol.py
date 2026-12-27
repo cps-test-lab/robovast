@@ -300,15 +300,20 @@ def test_a_compaction_that_planned_before_another_committed_leaves_the_table(tmp
 
 # -- a merge --------------------------------------------------------------------------------
 
-def _part(tmp_path, campaign, run_id: int) -> str:
-    """A part's cache, built and compacted elsewhere for run *run_id*, under the campaign's."""
+def _part(tmp_path, campaign, run_id: int, compacted: bool = True, rows: str = "") -> str:
+    """A part's cache, built elsewhere for run *run_id* -- with *rows*, compacted unless not --
+    under the campaign's."""
     import shutil
 
     part_runs = tmp_path / f"part-{run_id}"
     make_runs(part_runs, [run_id])
+    if rows:
+        (part_runs / "cfg" / str(run_id) / "metrics.csv").write_text(rows)
     build(str(part_runs), tables=["metrics"])
-    compact(str(part_runs))
-    make_runs(campaign, [run_id])
+    if compacted:
+        compact(str(part_runs))
+    if not (campaign / "cfg" / str(run_id)).exists():
+        make_runs(campaign, [run_id])
     shutil.copytree(Path(cache_root(str(part_runs))),
                     Path(cache_root(str(campaign))) / "parts" / str(run_id))
     return f"parts/{run_id}"
@@ -359,6 +364,47 @@ def test_a_merge_that_planned_before_a_compaction_committed_refuses(tmp_path, mo
     with pytest.raises(RuntimeError, match="changed while its parts were merged"):
         merge(str(campaign), [part])
     assert done and _rows(campaign, "cfg/13") == [6.5]
+    named_files_exist(campaign)
+
+
+def test_a_run_a_part_built_uncompacted_and_a_build_changed_keeps_its_rows(tmp_path,
+                                                                          monkeypatch):
+    """Run 10 is compacted; a part builds it again without compacting it, and a build of
+    another of its tables commits while the parts are merged, so the run is left: it keeps
+    its compacted entry, and the merged file still holds its rows."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    compacted = _part(tmp_path, campaign, 12)
+    uncompacted = _part(tmp_path, campaign, 10, compacted=False)
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(10)
+            (campaign / "cfg" / "10" / "other.csv").write_text("x\n1\n")
+            build(str(campaign), tables=["other"], runs=["cfg/10"])
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    report = merge(str(campaign), [compacted, uncompacted])
+    assert done and report.left == {"metrics": ["cfg/10"]}
+    assert _rows(campaign, "cfg/10") == [5.0]
+    named_files_exist(campaign)
+
+
+def test_a_run_a_part_compacted_again_is_read_once_from_the_merged_file(tmp_path):
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    part = _part(tmp_path, campaign, 10, rows="run,value\n10,99.0\n")
+    merge(str(campaign), [part])
+    assert _rows(campaign, "cfg/10") == [99.0]
+    assert _rows(campaign, "cfg/11") == [5.5]
     named_files_exist(campaign)
 
 

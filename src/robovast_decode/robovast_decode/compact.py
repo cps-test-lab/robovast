@@ -121,6 +121,8 @@ class _Plan:
     runs: Dict[str, List[str]]
     #: ``{run key: the segment its entry came from}`` when it was planned.
     origins: Dict[str, str] = field(default_factory=dict)
+    #: ``{file of previous: the runs taken from it}``; a file not named takes *carried*.
+    only: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -195,13 +197,13 @@ def _key_column(table: pa.Table) -> pa.Array:
 def _sources(root: str, plan: _Plan) -> Iterator[pa.Table]:
     """The rows to compact, run after run: those an earlier compaction keeps, then the runs' files."""
     # Typed: with no run carried (every run built again), an untyped array would be of nulls.
-    carried = pa.array(sorted(set(plan.carried)), type=pa.string())
     for rel in plan.previous:
+        taken = pa.array(sorted(set(plan.only.get(rel, plan.carried))), type=pa.string())
         parquet = pq.ParquetFile(os.path.join(root, rel))
         for batch in parquet.iter_batches(batch_size=ROW_GROUP_ROWS):
             rows = pa.Table.from_batches([batch])
             keep = pc.is_in(_key_column(rows),  # pylint: disable=no-member
-                            value_set=carried)
+                            value_set=taken)
             rows = rows.filter(keep)
             if rows.num_rows:
                 yield rows
@@ -425,8 +427,8 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
 
 def _report_left(report: CompactReport, plan: _Plan, out: _Written, left: Set[str]) -> None:
     """Count in *report* the runs *out*'s file holds that a reader takes from it."""
-    mine = sorted(key for key in out.keys if key in left)
-    report.compacted[plan.table] = len(out.keys) - len(mine)
+    report.compacted[plan.table] = len([key for key in out.keys if key not in left])
+    mine = sorted(key for key in plan.origins if key in left)
     if mine:
         report.left[plan.table] = mine
 
@@ -539,20 +541,28 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     plans: List[_Plan] = []
     for table in sorted({t for _, m in parts for t in m.get("tables", {})}):
         files, keys, built = [], set(), set()
+        only: Dict[str, List[str]] = {}
         for rel, manifest in parts:
             entry = manifest["tables"].get(table, {})
             built |= set(entry.get("runs", {}))
             whole = entry.get("campaign") or {}
             if whole.get("compacted"):
-                files += [f"{rel}/{f}" for f in whole.get("files") or []]
-                keys |= compacted_runs(manifest, table)
+                mine = compacted_runs(manifest, table)
+                for f in whole.get("files") or []:
+                    files.append(f"{rel}/{f}")
+                    only[f"{rel}/{f}"] = sorted(mine)
+                keys |= mine
         if not files:
             continue
         previous = _compacted_files(current, table)
-        kept = compacted_runs(current, table) - built
+        # Each run's rows from one file: a part's file its own runs', the campaign's earlier
+        # file every other run's it holds -- also those a part built and did not compact,
+        # which keep reading them should that part's entry be left.
+        kept = compacted_runs(current, table) - keys
+        only.update({f: sorted(kept) for f in previous})
         held = sorted(kept | keys | built)
         plans.append(_Plan(table, previous + files, sorted(kept | keys), {},
-                           {key: current_origin.get((table, key), "") for key in held}))
+                           {key: current_origin.get((table, key), "") for key in held}, only))
     written = _write_all(campaign_dir, plans, level, workers, progress)
     for plan, out in written:
         if out.error:
