@@ -147,8 +147,8 @@ def test_a_compaction_waits_for_a_build_whose_derived_stage_reads_its_inputs(tmp
 
 def test_a_compaction_never_commits_between_a_builds_segment_and_its_marks(tmp_path,
                                                                             monkeypatch):
-    """What a commit over a compaction once repaired cannot happen: a compaction commits a
-    run's entries only under the run's lock, which the build holds through its marks."""
+    """A compaction commits a run's entries only under the run's lock, which the build holds
+    through its marks, so it never lands between the two."""
     campaign = tmp_path / "camp"
     make_runs(campaign, [10, 11])
     build(str(campaign), tables=["metrics"])
@@ -201,7 +201,8 @@ def test_a_run_built_after_a_compaction_planned_it_is_left_with_its_entry(tmp_pa
     build(str(campaign), tables=["metrics"])
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,5.0\n10,6.0\n")
     report = compact(str(campaign))
-    assert done and report.compacted == {"metrics": 2}
+    assert done and report.compacted == {"metrics": 1}
+    assert report.left == {"metrics": ["cfg/10"]}, "a run left is said so, not counted"
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert _run(campaign, "cfg/11")["compacted"]
@@ -218,7 +219,8 @@ def test_a_carried_run_built_after_a_compaction_planned_it_keeps_its_entry(tmp_p
     build(str(campaign), tables=["metrics"], runs=["cfg/12"])
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,7.0\n10,8.0\n")
     report = compact(str(campaign))
-    assert done and report.compacted == {"metrics": 3}
+    assert done and report.compacted == {"metrics": 2}
+    assert report.left == {"metrics": ["cfg/10"]}
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     named_files_exist(campaign)
@@ -262,17 +264,56 @@ def test_a_clear_between_a_compactions_write_and_its_commit_commits_nothing(tmp_
     assert not list(Path(cache_root(str(campaign))).rglob("*.parquet"))
 
 
+def _compacted_meanwhile(monkeypatch, campaign, new_run: int) -> list:
+    """Once a compaction or a merge has written its file, build run *new_run* and compact the
+    campaign in between, as another process would."""
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(new_run)
+            make_runs(campaign, [new_run])
+            build(str(campaign), tables=["metrics"], runs=[f"cfg/{new_run}"])
+            monkeypatch.setattr(compact_module, "_compact_table", real)
+            compact(str(campaign))
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    return done
+
+
+def test_a_compaction_that_planned_before_another_committed_leaves_the_table(tmp_path,
+                                                                             monkeypatch):
+    """The table had no compacted file when both planned; the later commit would name a file
+    without the rows of a run the other folded."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    done = _compacted_meanwhile(monkeypatch, campaign, 12)
+    report = compact(str(campaign))
+    assert done and "metrics" in report.skipped and not report.compacted
+    assert _rows(campaign, "cfg/12") == [6.0]
+    named_files_exist(campaign)
+
+
 # -- a merge --------------------------------------------------------------------------------
 
-def _part(tmp_path, campaign, run_id: int) -> str:
-    """A part's cache, built and compacted elsewhere for run *run_id*, under the campaign's."""
+def _part(tmp_path, campaign, run_id: int, compacted: bool = True, rows: str = "") -> str:
+    """A part's cache, built elsewhere for run *run_id* -- with *rows*, compacted unless not --
+    under the campaign's."""
     import shutil
 
     part_runs = tmp_path / f"part-{run_id}"
     make_runs(part_runs, [run_id])
+    if rows:
+        (part_runs / "cfg" / str(run_id) / "metrics.csv").write_text(rows)
     build(str(part_runs), tables=["metrics"])
-    compact(str(part_runs))
-    make_runs(campaign, [run_id])
+    if compacted:
+        compact(str(part_runs))
+    if not (campaign / "cfg" / str(run_id)).exists():
+        make_runs(campaign, [run_id])
     shutil.copytree(Path(cache_root(str(part_runs))),
                     Path(cache_root(str(campaign))) / "parts" / str(run_id))
     return f"parts/{run_id}"
@@ -306,10 +347,64 @@ def test_a_run_built_while_parts_are_merged_keeps_its_entry(tmp_path, monkeypatc
     part = _part(tmp_path, campaign, 12)
     done = _build_when_asked(monkeypatch, campaign, "cfg/10", "run,value\n10,7.0\n10,8.0\n")
     report = merge(str(campaign), [part])
-    assert done and report.compacted == {"metrics": 3}
+    assert done and report.compacted == {"metrics": 2}
+    assert report.left == {"metrics": ["cfg/10"]}
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert _run(campaign, "cfg/12")["compacted"]
+    named_files_exist(campaign)
+
+
+def test_a_merge_that_planned_before_a_compaction_committed_refuses(tmp_path, monkeypatch):
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    part = _part(tmp_path, campaign, 12)
+    done = _compacted_meanwhile(monkeypatch, campaign, 13)
+    with pytest.raises(RuntimeError, match="changed while its parts were merged"):
+        merge(str(campaign), [part])
+    assert done and _rows(campaign, "cfg/13") == [6.5]
+    named_files_exist(campaign)
+
+
+def test_a_run_a_part_built_uncompacted_and_a_build_changed_keeps_its_rows(tmp_path,
+                                                                          monkeypatch):
+    """Run 10 is compacted; a part builds it again without compacting it, and a build of
+    another of its tables commits while the parts are merged, so the run is left: it keeps
+    its compacted entry, and the merged file still holds its rows."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    compacted = _part(tmp_path, campaign, 12)
+    uncompacted = _part(tmp_path, campaign, 10, compacted=False)
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(10)
+            (campaign / "cfg" / "10" / "other.csv").write_text("x\n1\n")
+            build(str(campaign), tables=["other"], runs=["cfg/10"])
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    report = merge(str(campaign), [compacted, uncompacted])
+    assert done and report.left == {"metrics": ["cfg/10"]}
+    assert _rows(campaign, "cfg/10") == [5.0]
+    named_files_exist(campaign)
+
+
+def test_a_run_a_part_compacted_again_is_read_once_from_the_merged_file(tmp_path):
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    compact(str(campaign))
+    part = _part(tmp_path, campaign, 10, rows="run,value\n10,99.0\n")
+    merge(str(campaign), [part])
+    assert _rows(campaign, "cfg/10") == [99.0]
+    assert _rows(campaign, "cfg/11") == [5.5]
     named_files_exist(campaign)
 
 
@@ -429,6 +524,31 @@ def test_a_segment_its_committer_left_unmarked_goes_with_its_file(tmp_path):
     assert dead not in {p.stem for p in (root / SEGMENTS_DIR).iterdir()}
     assert not orphan.exists()
     assert _run(campaign)["rows"] == 1
+    named_files_exist(campaign)
+
+
+def test_a_dead_committers_segment_goes_after_its_run_was_committed_again(tmp_path):
+    """The run was committed again after its committer died: the segment is older than the
+    run's head, never marked, and no reader takes an entry from it; it goes with its file."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    root = Path(cache_root(str(campaign)))
+    entry = dict(_run(campaign))
+    orphan = root / "tables" / "other" / "cfg" / "10-deadbeef0000.parquet"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes((root / entry["files"][0]).read_bytes())
+    dead = tables._new_seq([tables.head(str(campaign), "cfg/10")])
+    tables._write_json(str(root / SEGMENTS_DIR / f"{dead}.json"), {
+        "version": tables.CATALOG_VERSION,
+        "tables": {"other": {"runs": {"cfg/10": {**entry, "files": [
+            str(orphan.relative_to(root))]}}}}})
+    _rebuilt(campaign, "run,value\n10,7.0\n10,8.0\n")
+    assert tables.head(str(campaign), "cfg/10") > dead
+    drop_superseded(str(campaign))
+    assert dead not in {p.stem for p in (root / SEGMENTS_DIR).iterdir()}
+    assert not orphan.exists()
+    assert "other" not in read_manifest(str(campaign))["tables"], "a whole read takes none"
     named_files_exist(campaign)
 
 
@@ -554,6 +674,158 @@ def test_a_build_behind_a_listing_commits_above_the_runs_head(tmp_path, monkeypa
     monkeypatch.undo()
     assert _rows(campaign, "cfg/10") == [1.0, 2.0, 3.0]
     named_files_exist(campaign)
+
+
+def test_a_downloaded_cache_compacts_and_sweeps_as_its_source_does(tmp_path):
+    """A download carries the catalog and the tables; the runs' heads go with the catalog, so
+    a compaction of the copy folds every run rather than leaving them all."""
+    import shutil
+
+    from robovast.execution.campaign_archive import WITH_TABLES, download_skip
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11, 12])
+    build(str(campaign), tables=["metrics"])
+    skip = download_skip(str(campaign), WITH_TABLES)
+    copy = tmp_path / "copy" / "camp"
+    for path in campaign.rglob("*"):
+        rel = path.relative_to(campaign).as_posix()
+        if path.is_file() and not skip(rel):
+            (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, copy / rel)
+    report = compact(str(copy))
+    assert report.compacted == {"metrics": 3} and not report.left
+    assert _rows(copy, "cfg/12") == [6.0]
+    named_files_exist(copy)
+
+
+def test_a_build_keeps_the_parts_of_a_live_entry_its_session_wrote_again(tmp_path,
+                                                                        monkeypatch):
+    """A build takes a run whose live stamp went stale; the session writes again while the
+    build commits. The parts its live entry names stay: only the retirement of an entry
+    still abandoned, under the live lock, removes them."""
+    from robovast_decode.tables import live_update
+
+    from .conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "c", verdict=False)
+    (run,) = find_runs(str(campaign))
+    rows = pa.table({"campaign_id": ["c"], "config_name": ["cfg"], "run_id": [0], "x": [1]})
+    writer = PartWriter(str(campaign), run)
+    writer.append(Batch("rosbag2_collision", rows))
+    writer.write({"cfg/0/rosbag2": 1})
+    with live_update(str(campaign), "cfg/0") as live:
+        live["tables"]["rosbag2_collision"]["runs"]["cfg/0"]["live"] -= 1000
+    entered, go = _held(monkeypatch, tables, "_touch", when=_off_the_main_thread)
+    builder = Asking(monkeypatch, "cfg__0.lock").start(build, str(campaign),
+                                                       tables=["rosbag2_collision"])
+    assert entered.wait(30)                     # its segment renamed, its run not marked
+    writer.append(Batch("rosbag2_collision", rows))
+    writer.write({"cfg/0/rosbag2": 2})          # the session goes on
+    go.set()
+    builder.join(30)
+    assert "error" not in builder.out, builder.out.get("error")
+    named_files_exist(campaign)
+
+
+def test_a_build_started_while_a_clear_removes_commits_nothing_it_removed(tmp_path,
+                                                                         monkeypatch):
+    """A build that starts while a clear is removing the tables reads the generation only
+    once the clear is done, so what it commits names files that are there."""
+    import shutil
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    asking = Asking(monkeypatch, ".clear.lock")
+    real_rmtree = shutil.rmtree
+    builders = []
+
+    def rmtree(path, *args, **kwargs):
+        if os.path.basename(path) == tables.TABLES_DIR and not builders:
+            builders.append(asking.start(build, str(campaign), tables=["metrics"],
+                                         force=True))
+            asking.reached(builders[0])         # waiting on the clear, or built already
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(tables.shutil, "rmtree", rmtree)
+    clear_catalog(str(campaign))
+    builders[0].join(30)
+    assert "error" not in builders[0].out, builders[0].out.get("error")
+    named_files_exist(campaign)
+
+
+def test_a_compaction_behind_a_listing_of_another_compaction_leaves_the_table(tmp_path,
+                                                                              monkeypatch):
+    """Another compaction commits while this one writes, and this one's listing does not show
+    that commit yet: the campaign's head, read by name, refuses it."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(12)
+            make_runs(campaign, [12])
+            build(str(campaign), tables=["metrics"], runs=["cfg/12"])
+            monkeypatch.setattr(compact_module, "_compact_table", real)
+            compact(str(campaign))
+            _listing_behind(monkeypatch, campaign, tables.head(str(campaign), None))
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    report = compact(str(campaign))
+    monkeypatch.undo()
+    tables._VIEWS.clear()
+    assert done and "metrics" in report.skipped
+    assert _rows(campaign, "cfg/12") == [6.0]
+    named_files_exist(campaign)
+
+
+@pytest.mark.parametrize("during", [tables.HEADS_DIR, tables.RUNS_DIR, tables.SEGMENTS_DIR])
+def test_a_download_taken_while_a_build_commits_lands_a_catalog_that_reads(tmp_path,
+                                                                           monkeypatch,
+                                                                           during):
+    """A download walks the catalog in the reverse of a commit's order, heads and marks
+    before the segments they name; a mark whose segment a sweep or a drop took meanwhile is
+    passed over by a reader. The landed copy reads, builds, compacts and sweeps."""
+    import io
+    import tarfile
+
+    from robovast.execution import campaign_archive
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = os.scandir
+    done = []
+
+    def scandir(path):
+        if os.path.basename(str(path)) == during and ".cache" in str(path) and not done:
+            done.append(during)
+            (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+            build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+            drop_superseded(str(campaign))
+        return real(path)
+
+    monkeypatch.setattr(campaign_archive.os, "scandir", scandir)
+    data = b"".join(campaign_archive.iter_campaign_tar(str(campaign), compress=False))
+    monkeypatch.undo()
+    assert done
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(tmp_path / "landed", filter="data")
+    landed = tmp_path / "landed" / "camp"
+    read_manifest(str(landed), keys=["cfg/10"])
+    read_manifest(str(landed))
+    build(str(landed), tables=["metrics"], runs=["cfg/10"], force=True)
+    compact(str(landed))
+    drop_superseded(str(landed))
+    # Built again from the record the download carried, which it took before the change.
+    assert _rows(landed, "cfg/10") == [5.0]
+    assert _rows(landed, "cfg/11") == [5.5]
 
 
 # -- the adoption of a part -----------------------------------------------------------------

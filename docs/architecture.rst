@@ -908,20 +908,24 @@ taken in this order and each re-entrant within a thread:
 * the **catalog lock** (``manifest_lock``): a change of the campaign as a whole;
 * a **run's lock** (``run_lock``), several in run-key order: one run's entries and files;
 * the **clear guard**, shared by every commit and taken whole by a clear, and the
-  **generation** a clear writes anew: a writer reads the generation before it writes its files
-  and, holding the guard, commits only while it is the same, else removes its files and reports
+  **generation** a clear writes anew once it has removed everything: a writer reads the
+  generation, holding the guard, before it writes its files and commits only while it is the
+  same, else removes its files and reports
   its runs not built (``CatalogCleared``);
 * a **live run's lock**: the entries a session following the run keeps in a file of their own.
 
 Each commit also writes the run's **head**, the name of the newest segment it committed for
 the run (``tables.head``), in place under the run's lock, the catalog lock for campaign-wide
-entries. Read by name under that lock it is current where a directory listing of a shared
+entries, under ``.cache/heads/`` with the catalog, so what carries the catalog carries the
+heads. Read by name under that lock it is current where a directory listing of a shared
 volume may still lag a rename by another host.
 
-Three rules follow, and every actor holds them. A run's entries are committed, and a file one
-of them names is moved into place or deleted, only under that run's lock, so a build, which
-holds it from reading the run's catalog to committing, never finds a file it read removed. A
-segment is dropped and the files only it names are deleted under the same locks, so no
+Three rules follow, and every actor holds them. A run's entries are committed to a segment,
+and a file one of them names is moved into place or deleted, only under that run's lock, so a
+build, which holds it from reading the run's catalog to committing, never finds a file it read
+removed by another commit. Two actors are the exceptions the table names: a live session
+changes only its run's own live entries and parts, under the live lock, and a clear removes
+everything, after which a build's commit is refused. A segment is dropped and the files only it names are deleted under the same locks, so no
 committer finds the files of a dropped segment and commits over them. And no decision to drop
 or delete rests on a listing alone: a listing behind a run's head delays a read, a build or a
 sweep, and never loses a file or a segment.
@@ -944,15 +948,16 @@ sweep, and never loses a file or a segment.
      - run lock, clear guard
      - the files it superseded: run lock, after the commit
      - generation read under the run lock before it read the catalog; its segment is
-       named above the run's head, and it deletes only what the entry it read named
+       named above the run's head; of what the entries it read named, it deletes none the
+       run's live entries name, read under the live lock
    * - A commit over a compaction
-     - does not occur
+     - none: a compaction commits a run's entries only under the run's lock, so it never
+       lands between a build's segment and its marks, and no build commits again above it
      - --
      - --
      - --
      - --
-     - a compaction commits a run's entries only under its lock, so never between a
-       build's segment and its marks
+     - --
    * - A compaction (``compact.compact``)
      - none (new names; a run file gone meanwhile leaves its table)
      - none
@@ -960,37 +965,35 @@ sweep, and never loses a file or a segment.
      - files: catalog lock; each folded run: its lock, one segment for all tables
      - a folded run's files: catalog and run lock; the earlier compacted file: catalog lock,
        once every run it held was locked
-     - generation; per run, that its head is the one it planned from and its entry the
-       planned one, else the run is left
+     - generation; the campaign-wide head the one it planned from, else the table is left;
+       per run, that its head is the one it planned from and its entry the planned one, else
+       the run is left
    * - A merge (``compact.merge``)
      - none (from the parts' directories)
      - catalog and run lock
      - catalog lock, then each run's lock in turn
      - as a compaction
      - as a compaction
-     - generation; per run, that its head is the one it planned from and its entry the
-       planned one, else its part is left
-   * - The adoption of a part (``compact.adopt``)
-     - none (built elsewhere)
-     - run lock, clear guard
-     - run lock, clear guard
-     - run lock, clear guard, one segment per run
-     - none
-     - generation the part was planned in
+     - generation; the campaign-wide head the one it planned from, else it refuses; per
+       run, that its head is the one it planned from and its entry the planned one, else
+       its part is left
    * - The live part writer (``live.PartWriter``)
      - none (its run's parts, which only it writes)
      - none
      - run lock, clear guard (``finalise``)
      - parts: live lock, clear guard; ``finalise``: run lock, clear guard
-     - parts: after ``finalise`` commits, run lock
+     - parts its live entry named before, as it writes: none, they are its own and no
+       segment names them; all its parts, after ``finalise`` commits: run lock
      - generation read when it began; it deletes only the parts its own live entry
        named, read by name
-   * - The live watcher's final commits (``live.Watcher``)
+   * - The live watcher (``live.Watcher``), its derived tables
      - none (new names)
      - none
-     - run lock, clear guard
-     - run lock, clear guard; then its live entries, live lock
-     - what its entries named before: run lock, after the commit
+     - run lock, clear guard (final)
+     - as the run goes: its live entries, live lock, clear guard; final: run lock, clear
+       guard, then its live entries, live lock
+     - what its live entries named before: none as the run goes, they are its own; final:
+       run lock, after the commit
      - generation read before it derived; it deletes only what its live entries named,
        read by name
    * - A campaign-wide table (``run_health``, an imported export)
@@ -1010,19 +1013,23 @@ sweep, and never loses a file or a segment.
      - per run, that the newest mark listed is its head, else the run waits for the next
        sweep, as does one whose lock another holds; superseded: a newer segment, read, wins
        for each entry; abandoned: a mark looked up by name is missing and the segment is
-       newer than the run's head
+       newer than the run's head, or no reader of its runs takes an entry from it
    * - A clear (``tables.clear_catalog``)
      - --
      - --
      - --
-     - a new generation: catalog lock, clear guard whole
+     - a new generation, once everything is removed: catalog lock, clear guard whole
      - every table and segment, marks first, and the heads: catalog lock, clear guard whole
      - none: it removes everything, as asked
 
 A run's lock is held by a running build for as long as it decodes, so a compaction or a
-merge waits for the builds of the runs it holds; the sweep never waits, and a reader takes no
-lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
-when one is gone: a segment is dropped only after its marks.
+merge waits for the builds of the runs it holds; the sweep waits for the catalog lock only,
+never for a run's, and a reader takes no lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
+when one is gone: a segment is dropped only after its marks. A mark whose segment is still gone
+on the next listing names nothing and is passed over. A download walks the catalog in the
+reverse of a commit's order -- heads, marks, segments, schemas, then the tables -- so a copy
+taken while builds commit carries every carried mark's segment, unless a drop took it meanwhile
+and the mark is passed over.
 
 .. _data-contract:
 

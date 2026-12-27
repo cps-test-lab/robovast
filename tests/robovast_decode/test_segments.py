@@ -325,7 +325,10 @@ def test_a_build_that_replaces_a_planned_file_while_it_is_read_leaves_the_table(
 
     monkeypatch.setattr(compact_module, "_schema", reading)
     report = compact(str(campaign))
-    assert raced and "metrics" in report.skipped and report.compacted == {"other": 2}
+    assert raced and "metrics" in report.skipped
+    # The run built meanwhile is committed again past what the compaction planned from, so
+    # it keeps its own entry of the other table too, until the next compaction.
+    assert report.compacted == {"other": 1} and report.left == {"other": ["cfg/10"]}
     entry = read_manifest(str(campaign), keys=["cfg/10"])["tables"]["metrics"]["runs"]["cfg/10"]
     assert entry["rows"] == 2 and (Path(cache_root(str(campaign))) / entry["files"][0]).is_file()
 
