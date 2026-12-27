@@ -651,3 +651,32 @@ def test_a_downloaded_cache_compacts_and_sweeps_as_its_source_does(tmp_path):
     assert report.compacted == {"metrics": 3} and not report.left
     assert _rows(copy, "cfg/12") == [6.0]
     named_files_exist(copy)
+
+
+def test_a_build_keeps_the_parts_of_a_live_entry_its_session_wrote_again(tmp_path,
+                                                                        monkeypatch):
+    """A build takes a run whose live stamp went stale; the session writes again while the
+    build commits. The parts its live entry names stay: only the retirement of an entry
+    still abandoned, under the live lock, removes them."""
+    from robovast_decode.tables import live_update
+
+    from .conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "c", verdict=False)
+    (run,) = find_runs(str(campaign))
+    rows = pa.table({"campaign_id": ["c"], "config_name": ["cfg"], "run_id": [0], "x": [1]})
+    writer = PartWriter(str(campaign), run)
+    writer.append(Batch("rosbag2_collision", rows))
+    writer.write({"cfg/0/rosbag2": 1})
+    with live_update(str(campaign), "cfg/0") as live:
+        live["tables"]["rosbag2_collision"]["runs"]["cfg/0"]["live"] -= 1000
+    entered, go = _held(monkeypatch, tables, "_touch", when=_off_the_main_thread)
+    builder = Asking(monkeypatch, "cfg__0.lock").start(build, str(campaign),
+                                                       tables=["rosbag2_collision"])
+    assert entered.wait(30)                     # its segment renamed, its run not marked
+    writer.append(Batch("rosbag2_collision", rows))
+    writer.write({"cfg/0/rosbag2": 2})          # the session goes on
+    go.set()
+    builder.join(30)
+    assert "error" not in builder.out, builder.out.get("error")
+    named_files_exist(campaign)

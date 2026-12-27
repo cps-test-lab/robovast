@@ -941,7 +941,8 @@ sweep, and never loses a file or a segment.
      - run lock, clear guard
      - the files it superseded: run lock, after the commit
      - generation read under the run lock before it read the catalog; its segment is
-       named above the run's head, and it deletes only what the entry it read named
+       named above the run's head; of what the entries it read named, it deletes none the
+       run's live entries name, read under the live lock
    * - A commit over a compaction
      - none: a compaction commits a run's entries only under the run's lock, so it never
        lands between a build's segment and its marks, and no build commits again above it

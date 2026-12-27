@@ -945,7 +945,11 @@ def committed_since(campaign_dir: str, run_key: str, tables: Iterable[str],
     root = cache_root(campaign_dir)
     tables = set(tables)
     taken = set()
-    for seq in _listing(_run_marks(root, run_key)):
+    seqs = set(_listing(_run_marks(root, run_key)))
+    newest = head(campaign_dir, run_key)
+    if _SEQ.fullmatch(newest):
+        seqs.add(newest)            # read by name: a listing may lag the newest commit
+    for seq in sorted(seqs):
         if _seq_time(seq) <= since:
             continue
         segment = _segment(root, seq) or {}
@@ -1035,7 +1039,15 @@ class FileCatalog:
                 with run_lock(self.campaign_dir, self._key):
                     commit_segment(self.campaign_dir, changed_entries(self._work, self._before),
                                    since=self._generation)
-                    remove_files(self.campaign_dir, self._superseded)
+                    # A file the run's live entries name now stays: a session whose stamp was
+                    # stale when this build read it may have written again since, and only
+                    # the retirement of an abandoned entry, under the live lock, removes its
+                    # parts.
+                    with _flocked(_lock_path(self.campaign_dir, self._key, ".live.lock")):
+                        live = read_live(self.campaign_dir, self._key)
+                        held = set(_files(live.get("tables", {})))
+                        remove_files(self.campaign_dir,
+                                     [f for f in self._superseded if f not in held])
             except CatalogCleared:
                 committed = False
         self._key, self._work, self._before, self._superseded = None, None, {}, []
