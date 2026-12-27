@@ -87,6 +87,15 @@ def _table_cache() -> tuple:
         CACHE_DIR, CATALOG_DIRS, TABLES_DIR)
     return tuple(f"{CACHE_DIR}/{name}" for name in CATALOG_DIRS + (TABLES_DIR,))
 
+def _catalog_walk() -> tuple:
+    """The cache directory, and its catalog's directories in the order a download walks them:
+    heads, marks, segments, schemas, then the tables they name."""
+    from robovast_decode.tables import (  # pylint: disable=import-outside-toplevel
+        CACHE_DIR, CAMPAIGN_MARKS_DIR, HEADS_DIR, RUNS_DIR, SCHEMAS_DIR, SEGMENTS_DIR,
+        TABLES_DIR)
+    return CACHE_DIR, (HEADS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
+                       TABLES_DIR)
+
 #: What postprocessing writes whatever its steps are, relative to the campaign directory:
 #: its own record, the campaign's metadata and provenance, and the providers it recorded.
 _POSTPROCESSING_FILES = frozenset({
@@ -349,6 +358,7 @@ def _add_live_tree(tar: tarfile.TarFile, campaign_root: str, skip) -> None:
     root = os.path.normpath(str(campaign_root))
     base = os.path.basename(root)
     tar.add(root, arcname=base, recursive=False)
+    catalog = f"{base}/{_catalog_walk()[0]}"
     stack = [(root, base)]
     while stack:
         path, arc = stack.pop()
@@ -356,6 +366,13 @@ def _add_live_tree(tar: tarfile.TarFile, campaign_root: str, skip) -> None:
             entries = sorted(os.scandir(path), key=lambda e: e.name)
         except OSError:
             continue
+        if arc == catalog:
+            # The table catalog in the reverse of the order a commit writes it, so what is
+            # carried is a cut a reader can take: every mark's segment, every segment's files,
+            # unless something removed them meanwhile. Directories are walked last-pushed first.
+            order = _catalog_walk()[1]
+            entries.sort(key=lambda e: (len(order) - order.index(e.name)
+                                        if e.name in order else 0))
         for entry in entries:
             child = f"{arc}/{entry.name}"
             rel = child.partition("/")[2]

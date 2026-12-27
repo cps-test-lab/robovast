@@ -1019,7 +1019,11 @@ sweep, and never loses a file or a segment.
 A run's lock is held by a running build for as long as it decodes, so a compaction or a
 merge waits for the builds of the runs it holds; the sweep waits for the catalog lock only,
 never for a run's, and a reader takes no lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
-when one is gone: a segment is dropped only after its marks.
+when one is gone: a segment is dropped only after its marks. A mark whose segment is still gone
+on the next listing names nothing and is passed over. A download walks the catalog in the
+reverse of a commit's order -- heads, marks, segments, schemas, then the tables -- so a copy
+taken while builds commit carries every carried mark's segment, unless a drop took it meanwhile
+and the mark is passed over.
 
 .. _data-contract:
 

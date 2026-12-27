@@ -546,20 +546,28 @@ def _assemble(root: str, keys: Optional[Iterable[str]]) -> Tuple[dict, dict]:
     *keys* ``None`` is every run; else only those runs' entries, with every campaign-wide
     entry. For one table and run the newest segment wins, and a live run's own entry wins
     over a segment committed before the session's last write. A listed segment that is gone
-    by the time it is read is never skipped: the catalog is listed again, since a segment is
-    dropped only after its marks.
+    by the time it is read is not skipped at once: the catalog is listed again, since a
+    segment is dropped only after its marks. One still listed and still gone on that next
+    listing names nothing -- what a copy of a catalog taken while it changed can hold -- and
+    is passed over.
     """
     keys = None if keys is None else list(keys)
+    gone: set = set()
+    absent: set = set()
     for _attempt in range(_RELISTS):
         try:
-            return _assemble_once(root, keys)
-        except _Relist:
-            continue
+            return _assemble_once(root, keys, absent)
+        except _Relist as relist:
+            seq = relist.args[0]
+            if seq in gone:
+                absent.add(seq)
+            gone.add(seq)
     raise RuntimeError(f"the table catalog under {root} kept changing while it was read; "
                        "read it again")
 
 
-def _assemble_once(root: str, keys: Optional[List[str]]) -> Tuple[dict, dict]:
+def _assemble_once(root: str, keys: Optional[List[str]],
+                   absent: frozenset = frozenset()) -> Tuple[dict, dict]:
     if keys is None:
         seqs = _listing(os.path.join(root, SEGMENTS_DIR))
         wanted = None
@@ -574,6 +582,8 @@ def _assemble_once(root: str, keys: Optional[List[str]]) -> Tuple[dict, dict]:
     view = _empty()
     origin: Dict[tuple, str] = {}
     for seq in seqs:
+        if seq in absent:
+            continue
         segment = _segment(root, seq)
         if segment is None:
             raise _Relist(seq)

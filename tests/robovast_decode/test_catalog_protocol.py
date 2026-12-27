@@ -737,3 +737,46 @@ def test_a_compaction_behind_a_listing_of_another_compaction_leaves_the_table(tm
     assert done and "metrics" in report.skipped
     assert _rows(campaign, "cfg/12") == [6.0]
     named_files_exist(campaign)
+
+
+@pytest.mark.parametrize("during", [tables.HEADS_DIR, tables.RUNS_DIR, tables.SEGMENTS_DIR])
+def test_a_download_taken_while_a_build_commits_lands_a_catalog_that_reads(tmp_path,
+                                                                           monkeypatch,
+                                                                           during):
+    """A download walks the catalog in the reverse of a commit's order, heads and marks
+    before the segments they name; a mark whose segment a sweep or a drop took meanwhile is
+    passed over by a reader. The landed copy reads, builds, compacts and sweeps."""
+    import io
+    import tarfile
+
+    from robovast.execution import campaign_archive
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = os.scandir
+    done = []
+
+    def scandir(path):
+        if os.path.basename(str(path)) == during and ".cache" in str(path) and not done:
+            done.append(during)
+            (campaign / "cfg" / "10" / "metrics.csv").write_text("run,value\n10,7.0\n10,8.0\n")
+            build(str(campaign), tables=["metrics"], runs=["cfg/10"])
+            drop_superseded(str(campaign))
+        return real(path)
+
+    monkeypatch.setattr(campaign_archive.os, "scandir", scandir)
+    data = b"".join(campaign_archive.iter_campaign_tar(str(campaign), compress=False))
+    monkeypatch.undo()
+    assert done
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(tmp_path / "landed", filter="data")
+    landed = tmp_path / "landed" / "camp"
+    read_manifest(str(landed), keys=["cfg/10"])
+    read_manifest(str(landed))
+    build(str(landed), tables=["metrics"], runs=["cfg/10"], force=True)
+    compact(str(landed))
+    drop_superseded(str(landed))
+    # Built again from the record the download carried, which it took before the change.
+    assert _rows(landed, "cfg/10") == [5.0]
+    assert _rows(landed, "cfg/11") == [5.5]
