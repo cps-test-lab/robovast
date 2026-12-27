@@ -680,3 +680,60 @@ def test_a_build_keeps_the_parts_of_a_live_entry_its_session_wrote_again(tmp_pat
     builder.join(30)
     assert "error" not in builder.out, builder.out.get("error")
     named_files_exist(campaign)
+
+
+def test_a_build_started_while_a_clear_removes_commits_nothing_it_removed(tmp_path,
+                                                                         monkeypatch):
+    """A build that starts while a clear is removing the tables reads the generation only
+    once the clear is done, so what it commits names files that are there."""
+    import shutil
+
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    build(str(campaign), tables=["metrics"])
+    asking = Asking(monkeypatch, ".clear.lock")
+    real_rmtree = shutil.rmtree
+    builders = []
+
+    def rmtree(path, *args, **kwargs):
+        if os.path.basename(path) == tables.TABLES_DIR and not builders:
+            builders.append(asking.start(build, str(campaign), tables=["metrics"],
+                                         force=True))
+            asking.reached(builders[0])         # waiting on the clear, or built already
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(tables.shutil, "rmtree", rmtree)
+    clear_catalog(str(campaign))
+    builders[0].join(30)
+    assert "error" not in builders[0].out, builders[0].out.get("error")
+    named_files_exist(campaign)
+
+
+def test_a_compaction_behind_a_listing_of_another_compaction_leaves_the_table(tmp_path,
+                                                                              monkeypatch):
+    """Another compaction commits while this one writes, and this one's listing does not show
+    that commit yet: the campaign's head, read by name, refuses it."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(12)
+            make_runs(campaign, [12])
+            build(str(campaign), tables=["metrics"], runs=["cfg/12"])
+            monkeypatch.setattr(compact_module, "_compact_table", real)
+            compact(str(campaign))
+            _listing_behind(monkeypatch, campaign, tables.head(str(campaign), None))
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    report = compact(str(campaign))
+    monkeypatch.undo()
+    tables._VIEWS.clear()
+    assert done and "metrics" in report.skipped
+    assert _rows(campaign, "cfg/12") == [6.0]
+    named_files_exist(campaign)

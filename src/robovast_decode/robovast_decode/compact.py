@@ -170,6 +170,12 @@ def _compacted_files(manifest: dict, table: str) -> List[str]:
     return list(whole.get("files") or []) if whole.get("compacted") else []
 
 
+def _wide_head(origin: Dict[tuple, str]) -> str:
+    """The newest campaign-wide segment of a view's *origin*: what the campaign's
+    :func:`~robovast_decode.tables.head` is while no campaign-wide entry was committed since."""
+    return max((seq for (_table, key), seq in origin.items() if key is None), default="")
+
+
 def _heads(origin: Dict[tuple, str]) -> Dict[str, str]:
     """``{run key: the newest segment holding it}`` of a view's *origin*: what a run's
     :func:`~robovast_decode.tables.head` is while nothing was committed for it since."""
@@ -372,6 +378,7 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
     planned, origin = read_manifest_with_origin(campaign_dir)
     plans = _plans(planned, origin, tables)
     heads = _heads(origin)
+    wide = _wide_head(origin)
     report = CompactReport()
     written = []
     for plan, out in _write_all(campaign_dir, plans, level, workers, progress):
@@ -387,6 +394,14 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
                                               "compacted")
             return report
         manifest = read_manifest_with_origin(campaign_dir)[0]
+        if head(campaign_dir, None) != wide:
+            # A campaign-wide commit since it planned -- another compaction among them -- or
+            # a listing behind one: its files may lack rows of runs that one folded.
+            remove_files(campaign_dir, [out.rel for _, out in written])
+            for plan, _out in written:
+                report.skipped[plan.table] = ("the campaign's tables changed while it was "
+                                              "compacted")
+            return report
         held = []
         for plan, out in written:
             # Unconditionally: a compaction committed since this one planned, onto a table
@@ -520,6 +535,7 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     prefixes = tuple(r + "/" for r, _ in parts)
     current, current_origin = read_manifest_with_origin(campaign_dir)
     heads = _heads(current_origin)
+    wide = _wide_head(current_origin)
     plans: List[_Plan] = []
     for table in sorted({t for _, m in parts for t in m.get("tables", {})}):
         files, keys, built = [], set(), set()
@@ -563,6 +579,10 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
             remove_files(campaign_dir, [out.rel for _, out in written if out.rel])
             raise CatalogCleared(sorted({k for _, out in written for k in out.keys}))
         manifest = read_manifest_with_origin(campaign_dir)[0]
+        if head(campaign_dir, None) != wide:
+            remove_files(campaign_dir, [o.rel for _, o in written if o.rel])
+            raise RuntimeError("the campaign's compacted files changed while its parts were "
+                               "merged; merge again")
         for plan, out in written:
             if not out.rel:
                 continue

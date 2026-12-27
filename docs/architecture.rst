@@ -902,8 +902,9 @@ taken in this order and each re-entrant within a thread:
 * the **catalog lock** (``manifest_lock``): a change of the campaign as a whole;
 * a **run's lock** (``run_lock``), several in run-key order: one run's entries and files;
 * the **clear guard**, shared by every commit and taken whole by a clear, and the
-  **generation** a clear writes anew: a writer reads the generation before it writes its files
-  and, holding the guard, commits only while it is the same, else removes its files and reports
+  **generation** a clear writes anew once it has removed everything: a writer reads the
+  generation, holding the guard, before it writes its files and commits only while it is the
+  same, else removes its files and reports
   its runs not built (``CatalogCleared``);
 * a **live run's lock**: the entries a session following the run keeps in a file of their own.
 
@@ -958,16 +959,18 @@ sweep, and never loses a file or a segment.
      - files: catalog lock; each folded run: its lock, one segment for all tables
      - a folded run's files: catalog and run lock; the earlier compacted file: catalog lock,
        once every run it held was locked
-     - generation; per run, that its head is the one it planned from and its entry the
-       planned one, else the run is left
+     - generation; the campaign-wide head the one it planned from, else the table is left;
+       per run, that its head is the one it planned from and its entry the planned one, else
+       the run is left
    * - A merge (``compact.merge``)
      - none (from the parts' directories)
      - catalog and run lock
      - catalog lock, then each run's lock in turn
      - as a compaction
      - as a compaction
-     - generation; per run, that its head is the one it planned from and its entry the
-       planned one, else its part is left
+     - generation; the campaign-wide head the one it planned from, else it refuses; per
+       run, that its head is the one it planned from and its entry the planned one, else
+       its part is left
    * - The live part writer (``live.PartWriter``)
      - none (its run's parts, which only it writes)
      - none
@@ -1009,7 +1012,7 @@ sweep, and never loses a file or a segment.
      - --
      - --
      - --
-     - a new generation: catalog lock, clear guard whole
+     - a new generation, once everything is removed: catalog lock, clear guard whole
      - every table and segment, marks first, and the heads: catalog lock, clear guard whole
      - none: it removes everything, as asked
 

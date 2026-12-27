@@ -666,12 +666,15 @@ GENERATION = ".generation"
 
 def generation(campaign_dir: str) -> str:
     """Which clearing of the campaign's catalog this is: a build reads it before it writes
-    and commits only if it is still the same."""
-    try:
-        with open(os.path.join(cache_root(campaign_dir), GENERATION), encoding="utf-8") as fh:
-            return fh.read().strip()
-    except FileNotFoundError:
-        return ""
+    and commits only if it is still the same. Read holding the clear guard, so never while a
+    clear is under way: a clear writes it anew once it has removed everything."""
+    with _clear_guard(campaign_dir, exclusive=False):
+        try:
+            with open(os.path.join(cache_root(campaign_dir), GENERATION),
+                      encoding="utf-8") as fh:
+                return fh.read().strip()
+        except FileNotFoundError:
+            return ""
 
 
 @contextmanager
@@ -902,12 +905,13 @@ def clear_catalog(campaign_dir: str) -> None:
     """
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir), _clear_guard(campaign_dir, exclusive=True):
-        with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
-            fh.write(uuid.uuid4().hex)
         for name in (RUNS_DIR, CAMPAIGN_MARKS_DIR, LIVE_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
                      HEADS_DIR, TABLES_DIR):
             shutil.rmtree(os.path.join(root, name), ignore_errors=True)
         _unlink(os.path.join(root, LEGACY_MANIFEST))
+        # Last: whoever reads the new generation started after everything was removed.
+        with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
+            fh.write(uuid.uuid4().hex)
     with _HELD_LOCK:
         _VIEWS.pop(root, None)
 
