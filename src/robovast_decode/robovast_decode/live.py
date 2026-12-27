@@ -441,6 +441,10 @@ class PartWriter:
                 superseded = self._record(new, now, sources, incomplete)
         except CatalogCleared as exc:
             raise LostOwnership(f"{self.key}: {exc}") from None
+        except LostOwnership:
+            # Named by no entry: the build that took the run over has its own files.
+            remove_files(self.campaign_dir, [rel for _, rel, _ in written])
+            raise
         if self._since is None:
             self._since = now
         remove_files(self.campaign_dir, superseded)

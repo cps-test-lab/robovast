@@ -264,6 +264,40 @@ def test_a_clear_between_a_compactions_write_and_its_commit_commits_nothing(tmp_
     assert not list(Path(cache_root(str(campaign))).rglob("*.parquet"))
 
 
+def _compacted_meanwhile(monkeypatch, campaign, new_run: int) -> list:
+    """Once a compaction or a merge has written its file, build run *new_run* and compact the
+    campaign in between, as another process would."""
+    real = compact_module._compact_table
+    done = []
+
+    def writing(campaign_dir, plan, level):
+        out = real(campaign_dir, plan, level)
+        if not done:
+            done.append(new_run)
+            make_runs(campaign, [new_run])
+            build(str(campaign), tables=["metrics"], runs=[f"cfg/{new_run}"])
+            monkeypatch.setattr(compact_module, "_compact_table", real)
+            compact(str(campaign))
+        return out
+
+    monkeypatch.setattr(compact_module, "_compact_table", writing)
+    return done
+
+
+def test_a_compaction_that_planned_before_another_committed_leaves_the_table(tmp_path,
+                                                                             monkeypatch):
+    """The table had no compacted file when both planned; the later commit would name a file
+    without the rows of a run the other folded."""
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    done = _compacted_meanwhile(monkeypatch, campaign, 12)
+    report = compact(str(campaign))
+    assert done and "metrics" in report.skipped and not report.compacted
+    assert _rows(campaign, "cfg/12") == [6.0]
+    named_files_exist(campaign)
+
+
 # -- a merge --------------------------------------------------------------------------------
 
 def _part(tmp_path, campaign, run_id: int) -> str:
@@ -313,6 +347,18 @@ def test_a_run_built_while_parts_are_merged_keeps_its_entry(tmp_path, monkeypatc
     entry = _run(campaign)
     assert entry["rows"] == 2 and not entry.get("compacted")
     assert _run(campaign, "cfg/12")["compacted"]
+    named_files_exist(campaign)
+
+
+def test_a_merge_that_planned_before_a_compaction_committed_refuses(tmp_path, monkeypatch):
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"])
+    part = _part(tmp_path, campaign, 12)
+    done = _compacted_meanwhile(monkeypatch, campaign, 13)
+    with pytest.raises(RuntimeError, match="changed while its parts were merged"):
+        merge(str(campaign), [part])
+    assert done and _rows(campaign, "cfg/13") == [6.5]
     named_files_exist(campaign)
 
 

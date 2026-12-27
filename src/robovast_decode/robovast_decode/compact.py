@@ -157,12 +157,17 @@ def _plans(manifest: dict, origin: Dict[tuple, str],
         if not runs:
             continue
         carried = sorted(compacted_runs(manifest, table) - set(runs))
-        whole = entry.get("campaign") or {}
-        previous = list(whole.get("files") or []) if whole.get("compacted") else []
+        previous = _compacted_files(manifest, table)
         carried = carried if previous else []
         origins = {key: origin.get((table, key), "") for key in list(runs) + carried}
         plans.append(_Plan(table, previous, carried, runs, origins))
     return plans
+
+
+def _compacted_files(manifest: dict, table: str) -> List[str]:
+    """The files of *table*'s compacted campaign entry in *manifest*; none without one."""
+    whole = manifest.get("tables", {}).get(table, {}).get("campaign") or {}
+    return list(whole.get("files") or []) if whole.get("compacted") else []
 
 
 def _heads(origin: Dict[tuple, str]) -> Dict[str, str]:
@@ -384,9 +389,9 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
         manifest = read_manifest_with_origin(campaign_dir)[0]
         held = []
         for plan, out in written:
-            previous = (manifest.get("tables", {}).get(plan.table, {}).get("campaign")
-                        or {}).get("files") or []
-            if plan.previous and previous != plan.previous:
+            # Unconditionally: a compaction committed since this one planned, onto a table
+            # that had no compacted file then, holds runs this file has no rows for.
+            if _compacted_files(manifest, plan.table) != plan.previous:
                 remove_files(campaign_dir, [out.rel])
                 report.skipped[plan.table] = "its entries changed while it was compacted"
             else:
@@ -527,8 +532,7 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
                 keys |= compacted_runs(manifest, table)
         if not files:
             continue
-        whole = current.get("tables", {}).get(table, {}).get("campaign") or {}
-        previous = list(whole.get("files") or []) if whole.get("compacted") else []
+        previous = _compacted_files(current, table)
         kept = compacted_runs(current, table) - built
         held = sorted(kept | keys | built)
         plans.append(_Plan(table, previous + files, sorted(kept | keys), {},
@@ -562,9 +566,8 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
         for plan, out in written:
             if not out.rel:
                 continue
-            was = (manifest.get("tables", {}).get(plan.table, {}).get("campaign") or {})
             ours = [f for f in plan.previous if not f.startswith(prefixes)]
-            if ours and was.get("files") != ours:
+            if _compacted_files(manifest, plan.table) != ours:
                 remove_files(campaign_dir, [o.rel for _, o in written if o.rel])
                 raise RuntimeError(f"the compacted file of {plan.table} changed while its parts "
                                    "were merged; merge again")
