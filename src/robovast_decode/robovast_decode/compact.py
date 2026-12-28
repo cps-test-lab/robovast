@@ -73,7 +73,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .tables import (CONTEXT_COLUMNS, LIVE_DIR, TABLES_DIR, CatalogCleared, _assemble,
-                     _incoming, cache_root, commit_segment, compacted_runs, drop_superseded,
+                     _incoming, cache_root, commit_segment, committing, compacted_runs,
+                     drop_superseded,
                      generation, head, manifest_lock, read_cache, read_manifest_with_origin,
                      record_campaign_table, remove_files, retire_earlier_cache, run_lock,
                      written_here)
@@ -626,5 +627,56 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     return report
 
 
-__all__ = ["CompactReport", "ROW_GROUP_ROWS", "SAMPLE_ROWS", "ZSTD_LEVEL", "compact",
+def adopt(campaign_dir: str, roots: Iterable[str], only: Optional[Iterable[str]] = None,
+          since: Optional[str] = None) -> List[str]:
+    """Enter caches built for some of the campaign's runs elsewhere as they are: each
+    delivered cache's run files move to their place, and each run's entries become one segment
+    of the campaign's catalog. Nothing of the campaign is compacted or written again, so what
+    this costs is the delivered runs', whatever the campaign holds. The run keys entered.
+
+    Each of *roots* (relative to the campaign's cache root) must hold run files only, as a
+    build that did not compact leaves them; a compacted file in one is refused, because
+    adopting it whole would make it the campaign's. *only* (``config/run`` keys) enters those
+    runs and leaves every other a part built -- a run that shares a job with one asked for,
+    built beside it, whose entries the campaign holds already.
+
+    A run's files are moved into place and its entries committed holding its lock and the
+    clear guard: *since* is the :func:`~robovast_decode.tables.generation` the parts were
+    planned in (by default, when this is called), and a clear since then refuses what is left
+    with :class:`~robovast_decode.tables.CatalogCleared`.
+    """
+    campaign_dir = os.path.abspath(campaign_dir)
+    root = cache_root(campaign_dir)
+    since = generation(campaign_dir) if since is None else since
+    # Before anything moves into the campaign's tables: retiring an earlier cache removes them.
+    retire_earlier_cache(campaign_dir)
+    only = set(only) if only is not None else None
+    adopted: List[str] = []
+    for rel in roots:
+        delivered = read_cache(os.path.join(root, rel))
+        by_run: Dict[str, dict] = {}
+        for table, entry in delivered.get("tables", {}).items():
+            if entry.get("campaign"):
+                raise ValueError(f"{rel} holds a compacted file of {table}: a delivered "
+                                 "part is adopted as run files, built without compacting")
+            for key, run in entry.get("runs", {}).items():
+                if only is not None and key not in only:
+                    continue
+                segment = by_run.setdefault(key, {"schemas": delivered.get("schemas", {}),
+                                                  "tables": {}})
+                segment["tables"][table] = {"runs": {key: run}}
+        for key, segment in sorted(by_run.items()):
+            files = [f for entry in segment["tables"].values()
+                     for run in entry["runs"].values() for f in run.get("files") or []]
+            with run_lock(campaign_dir, key), committing(campaign_dir, since, runs=[key]):
+                for file_rel in files:
+                    target = os.path.join(root, file_rel)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    os.replace(os.path.join(root, rel, file_rel), target)
+                commit_segment(campaign_dir, segment, since)
+            adopted.append(key)
+    return sorted(set(adopted))
+
+
+__all__ = ["CompactReport", "ROW_GROUP_ROWS", "SAMPLE_ROWS", "ZSTD_LEVEL", "adopt", "compact",
            "compacted_path", "merge"]

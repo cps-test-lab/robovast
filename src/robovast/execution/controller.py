@@ -1500,6 +1500,7 @@ class CampaignController:
                     self.backend.run_batch(
                         campaign_data, campaign_root=self.campaign_root, batch_tag=tag,
                         runs=reps, options=self.options)
+                self._build_batch_tables(tag, sorted(set(name_by_id.values())))
                 self._run_postprocessing(tag)
 
                 for ps in group:
@@ -1596,15 +1597,47 @@ class CampaignController:
         self._empty_batch_reason = _empty_batch_reason(unrunnable)
         return evaluations
 
+    def _build_batch_tables(self, tag: str, config_names) -> None:
+        """Build the tables the search's steps read for the batch's runs, before they run.
+
+        Where the runs ran -- the backend's ``table_builder``, Jobs on a cluster -- or by
+        worker processes, never in this thread: a step then reads built tables, and what it
+        costs per run is the same in the first batch and the last. Only the runs that lack a
+        table are built, so a batch resumed mid-way builds what is missing. A stop during the
+        build stops the batch, as one during its postprocessing does.
+        """
+        if not self.postprocessing:
+            return
+        from robovast.common.config_plugins import ensure_plugins_importable
+        from robovast.results_processing.campaign_tables import build_batch_tables
+        from robovast.results_processing.postprocessing import tables_read
+        from robovast_decode.build import find_runs
+        ensure_plugins_importable(self.vast_dir)
+        tables, undeclared = tables_read(self.postprocessing, self.vast_dir)
+        if undeclared:
+            logger.info("Batch %s: %s do(es) not say which tables it reads, so every table "
+                        "the batch's runs' records give is built", tag, ", ".join(undeclared))
+        runs = [run.key for name in config_names
+                for run in find_runs(self.campaign_root, config_name=name)]
+        should_stop = stop_checker(self.state, scope=STOP_RUNS)
+        build_batch_tables(
+            self.campaign_root, runs, tables,
+            table_builder=self.backend.table_builder(self.campaign_root,
+                                                     should_stop=should_stop),
+            should_stop=should_stop,
+            output=lambda line: logger.info("Batch %s: %s", tag, line))
+        if self.state is not None:
+            self.state.raise_if_stopped(f"stopped during the table build of batch {tag}")
+
     def _run_postprocessing(self, tag: str = "") -> None:
         """Run search.postprocessing over the campaign root (no-op if none).
 
         Runs before each batch is scored, in this process, with the same loader and runner as
         ``results_processing.postprocessing`` -- so a plugin (entry-point name or local
         ``./file.py:Class``) that writes per-run ``metrics.csv`` for the extractor runs here
-        exactly as it does at campaign end. The tables it reads are built from the batch's
-        records when it asks for them; its ``rosbags_*`` entries are the decoder's
-        configuration, recorded when the campaign's config was frozen.
+        exactly as it does at campaign end. The tables it says it reads are built for the
+        batch's runs before it runs (:meth:`_build_batch_tables`); its ``rosbags_*`` entries
+        are the decoder's configuration, recorded when the campaign's config was frozen.
 
         *tag* names the batch in the log.
         """

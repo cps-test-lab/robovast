@@ -826,3 +826,35 @@ def test_a_download_taken_while_a_build_commits_lands_a_catalog_that_reads(tmp_p
     # Built again from the record the download carried, which it took before the change.
     assert _rows(landed, "cfg/10") == [5.0]
     assert _rows(landed, "cfg/11") == [5.5]
+
+
+# -- the adoption of a part -----------------------------------------------------------------
+
+def test_a_clear_waits_for_an_adoption_between_its_moves_and_its_commit(tmp_path,
+                                                                        monkeypatch):
+    """A part's run files are moved into place and committed holding the run's lock and the
+    clear guard: a clear goes before or after, never between."""
+    import shutil
+
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "p0")
+    entered, go = _held(monkeypatch, compact_module, "commit_segment")
+    asking = Asking(monkeypatch, ".clear.lock")
+    adopter = asking.start(adopt, str(campaign), ["parts/p0"])
+    assert entered.wait(30)                     # its files moved, not committed
+    clearer = asking.start(clear_catalog, str(campaign))
+    asking.reached(clearer)
+    go.set()
+    adopter.join(30)
+    clearer.join(30)
+    assert adopter.out.get("result") == ["cfg/10"], adopter.out
+    assert read_manifest(str(campaign))["tables"] == {}, "the clear came after the commit"
+    named_files_exist(campaign)

@@ -351,3 +351,38 @@ def test_a_compacted_run_built_again_with_no_rows_reads_none_of_its_old_ones(tmp
     rows = Engine([Scope(str(campaign))], workers=1).arrow(
         "SELECT run_id FROM metrics ORDER BY run_id").column("run_id").to_pylist()
     assert rows == [10, 11]
+
+
+def test_a_part_adopted_into_an_earlier_cache_is_kept(tmp_path):
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10])
+    root = Path(cache_root(str(campaign)))
+    root.mkdir()
+    (root / LEGACY_MANIFEST).write_text('{"version": 1, "tables": {}}')
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"]) == ["cfg/10"]
+    entry = read_manifest(str(campaign))["tables"]["metrics"]["runs"]["cfg/10"]
+    assert all((root / rel).is_file() for rel in entry["files"])
+
+
+def test_a_part_adopts_only_the_runs_asked_for_not_their_job_mates(tmp_path):
+    """A part built beside the asked-for runs the runs that share their job; the campaign
+    holds those already, and adopting them again would write over the files it names."""
+    from robovast_decode.compact import adopt
+
+    part_runs = tmp_path / "part"
+    make_runs(part_runs, [10, 11])
+    build(str(part_runs), tables=["metrics"])
+    campaign = tmp_path / "camp"
+    make_runs(campaign, [10, 11])
+    build(str(campaign), tables=["metrics"], runs=["cfg/11"])
+    root = Path(cache_root(str(campaign)))
+    before = run_table_file(campaign, "metrics", "cfg", 11).stat().st_ino
+    shutil.copytree(Path(cache_root(str(part_runs))), root / "parts" / "0" / "p0")
+    assert adopt(str(campaign), ["parts/0/p0"], only=["cfg/10"]) == ["cfg/10"]
+    assert run_table_file(campaign, "metrics", "cfg", 11).stat().st_ino == before

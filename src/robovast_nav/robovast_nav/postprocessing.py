@@ -164,6 +164,7 @@ class Nav2BtTree(BasePostprocessingPlugin):
     """
 
     scope = "run"
+    tables = (RAW_TABLE,)
 
     def __call__(self, results_dir: str, config_dir: str,
                  bt_xml: Optional[str] = None, file: str = "nav2_behaviors.csv",

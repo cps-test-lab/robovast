@@ -4065,12 +4065,14 @@ class KubernetesBackend(ExecutionBackend):
 
     def table_builder(self, campaign_root: str, should_stop=None):
         """Build the campaign's tables in parts, one Job each (``table_jobs``), with the
-        sidecar the campaign ran with.
+        sidecar the campaign ran with: a search's batch's runs, the runs a campaign's end
+        still lacks, or every run.
 
         A part is sized from the campaign's own record of what its system under test was
         given on each node (:func:`~.table_jobs.recorded_sizing`), the record a
         postprocessing started later reads too. ``None`` when that record says nothing about
-        the size: the tables are built where the campaign is postprocessed.
+        the size: a batch's tables are then built by the controller's worker processes, and a
+        campaign's end builds them where the campaign is postprocessed.
         """
         from .table_jobs import cluster_pod_builder  # noqa: PLC0415
         return cluster_pod_builder(

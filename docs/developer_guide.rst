@@ -1189,6 +1189,16 @@ what it names, and writes its result as a file in a run directory: a run's ``*.c
 (:mod:`robovast_decode.authored`). ``robovast_nav``'s ``nav2_bt_tree`` is the reference: it
 reads ``nav2_behavior_tree`` and writes each run's ``nav2_behaviors.csv``.
 
+**Say which tables a step reads.** The class attribute ``tables`` names them -- or
+:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`
+when they depend on the entry's parameters. A search builds them for each batch's runs before
+its ``search.postprocessing`` steps run, where the runs ran (Jobs on a cluster) or in worker
+processes, so a step reads tables already built and what it costs per run does not grow with
+the campaign. A step that leaves ``tables`` at ``None`` has every table the batch's runs'
+records give built for it, and the batch's log names it. A table an earlier step writes as a
+run's file is read as that file, built when it is read; a run that had no such file when the
+batch's tables were built is looked at again once it has one.
+
 **Creating a Postprocessing Plugin:**
 
 .. code-block:: python

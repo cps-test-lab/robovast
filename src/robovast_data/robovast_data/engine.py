@@ -54,7 +54,8 @@ from __future__ import annotations
 import multiprocessing
 import os
 import threading
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -64,7 +65,7 @@ import pyarrow as pa
 
 from robovast_decode.authored import header, run_files
 from robovast_decode.build import (CAMPAIGN_TABLES, DERIVED_TABLES, RECORDING_TABLE, Run,
-                                   available_tables, build, find_runs, settled)
+                                   FilesOfRuns, available_tables, build, find_runs, settled)
 from robovast_decode.layout import decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
@@ -193,13 +194,19 @@ class Engine:
 
     *workers* builds that many runs' tables at once in separate processes (``1`` builds in
     this process); *threads* and *memory_limit* bound what one query may use; *progress* is
-    called with ``(done, total)`` while tables are built.
+    called with ``(done, total)`` while tables are built. *in_process* is how many runs'
+    builds at most are done in this process rather than in worker processes: few runs build
+    faster without starting workers, and a caller whose thread must not decode -- a search's
+    controller -- asks for none. *should_stop*, read as each run's build ends, stops a build
+    of many runs: the runs being built finish and are entered, no other is started.
     """
 
     def __init__(self, scopes: Iterable[Scope], *, workers: Optional[int] = None,
                  threads: Optional[int] = None, memory_limit: Optional[str] = None,
                  timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
-                 progress: Optional[Callable[[int, int], None]] = None):
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 in_process: int = _IN_PROCESS,
+                 should_stop: Optional[Callable[[], bool]] = None):
         self.scopes = list(scopes)
         #: ``(campaign dir, run key)`` of the runs a clear refused the built tables of.
         self._cleared: set = set()
@@ -213,6 +220,8 @@ class Engine:
         self.memory_limit = memory_limit
         self.timeout_s = timeout_s
         self.progress = progress
+        self.in_process = in_process
+        self.should_stop = should_stop
 
     # -- which runs ------------------------------------------------------------------------
 
@@ -246,6 +255,7 @@ class Engine:
             runs = self._runs(scope)
             manifest = self._view(scope, runs)
             config = decoder_config(scope.campaign_dir)
+            files = FilesOfRuns(scope.campaign_dir)
             for run in runs:
                 todo = []
                 for table in tables:
@@ -256,7 +266,8 @@ class Engine:
                     demanded.append((scope, table, run.key))
                     entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(
                         run.key)
-                    if settled(scope.campaign_dir, table, entry):
+                    if settled(scope.campaign_dir, table, entry, manifest, run.key,
+                               config=config, files=files):
                         # Final, or a live session is appending its parts as the run records:
                         # the query reads the parts written so far.
                         continue
@@ -270,8 +281,10 @@ class Engine:
         total = len(work)
         if not total:
             return
-        if self.workers <= 1 or total <= _IN_PROCESS:
+        if self.in_process and (self.workers <= 1 or total <= self.in_process):
             for done, (scope, config, key, todo) in enumerate(work, 1):
+                if self.should_stop is not None and self.should_stop():
+                    return
                 if _build_one(scope.campaign_dir, todo, key, config):
                     self._cleared.add((scope.campaign_dir, key))
                 if self.progress:
@@ -281,14 +294,47 @@ class Engine:
         # mid-flight.
         with ProcessPoolExecutor(max_workers=min(self.workers, total),
                                  mp_context=multiprocessing.get_context("spawn")) as pool:
-            futures = {pool.submit(_build_one, scope.campaign_dir, todo, key, config):
-                       (scope.campaign_dir, key)
-                       for scope, config, key, todo in work}
-            for done, future in enumerate(as_completed(futures), 1):
-                if future.result():
-                    self._cleared.add(futures[future])
-                if self.progress:
-                    self.progress(done, total)
+            # As many in flight as there are workers, the next one submitted as one ends: a
+            # stop then starts no other. Each worker commits its run itself, so what finished
+            # is entered even when another failed.
+            queued = iter(work)
+            running = {}
+            done = 0
+
+            def died(exc: BrokenProcessPool, *keys: str) -> BrokenProcessPool:
+                lost = [key for future, (_dir, key) in running.items()
+                        if not future.done() or future.exception() is not None]
+                return BrokenProcessPool(
+                    f"{exc} -- building the tables of {', '.join(sorted({*keys, *lost}))}")
+
+            def submit_next() -> None:
+                for scope, config, key, todo in queued:
+                    try:
+                        future = pool.submit(_build_one, scope.campaign_dir, todo, key, config)
+                    except BrokenProcessPool as exc:
+                        raise died(exc, key) from exc
+                    running[future] = (scope.campaign_dir, key)
+                    return
+
+            for _ in range(min(self.workers, total)):
+                if self.should_stop is not None and self.should_stop():
+                    break
+                submit_next()
+            while running:
+                finished, _pending = wait(set(running), return_when=FIRST_COMPLETED)
+                for future in finished:
+                    where = running.pop(future)
+                    try:
+                        cleared = future.result()
+                    except BrokenProcessPool as exc:
+                        raise died(exc, where[1]) from exc
+                    if cleared:
+                        self._cleared.add(where)
+                    done += 1
+                    if self.progress:
+                        self.progress(done, total)
+                    if self.should_stop is None or not self.should_stop():
+                        submit_next()
 
     def build(self, tables: Optional[Iterable[str]] = None, *, compact: bool = True,
               progress: Optional[Callable[[str, int, int], None]] = None) -> "Built":
@@ -304,8 +350,9 @@ class Engine:
         else:
             names = set()
             for scope in self.scopes:
+                keys = None if scope.whole else [r.key for r in self._runs(scope)]
                 names |= set(available_tables(scope.campaign_dir,
-                                              decoder_config(scope.campaign_dir)))
+                                              decoder_config(scope.campaign_dir), runs=keys))
         saved = self.progress
         self.progress = (lambda done, total: progress("build", done, total)) if progress else None
         try:

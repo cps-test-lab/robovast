@@ -192,6 +192,11 @@ class NavMetrics(BasePostprocessingPlugin):
     not change once the run has ended.
     """
 
+    def tables_for(self, params: dict) -> list:
+        # The behaviours table is the run's own file an earlier step writes, read as it is.
+        return [params.get('poses', 'ground_truth_poses'), *_CLEARANCE_TABLES,
+                *_COLLISION_TABLES]
+
     def __call__(self, results_dir: str, config_dir: str,
                  poses: str = 'ground_truth_poses', file: str = 'nav_metrics.csv',
                  force: bool = False, provenance_file: str | None = None,
