@@ -396,3 +396,69 @@ def test_a_pass_that_stops_part_way_leaves_no_table_read_from_the_file_before(tm
             runs)
     entries = _manifest(root)["tables"]["doubled"]["runs"]
     assert not any(entries[r.key]["complete"] for r in runs), "read as current from before"
+
+
+def _with_step(root, body, table="doubled"):
+    """The campaign's end given a step that hands *body* over as *table*."""
+    (root / "_config" / "steps.py").write_text(
+        "from robovast.results_processing.postprocessing_plugins import "
+        "BasePostprocessingPlugin\n\n"
+        "class Step(BasePostprocessingPlugin):\n"
+        "    tables = ('nav_metrics',)\n"
+        f"    outputs = ({table!r},)\n"
+        f"    own_headers = {{{table!r}: ('once', 'twice')}}\n\n"
+        "    def derive(self, data, runs, config_dir):\n"
+        "        rows = data.table('nav_metrics')[['config_name', 'run_id', 'duration_s']]\n"
+        f"        return {{{table!r}: {body}}}\n")
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\n"
+        "results_processing:\n  postprocessing:\n  - ./steps.py:Step\n")
+
+
+@pytest.mark.parametrize("name", ["my-doubled.csv", "my_doubled.jsonl"])
+def test_a_runs_own_file_of_the_table_under_another_name_refuses_the_step(tmp_path, name):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows", table="my_doubled")
+    text = "v\n1\n" if name.endswith("csv") else '{"format": "some_log"}\n{"v": 1}\n'
+    (root / "cfg-a" / "0" / name).write_text(text)
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and name in message
+    assert not list(root.glob("*/*/my_doubled.csv"))
+    if name.endswith("csv"):
+        got = query_data_db(root, "SELECT v FROM my_doubled")["rows"]
+        assert [r["v"] for r in got] == [1], "the run's table is read as before"
+
+
+def test_a_step_writes_over_the_files_it_knows_as_its_own(tmp_path):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows.assign(twice=rows['duration_s'] * 2)")
+    for run in ("cfg-a/0", "cfg-a/1", "cfg-b/0", "cfg-b/1"):
+        (root / run / "doubled.csv").write_text("once,twice\n1,2\n")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    got = query_data_db(root, "SELECT twice FROM doubled ORDER BY 1")["rows"]
+    assert [r["twice"] for r in got] == [20, 20, 22, 22]
+
+
+def test_text_that_begins_with_a_hash_is_kept(tmp_path):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows.drop(columns='duration_s').assign(color='#ff0000', v=1.5)")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    got = query_data_db(root, "SELECT color, v FROM doubled")["rows"]
+    assert [(r["color"], r["v"]) for r in got] == [("#ff0000", 1.5)] * 4
+
+
+@pytest.mark.parametrize("body, said", [
+    ("rows.assign(config_name='elsewhere')", "elsewhere/"),
+    ("rows.assign(run_id=rows['run_id'].astype('Int64').where(rows['run_id'] > 0))", "None"),
+])
+def test_a_row_that_names_no_run_of_the_pass_is_refused(tmp_path, body, said):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, body)
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and "none of the runs" in message and said in message

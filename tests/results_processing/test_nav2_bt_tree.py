@@ -102,3 +102,22 @@ def test_validation_refuses_a_parameter_the_step_does_not_take_by_name(tmp_path)
     assert "'file'" in named[0] and "'force'" in named[1]
     assert _postprocessing_problems([{"nav2_bt_tree": {"bt_xml": "bt.xml"}}], str(tmp_path),
                                     "results_processing.postprocessing") == []
+
+
+def test_the_campaigns_end_writes_the_steps_own_earlier_files_anew(campaign):
+    """A campaign whose runs hold the step's files without a mark or record of them."""
+    from robovast.results_processing.postprocessing import run_postprocessing
+
+    root, _config = campaign
+    (root / "_config" / "files").mkdir(parents=True)
+    (root / "_config" / "files" / "bt.xml").write_text(_XML)
+    (root / "_config" / "campaign.vast").write_text(
+        "version: 7\nexecution:\n  containers: {}\nresults_processing:\n  postprocessing:\n"
+        "  - nav2_bt_tree: {bt_xml: files/bt.xml}\n")
+    header = "timestamp,behavior_name,behavior_id,parent_id,status,status_name,class_name"
+    for run in ("0", "1"):
+        (root / "cfg" / run / "nav2_behaviors.csv").write_bytes(f"{header}\r\n".encode())
+    ok, message = run_postprocessing(str(root.parent), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    for run in (0, 1):
+        assert len(Campaign(str(root)).table("nav2_behaviors", config="cfg", run=run)) > 0

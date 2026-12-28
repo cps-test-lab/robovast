@@ -189,3 +189,28 @@ def test_an_extractor_of_the_earlier_form_is_refused_by_name():
     (no_rows,) = _extract_signature_problems(_NoRows, "./e.py:NoRows")
     assert "takes no rows" in str(no_rows)
     assert _extract_signature_problems(_Declaring, "./e.py:Declaring") == []
+
+
+def test_a_table_no_step_of_the_search_hands_over_is_refused():
+    from robovast.common.config_validation import _requires_tables_problems
+
+    (problem,) = _requires_tables_problems(_Declaring, "./e.py:Declaring", {"speeds"})
+    assert "nav2_behaviors" in str(problem) and "speeds" in str(problem)
+    assert _requires_tables_problems(_Declaring, "./e.py:Declaring", {"nav2_behaviors"}) == []
+
+
+@pytest.mark.parametrize("body, said", [
+    ("outputs = ('t',)", "has no derive()"),
+    ("outputs = 'run'\n    def derive(self, data, runs, config_dir): return {}", "single string"),
+    ("outputs = ('t',)\n    def derive(self, data, runs, config_dir, needed): return {}",
+     "needs the parameter 'needed'"),
+])
+def test_a_step_that_cannot_hand_its_rows_over_is_refused_by_validation(tmp_path, body, said):
+    from robovast.common.config_validation import _postprocessing_problems
+
+    (tmp_path / "s.py").write_text(
+        "from robovast.results_processing.postprocessing_plugins import "
+        f"BasePostprocessingPlugin\n\nclass S(BasePostprocessingPlugin):\n    {body}\n")
+    (problem,) = _postprocessing_problems(["./s.py:S"], str(tmp_path), "search.postprocessing",
+                                          rows_only=True)
+    assert said in str(problem)

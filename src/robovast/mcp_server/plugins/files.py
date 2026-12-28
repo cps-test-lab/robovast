@@ -61,6 +61,7 @@ _LAYOUT = """
       _jobs/job-M/          sysinfo.yaml, resource_usage_*.csv, logs/system*.log; a
                             search nests jobs as batch-N/job-M/, or batch-N/reps-K/job-M/
                             when a batch runs several repetition groups
+      _search/batch-N/      <table>.parquet: the rows a search's batch was scored on
       <config_name>/        _config/ (config.yaml, maps/), _transient/, one dir per run
       <config_name>/<run>/  test.xml (JUnit), out.csv, rosbag2/, roqsim_bag/, *.webm (a
                             recorded camera; videos.csv lists them with their timing)

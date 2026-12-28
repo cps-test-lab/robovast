@@ -1200,7 +1200,7 @@ def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins
 
 
 def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(),
-                             rows_only=False):
+                             rows_only=False, produced=None):
     """Resolve every postprocessing command (entry-point name or local file ref).
 
     Uses the same resolver the runtime uses (``resolve_postprocessing_plugin``),
@@ -1214,7 +1214,8 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
 
     An entry-point name a declared ``plugins:`` spec may provide is reported as
     :func:`_unresolved_plugin_problem` says. *rows_only* refuses a step that does not hand
-    its rows over, which a search's postprocessing keeps as its trace.
+    its rows over, which a search's postprocessing keeps as its trace. *produced*, a set, is
+    given the tables the steps hand over.
     """
     from robovast.results_processing.campaign_tables import (  # pylint: disable=import-outside-toplevel
         decoder_groups, is_decoder_command)
@@ -1253,6 +1254,10 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                 "postprocessing", "Postprocessing command", name, POSTPROCESSING_GROUP, e,
                 vast_dir, declared_plugins, field=f"{field_prefix}[{i}]"))
             continue
+        handing = _step_form_problem(plugin, name)
+        if handing:
+            problems.append(_problem("postprocessing", handing, field=f"{field_prefix}[{i}]"))
+            continue
         if rows_only and not hands_rows_over(plugin):
             problems.append(_problem(
                 "postprocessing",
@@ -1260,13 +1265,19 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                 f"each batch derived as its trace, so its steps name the tables they produce "
                 f"(outputs) and return their rows from derive().",
                 field=f"{field_prefix}[{i}]"))
-        elif hands_rows_over(plugin) and isinstance(command, dict):
+        elif hands_rows_over(plugin):
+            params = (command[name] or {}) if isinstance(command, dict) else {}
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} needs the parameter {param!r}, which the entry does not give.",
+                field=f"{field_prefix}[{i}]")
+                for param in _missing_params(plugin.derive, params))
             problems.extend(_problem(
                 "postprocessing",
                 f"{name} takes no parameter {param!r}: its derive() does not, so the entry "
                 f"states something nothing reads. Remove it.",
                 field=f"{field_prefix}[{i}].{param}")
-                for param in _unread_params(plugin.derive, command[name] or {}))
+                for param in _unread_params(plugin.derive, params))
         if hands_rows_over(plugin):
             for table in plugin.outputs:
                 problem = output_name_problem(table)
@@ -1280,7 +1291,33 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                         f"step's. Rename one step's output.", field=f"{field_prefix}[{i}]"))
                 else:
                     producers[table] = name
+    if produced is not None:
+        produced.update(producers)
     return problems
+
+
+def _step_form_problem(plugin, name: str) -> str:
+    """What keeps a step that names ``outputs`` from handing their rows over, or ``""``."""
+    from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
+        BasePostprocessingPlugin)
+    outputs = getattr(plugin, "outputs", ())
+    if isinstance(outputs, str):
+        return (f"{name} names its outputs as a single string ({outputs!r}), which iterates as "
+                f"its characters. Use a tuple: ({outputs!r},).")
+    if outputs and getattr(type(plugin), "derive", None) is BasePostprocessingPlugin.derive:
+        return f"{name} names the tables it produces (outputs) and has no derive()."
+    return ""
+
+
+def _missing_params(func, params: dict) -> list:
+    """The parameters without a default a step's ``derive`` has and *params* does not give."""
+    try:
+        named = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return []
+    return [n for n, p in list(named.items())[3:]
+            if p.default is inspect.Parameter.empty and n not in params
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)]
 
 
 def _unread_params(func, params: dict) -> list:
@@ -1299,7 +1336,7 @@ def _unread_params(func, params: dict) -> list:
     return [key for key in params if key not in taken]
 
 
-def _search_problems(search, vast_dir, declared_plugins=()):
+def _search_problems(search, vast_dir, declared_plugins=(), produced=None):
     """Resolve and interface-check the search strategy and extractor plugins.
 
     Both are referenced like every other plugin (entry-point name or local
@@ -1367,7 +1404,7 @@ def _search_problems(search, vast_dir, declared_plugins=()):
                 else:
                     problems.extend(_extract_signature_problems(extractor_cls, plugin))
                     problems.extend(
-                        _requires_tables_problems(extractor_cls, plugin))
+                        _requires_tables_problems(extractor_cls, plugin, produced))
 
     return problems
 
@@ -1442,13 +1479,14 @@ def _extract_signature_problems(extractor_cls, plugin):
     return problems
 
 
-def _requires_tables_problems(extractor_cls, plugin):
+def _requires_tables_problems(extractor_cls, plugin, produced=None):
     """Refuse a malformed ``requires_tables`` rather than checking nothing at runtime.
 
     The declaration is what turns a table the batch's steps did not hand over into a
     ``NoSampleError`` instead of whatever the extractor's own code does with an empty table,
     so a typo in it is checked here, where a wrong declaration is still cheap. A bare string
-    is refused: iterating one yields its characters.
+    is refused: iterating one yields its characters. So is a table no step of the search hands
+    over (*produced*, where every step of it could be resolved): no cell would be scored.
     """
     declared = getattr(extractor_cls, "requires_tables", ())
     field = "search.extract.plugin"
@@ -1465,10 +1503,16 @@ def _requires_tables_problems(extractor_cls, plugin):
             "search-extractor",
             f"'{plugin}' declares requires_tables as {type(declared).__name__}, which "
             f"cannot be iterated. It is a tuple of table names.", field=field)]
+    malformed = [n for n in names if not isinstance(n, str) or not n or "/" in n]
     return [_problem("search-extractor",
                      f"'{plugin}' declares a requires_tables entry that is not a table name: "
-                     f"{name!r}.", field=field)
-            for name in names if not isinstance(name, str) or not name or "/" in name]
+                     f"{name!r}.", field=field) for name in malformed] + [
+        _problem("search-extractor",
+                 f"'{plugin}' reads the table {name!r}, which no step of search.postprocessing "
+                 f"hands over{': they hand over ' + ', '.join(sorted(produced)) if produced else ''}"
+                 f".", field=field)
+        for name in names if produced is not None and name not in malformed
+        and name not in produced]
 
 
 def _plugin_ref_problems(raw, vast_dir):
@@ -1491,10 +1535,13 @@ def _plugin_ref_problems(raw, vast_dir):
 
     search = raw.get("search")
     if isinstance(search, dict):
-        problems.extend(_postprocessing_problems(
+        produced = set()
+        steps = _postprocessing_problems(
             search.get("postprocessing"), vast_dir, "search.postprocessing", declared,
-            rows_only=True))
-        problems.extend(_search_problems(search, vast_dir, declared))
+            rows_only=True, produced=produced)
+        problems.extend(steps)
+        problems.extend(_search_problems(search, vast_dir, declared,
+                                         None if steps else produced))
 
     return problems
 

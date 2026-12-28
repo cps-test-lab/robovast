@@ -66,6 +66,11 @@ class BasePostprocessingPlugin:
     #: The tables the step hands rows over for (:meth:`derive`); empty for a step that runs.
     outputs: Tuple[str, ...] = ()
 
+    #: ``{table: columns}`` of a step that has files of its own in the runs' directories: a
+    #: run's ``<table>.csv`` whose header is exactly these columns is the step's, and the
+    #: campaign's end writes it anew. Any other file postprocessing did not write is the run's.
+    own_headers: Mapping[str, Tuple[str, ...]] = {}
+
     def tables_for(self, params: dict) -> Optional[List[str]]:  # noqa: ARG002
         """The tables the step reads with *params*; :attr:`tables` unless overridden."""
         return None if self.tables is None else list(self.tables)

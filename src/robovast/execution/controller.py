@@ -1668,7 +1668,10 @@ class CampaignController:
         # derived.
         if self.state is not None:
             self.state.raise_if_stopped(f"stopped during the postprocessing of batch {tag}")
-        write_trace(self.campaign_root, tag, batch_id, rows, steps)
+        # The rows an interrupted run of the batch scored its recorded cells on stay theirs.
+        scored = {row["config_name"] for row in self.store.units(batch_id)
+                  if row["status"] != "recalled" and row["config_name"]}
+        write_trace(self.campaign_root, tag, batch_id, rows, steps, scored=scored)
         return rows
 
 

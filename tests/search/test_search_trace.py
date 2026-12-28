@@ -413,3 +413,74 @@ def test_two_steps_that_produce_one_table_are_refused_naming_both(tmp_path):
     (campaign / "_transient" / "job_links.yaml").write_text("{}\n")
     with pytest.raises(ValueError, match=r"\./steps\.py:Speeds and \./steps\.py:Again both"):
         derive_batch(steps, str(campaign), str(tmp_path), ["c/0"], output=lambda _line: None)
+
+
+@pytest.mark.parametrize("again", ["batch-0", "batch-0/reps-1"])
+def test_a_resumed_batch_keeps_the_rows_its_recorded_cells_were_scored_on(tmp_path, again):
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    def rows(v, *configs):
+        return pa.table({"config_name": list(configs), "run_id": [0] * len(configs),
+                         "v": [v] * len(configs)})
+
+    def held(table):
+        [path] = (tmp_path / "_search").rglob(f"{table}.parquet")
+        got = pq.read_table(path, partitioning=None).to_pylist()
+        return sorted((r["config_name"], r["v"]) for r in got)
+
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows(1.0, "x", "y"), "b": rows(1.0, "x")},
+                {"a": "s", "b": "s"})
+    write_trace(str(tmp_path), again, 1, {"a": rows(2.0, "x", "y")}, {"a": "s"}, scored={"x"})
+    assert held("a") == [("x", 1.0), ("y", 2.0)]
+    assert held("b") == [("x", 1.0)], "its step failed this time; the score stands on these"
+
+
+class _Cut(BaseException):
+    """The process going away: nothing after it runs."""
+
+
+@pytest.mark.parametrize("change", ["raise ValueError('gone')", "rows['v'] = rows['v'] + 100"])
+def test_a_search_resumed_mid_batch_keeps_what_its_recorded_cell_was_scored_on(tmp_path, change):
+    cfg = _cfg(batches=1)
+
+    def controller(steps):
+        return CampaignController(
+            campaign_id="camp", results_dir=str(tmp_path), runs=2, backend=_Backend(),
+            options=RunOptions(), store=CampaignStore(tmp_path / "camp" / STORE_FILENAME),
+            campaign_config_dump={"version": 1}, vast_dir=str(tmp_path),
+            strategy=build_strategy(cfg), evaluator=Evaluator(cfg, str(tmp_path)),
+            compose=_Compose(), per_batch=cfg.per_batch,
+            stop_conditions=build_stop_conditions(cfg), postprocessing=[f"./{steps}:Speeds"])
+
+    def kept():
+        rows = pq.read_table(tmp_path / "camp" / "_search" / "batch-0" / "speeds.parquet",
+                             partitioning=None).to_pylist()
+        return {(r["config_name"], r["run_id"]): r["top_speed"] for r in rows}
+
+    (tmp_path / "steps.py").write_text(STEP)
+    first = controller("steps.py")
+    record, scored = first.store.record_unit, []
+
+    def one_then_cut(*args, **kwargs):
+        if scored:
+            raise _Cut()
+        scored.append(kwargs["config_name"])
+        return record(*args, **kwargs)
+
+    first.store.record_unit = one_then_cut
+    with pytest.raises(_Cut):
+        first.run()
+    first.store.close()
+    before = {k: v for k, v in kept().items() if k[0] == scored[0]}
+    assert len(before) == 2
+
+    line = '        rows = data.table("samples")\n'
+    assert line in STEP
+    (tmp_path / "changed.py").write_text(STEP.replace(line, f"{line}        {change}\n"))
+    controller("changed.py").run()
+    after = kept()
+    assert {k: v for k, v in after.items() if k[0] == scored[0]} == before
+    others = [v for k, v in after.items() if k[0] != scored[0]]
+    assert all(v > 100 for v in others), "the cell scored now is scored on the rows of now"

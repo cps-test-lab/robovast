@@ -171,6 +171,7 @@ class Nav2BtTree(BasePostprocessingPlugin):
     scope = "run"
     tables = (RAW_TABLE,)
     outputs = (BEHAVIORS_TABLE,)
+    own_headers = {BEHAVIORS_TABLE: tuple(_BEHAVIORS_FIELDS)}
 
     def derive(  # pylint: disable=arguments-differ
             self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:

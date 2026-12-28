@@ -28,6 +28,7 @@ names them (:mod:`robovast_data`); nothing here converts or ingests. What runs a
 3. the provenance record, last, which is what says the campaign is postprocessed; then the
    campaign's metadata.
 """
+import csv
 import inspect
 import json
 import logging
@@ -56,6 +57,7 @@ from robovast.results_processing.metadata import generate_campaign_metadata
 from robovast.results_processing.postprocessing_plugins import hands_rows_over, output_name_problem
 from robovast.search.trace import TRACE_COLUMNS
 from robovast_data import Data, Scope
+from robovast_decode.authored import run_files
 from robovast_decode.build import find_runs
 from robovast_decode.tables import commit_segment, generation, record_run_absent
 
@@ -247,6 +249,7 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
         raise ValueError(f"{plugin_name} names the tables {declared} and handed over "
                          f"{sorted(handed)}")
     out = {}
+    known = {run.key for run in runs}
     for table in declared:
         rows = handed[table]
         if isinstance(rows, pd.DataFrame):
@@ -271,6 +274,13 @@ def derive_step(plugin, plugin_name: str, params: dict, data: Data, runs,
                 f"{plugin_name}: the rows of {table} name their run by config_name "
                 f"{rows.schema.field('config_name').type} and run_id "
                 f"{rows.schema.field('run_id').type}; a run is named by text and an integer")
+        distinct = rows.select(["config_name", "run_id"]).group_by(
+            ["config_name", "run_id"]).aggregate([]).to_pylist()
+        strays = {f"{row['config_name']}/{row['run_id']}" for row in distinct} - known
+        if strays:
+            raise ValueError(f"{plugin_name}: the rows of {table} name {sorted(strays)[0]}"
+                             f"{' and others' if len(strays) > 1 else ''}, which is none of the "
+                             "runs it was asked for")
         rows = rows.drop([c for c in ("campaign_id",) if c in rows.column_names])
         out[table] = rows.add_column(0, "campaign_id",
                                      pa.array([campaign_id] * rows.num_rows, pa.string()))
@@ -304,6 +314,9 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
     """
     campaign_id = os.path.basename(os.path.normpath(campaign_dir))
     runs = find_runs(campaign_dir, keys=sorted(set(run_keys)))
+    if not runs:
+        output("No run of the batch to derive anything of")
+        return True, {}, {}
     scopes = _row_scopes(campaign_dir, runs)
     plugins = load_postprocessing_plugins()
     success = True
@@ -333,8 +346,8 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
                 "(outputs) and return their rows from derive()")
         claim_outputs(producers, plugin, plugin_name)
         output(f"[{i}/{len(commands)}] Deriving: {plugin_name}")
-        data = (StepData(scopes, earlier, lambda line, step=plugin_name: output(
-            f"  {step}: {line}"), in_process=0, trace=False) if scopes else None)
+        data = StepData(scopes, earlier, lambda line, step=plugin_name: output(
+            f"  {step}: {line}"), in_process=0, trace=False)
         try:
             handed = derive_step(plugin, plugin_name, params, data, runs, config_dir,
                                  campaign_id)
@@ -355,26 +368,47 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
 RUN_FILE_MARK = "# robovast postprocessing output: "
 
 
-def _ours(path: str, recorded: frozenset, rel: str) -> bool:
+def _ours(path: str, recorded: frozenset, rel: str, header=None) -> bool:
     """Whether the run file at *path* is postprocessing's: named as its output by an earlier
-    pass's record, or written by a step's rows (its first line says so)."""
+    pass's record, written by a step's rows (its first line says so), or a file the step knows
+    as its own by its *header*
+    (:attr:`~.postprocessing_plugins.BasePostprocessingPlugin.own_headers`)."""
     if rel in recorded:
         return True
     try:
         with open(path, encoding="utf-8") as fh:
-            return fh.readline().startswith(RUN_FILE_MARK)
+            first = fh.readline()
     except (OSError, UnicodeDecodeError):
         return False
+    return first.startswith(RUN_FILE_MARK) or (
+        header is not None and first.rstrip("\r\n") == ",".join(header))
+
+
+def _claimed_elsewhere(run, table: str, recorded: frozenset, campaign_dir: str, header) -> str:
+    """The file of *run*, not postprocessing's own ``<table>.csv``, that is its table *table* --
+    whatever its name, since a table is named after a file's stem -- or ``""``."""
+    path = os.path.join(run.path, f"{table}.csv")
+    rel = os.path.relpath(path, campaign_dir).replace(os.sep, "/")
+    if os.path.exists(path) and not _ours(path, recorded, rel, header):
+        return rel
+    found = run_files(run.path)
+    if table in found.refused:
+        return f"{run.key} ({found.refused[table]})"
+    held = found.tables.get(table)
+    if held is None or os.path.abspath(held) == os.path.abspath(path):
+        return ""
+    return os.path.relpath(held, campaign_dir).replace(os.sep, "/")
 
 
 def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
-                     rows: Dict[str, pa.Table], runs) -> List[dict]:
+                     rows: Dict[str, pa.Table], runs, own_headers=None) -> List[dict]:
     """Keep what a step handed over at the campaign's end as each run's own file,
     ``<run>/<table>.csv``, which is the run's table of that name; the provenance entries.
 
     Only postprocessing's own files are written over or removed -- a run with no row loses the
-    one an earlier pass wrote. A file of that name the run recorded, or anything else wrote,
-    is refused, naming it: the step's table and the run's file would be one table twice, and
+    one an earlier pass wrote. *own_headers* (``{table: columns}``) is how a step knows files it
+    wrote itself. A file the run recorded, or anything else wrote, that is the table is
+    refused, naming it: the step's table and the run's file would be one table twice, and
     the run's records are never written over. So is a table the decoder builds itself, or
     builds from the runs' recordings: the file would be written and never read.
     """
@@ -403,16 +437,16 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
     collisions = []
     for table in sorted(rows):
         for run in runs:
-            path = os.path.join(run.path, f"{table}.csv")
-            rel = os.path.relpath(path, campaign_dir).replace(os.sep, "/")
-            if os.path.exists(path) and not _ours(path, recorded, rel):
-                collisions.append(rel)
+            other = _claimed_elsewhere(run, table, recorded, campaign_dir,
+                                       (own_headers or {}).get(table))
+            if other:
+                collisions.append(other)
     if collisions:
         shown = ", ".join(collisions[:3]) + (f" (+{len(collisions) - 3} more)"
                                               if len(collisions) > 3 else "")
         raise FileExistsError(
             f"{plugin_name} hands over {', '.join(sorted(rows))}, and the runs already have a "
-            f"file of that name postprocessing did not write: {shown}. Rename the step's table, "
+            f"file of that table postprocessing did not write: {shown}. Rename the step's table, "
             f"or the run's file.")
     # Each run's table is entered as not current before its file changes, so a pass that
     # stops part-way leaves the runs it reached to be built again, never a table read as
@@ -420,12 +454,12 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
     writes, removals = [], []
     stale = {"schemas": {}, "tables": {}}
     for table, held in sorted(rows.items()):
-        frame = held.to_pandas()
+        by_run = {f"{config_name}/{run_id}": mine for (config_name, run_id), mine
+                  in held.to_pandas().groupby(["config_name", "run_id"], sort=False)}
         for run in runs:
-            mine = frame[(frame["config_name"] == run.config_name)
-                         & (frame["run_id"] == run.run_id)]
+            mine = by_run.get(run.key)
             path = os.path.join(run.path, f"{table}.csv")
-            if mine.empty:
+            if mine is None:
                 if os.path.exists(path):
                     removals.append(path)       # postprocessing's own, checked above
                     record_run_absent(stale, table, run.key, sources={}, complete=False)
@@ -440,7 +474,9 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
         tmp = f"{path}.incoming"
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             fh.write(f"{RUN_FILE_MARK}{plugin_name}\n")
-            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(fh, index=False)
+            # Text quoted: the decoder skips a line that begins with "#".
+            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(
+                fh, index=False, quoting=csv.QUOTE_NONNUMERIC)
         os.replace(tmp, path)
         entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
                         "plugin": plugin_name, "params": params})
@@ -916,7 +952,8 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                                  trace=False),
                         runs, config_dir,
                         os.path.basename(os.path.normpath(campaign_dir)))
-                    entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs)
+                    entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs,
+                                               getattr(plugin_func, "own_headers", None))
                 except Exception as exc:  # pylint: disable=broad-except
                     plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []
                 else:

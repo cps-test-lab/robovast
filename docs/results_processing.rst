@@ -237,10 +237,12 @@ validate`` names a step or an extractor that still has the earlier form; an extr
 ``params`` are its own to check, and are not validated.
 
 A search's batches write no run's ``<table>.csv``: a step leaves it only where it is also listed
-under ``results_processing.postprocessing``, at the campaign's end. Run there
-over a campaign whose earlier batches wrote those files, the step stops with a
-``FileExistsError`` naming them, since postprocessing did not write them under this form;
-remove or rename those files, or the step's table, and run the postprocessing again. A step's
+under ``results_processing.postprocessing``, at the campaign's end. A run's file of that table
+that postprocessing did not write -- a table is named after a file's stem, so ``my-speeds.csv``
+and ``my_speeds.jsonl`` are both the table ``my_speeds`` -- stops the step with a ``FileExistsError`` naming it: remove or
+rename the file, or the step's table, and run the postprocessing again. A step with files of its
+own in the runs' directories names their header in ``own_headers`` and has them written anew, as
+``nav2_bt_tree`` does; another step's ``<table>.csv`` files need that, or to be removed. A step's
 table is named as a run's own table is, and never as one the decoder builds itself (``runs``,
 ``run_health``, ``ground_truth_poses``, the derived tables) or from the runs' recordings:
 validation refuses the first, and the campaign's end refuses either before it writes a file.
