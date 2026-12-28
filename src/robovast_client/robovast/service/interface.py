@@ -4198,8 +4198,9 @@ class RobovastInterface(ABC):
     ) -> DataQueryResult:
         """Run a read-only ``SELECT`` over a campaign's data.
 
-        The campaign record is reachable in the same query as schema ``campaign``. The
-        query sees **only** *campaign_id*'s files, so ``WHERE campaign_id = ...`` is never
+        The campaign record is reachable in the same query as schema ``campaign``, and a
+        search's trace -- what each batch's steps handed over and its extractor scored -- as
+        schema ``search``. The query sees **only** *campaign_id*'s files, so ``WHERE campaign_id = ...`` is never
         needed to keep another campaign's rows out.
 
         A query may span campaigns by naming them in *campaigns*. Deliberate rather than

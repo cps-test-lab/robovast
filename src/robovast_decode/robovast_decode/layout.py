@@ -29,7 +29,7 @@ import yaml
 #: PyYAML's C parser where it is built: the job-link manifest is read on every query and every
 #: recording's ``metadata.yaml`` on every listing, and the pure-Python parser spends most of their
 #: time on a campaign of hundreds of runs.
-YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)  # pylint: disable=invalid-name
 
 #: What the main container is called. The runtime container is ``robovast`` (the pod's
 #: container) -- NOT ``scenario``, which is the container plan's
@@ -52,6 +52,11 @@ INTERVENTIONS = os.path.join("_execution", "interventions.json")
 #: configuration shape (``{"groups": [{"bag_dir": ..., "plugins": [...]}]}``): written by the
 #: controller from the campaign's ``.vast``, so a copy of the campaign carries it.
 DECODER_CONFIG = os.path.join("_execution", "tables.yaml")
+
+#: What a search derived for each of its batches -- the rows its steps handed over and its
+#: extractor scored -- kept with the campaign's record, one parquet file per batch and table
+#: (``<batch>/<table>.parquet``), and read as the ``search`` schema of a query.
+SEARCH_TRACE = "_search"
 
 
 _JOB_LINKS: Dict[str, Tuple[tuple, dict, Mapping[str, Tuple[Tuple[str, int], ...]]]] = {}
@@ -185,6 +190,6 @@ def run_dirs(campaign_dir: str, config_name: Optional[str] = None):
     return out
 
 
-__all__ = ["DECODER_CONFIG", "INTERVENTIONS", "JOB_LINKS", "MAIN_CONTAINER", "STORE",
-           "decoder_config", "job_links", "read_store_once", "run_dirs", "runs_of_jobs",
+__all__ = ["DECODER_CONFIG", "INTERVENTIONS", "JOB_LINKS", "MAIN_CONTAINER", "SEARCH_TRACE",
+           "STORE", "decoder_config", "job_links", "read_store_once", "run_dirs", "runs_of_jobs",
            "store_version"]

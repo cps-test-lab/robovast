@@ -34,9 +34,10 @@ PLUGIN = textwrap.dedent('''\
 
     class Reads(BasePostprocessingPlugin):
         tables = ("metrics",)
+        outputs = ("read",)
 
-        def __call__(self, results_dir, config_dir, **kwargs):
-            return True, "read"
+        def derive(self, data, runs, config_dir):
+            return {"read": data.table("metrics")[["config_name", "run_id", "value"]]}
     ''')
 
 
@@ -429,45 +430,44 @@ def test_a_worker_process_that_dies_fails_the_batch_by_name(tmp_path, monkeypatc
 
 
 STEPS = textwrap.dedent('''\
-    import glob
     import os
 
     from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
-    from robovast_data import Campaign
 
     class Writes(BasePostprocessingPlugin):
         tables = ("metrics",)
+        outputs = ("derived",)
 
-        def __call__(self, results_dir, config_dir, **kwargs):
-            for run in glob.glob(os.path.join(results_dir, "c*", "[0-9]*")):
-                with open(os.path.join(run, "derived.csv"), "w", encoding="utf-8") as fh:
-                    fh.write("value\\n1\\n")
-            return True, "written"
+        def derive(self, data, runs, config_dir):
+            return {"derived": data.table("metrics")[["config_name", "run_id", "value"]]}
 
     class Counts(BasePostprocessingPlugin):
         tables = DECLARED
+        outputs = ("counted",)
 
-        def __call__(self, results_dir, config_dir, **kwargs):
+        def derive(self, data, runs, config_dir):
+            rows = data.table("derived")
             with open(os.path.join(config_dir, "seen.txt"), "a", encoding="utf-8") as fh:
-                fh.write(f"{len(Campaign(results_dir).table('derived'))} ")
-            return True, "counted"
+                fh.write(f"{len(rows)} ")
+            return {"counted": rows}
     ''')
 
 
 @pytest.mark.parametrize("builder", [True, False])
 @pytest.mark.parametrize("declared", ['("derived",)', "None"])
-def test_a_step_reads_every_run_of_a_table_an_earlier_step_writes(tmp_path, builder, declared):
-    """Built before the steps, the table is one no run has yet: that is no final answer."""
+def test_a_step_reads_every_run_of_a_table_an_earlier_step_hands_over(tmp_path, builder,
+                                                                      declared):
+    """Built before the steps, the table is one no run has: the earlier step's rows are read."""
     backend = _Backend(with_builder=builder)
     controller = _controller(tmp_path, backend, batches=2)
     (tmp_path / "steps.py").write_text(STEPS.replace("DECLARED", declared))
     controller.postprocessing = ["./steps.py:Writes", "./steps.py:Counts"]
     controller.run()
-    assert (tmp_path / "seen.txt").read_text().split() == ["4", "8"]
+    assert (tmp_path / "seen.txt").read_text().split() == ["4", "4"], "each batch's own runs"
 
 
 @pytest.mark.parametrize("builder", [True, False])
-def test_a_batch_resumed_after_a_step_wrote_some_runs_files_reads_them_all(tmp_path, builder):
+def test_a_table_some_runs_got_a_file_of_after_the_build_is_read_for_all(tmp_path, builder):
     from robovast_data import Engine, Scope
 
     backend = _Backend(with_builder=builder)

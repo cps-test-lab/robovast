@@ -33,10 +33,9 @@ Three failure modes, each coupled to two parameters so a search must explore the
 * ``drift_miss`` — lands/ends off the pad. High wind with a low thrust_gain gives
   too little lean authority to counter the drift. (wind x gain)
 
-Writes into the output directory:
-* ``trajectory.csv`` — t,x,z,tilt time series (for visualization).
-* ``metrics.csv``    — one labelled row of summary metrics (objective/descriptor
-  source for future search strategies).
+Writes into the output directory ``trajectory.csv``: the t, x, z, vx, vz, tilt time series.
+The per-run metrics a search scores are derived from it afterwards, by the example's search
+step (``search/metrics.py``).
 
 Exits non-zero on any failure so scenario_execution records a test failure.
 """
@@ -158,10 +157,8 @@ def main():
     result = simulate(args.thrust_gain, args.mass, args.wind_strength, args.descent_rate,
                       args.dt, args.horizon, args.pad_radius, rng)
 
-    # The sim emits only RAW data: the trajectory (incl. velocities). Behavior
-    # measures + objective are derived afterward by the search extract module
-    # (configs/examples/quadrotor_landing/search/extract.py), so there is no
-    # sim-written metrics.csv. Pass/fail is still signalled via the exit code.
+    # The sim emits only raw data, the trajectory with its velocities; the search step derives
+    # the metrics from it. Pass/fail is signalled via the exit code.
     out_dir = Path(args.output)
     _write_csv(out_dir / "trajectory.csv", ["t", "x", "z", "vx", "vz", "tilt"],
                result["trajectory"])

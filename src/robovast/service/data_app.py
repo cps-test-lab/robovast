@@ -73,8 +73,8 @@ STAGED_DIRNAME = "_staged"
 #: writes its run, its job's artifacts and a probe's records, none of them here.
 #: ``_config/`` and ``_transient/`` hold what every job is handed as inputs and the job-link
 #: manifest the driver turns into symlinks; ``_execution/`` the driver's logs and the
-#: campaign's recorded outcome.
-SERVICE_OWNED = ("_config/", "_transient/", "_execution/")
+#: campaign's recorded outcome; ``_search/`` what a search's batches were scored on.
+SERVICE_OWNED = ("_config/", "_transient/", "_execution/", "_search/")
 
 #: How many extractions run at once in one process. Bounded by the disk, not the CPU:
 #: past a handful, concurrent writers only make each other seek.

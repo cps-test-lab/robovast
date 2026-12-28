@@ -2139,12 +2139,16 @@ the run's own, ``logs/rosout_bag`` for the job's infrastructure recording):
 - ``command``: run a script. Required ``script`` (a path relative to the ``.vast``, copied into
   the campaign's ``_config/`` so a re-run finds it); optional ``args`` (list).
 - ``nav2_bt_tree`` (requires the ``robovast_nav`` package): reconstruct nav2's behavior tree by
-  parsing the BT XML nav2 ran and joining it with the ``nav2_behavior_tree`` table, writing each
-  run's ``nav2_behaviors.csv`` — the ``nav2_behaviors`` table — in the same schema as the
-  ``behaviors`` table, so the Run view's tree panel renders it. Required ``bt_xml`` (path,
-  relative to the config dir, to the BT XML — must match ``bt_navigator``'s
-  ``default_nav_to_pose_bt_xml``). A run whose file is newer than ``bt_xml`` is left as it is
-  unless postprocessing runs with ``--force``.
+  parsing the BT XML nav2 ran and joining it with the ``nav2_behavior_tree`` table, handing over
+  the ``nav2_behaviors`` rows — each run's ``nav2_behaviors.csv`` when the campaign ends, the
+  search's trace during a search — in the same schema as the ``behaviors`` table, so the Run
+  view's tree panel renders it. Required ``bt_xml`` (path, relative to the config dir, to the BT
+  XML — must match ``bt_navigator``'s ``default_nav_to_pose_bt_xml``).
+
+A step listed in ``search.postprocessing`` must hand its rows over (it names the tables it
+produces and returns their rows, :ref:`extending-postprocessing`); ``vast config validate``
+refuses one that does not, naming it, and names a parameter a step that hands rows over does
+not take -- ``nav2_bt_tree`` takes ``bt_xml`` and nothing else.
 
 To list the installed steps and their parameters:
 

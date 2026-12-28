@@ -15,11 +15,10 @@ A configuration without a goal pose is refused by name. Measuring it against a d
 would be the same wrong number with nothing saying so.
 """
 
-import csv
 
 import pytest
 
-from tests.examples.nav_search_fixtures import example_module, write_scenario_config
+from tests.examples.nav_search_fixtures import derive, example_module, write_scenario_config
 from tests.robovast_data.conftest import write_store
 
 
@@ -41,20 +40,15 @@ def _campaign(tmp_path, goals):
     return campaign
 
 
-def _distance(run_dir):
-    with open(run_dir / "nav_metrics.csv", newline="", encoding="utf-8") as handle:
-        return float(next(csv.DictReader(handle))["final_distance_to_goal"])
-
-
 def test_each_configuration_is_scored_against_its_own_goal(tmp_path):
     module = example_module("nav_metrics")
     campaign = _campaign(tmp_path, {"near": (1.0, 1.0), "far": (-1.5, 1.5)})
 
-    ok, note = module.NavMetrics()(str(campaign), str(tmp_path))
+    rows = derive(module.NavMetrics(), campaign)["nav_metrics"].set_index("config_name")
 
-    assert ok and "2 run(s)" in note
-    assert _distance(campaign / "near" / "0") == pytest.approx(0.1)
-    assert _distance(campaign / "far" / "0") == pytest.approx(0.1)
+    assert len(rows) == 2
+    assert rows.loc["near", "final_distance_to_goal"] == pytest.approx(0.1)
+    assert rows.loc["far", "final_distance_to_goal"] == pytest.approx(0.1)
 
 
 def test_the_goal_is_read_from_the_resolved_scenario_parameters(tmp_path):
@@ -88,20 +82,14 @@ def test_the_plugin_refuses_rather_than_measures_against_a_default(tmp_path):
     (campaign / "c0" / "_config" / "scenario.config").unlink()
 
     with pytest.raises(FileNotFoundError, match="c0"):
-        module.NavMetrics()(str(campaign), str(tmp_path))
+        derive(module.NavMetrics(), campaign)
 
 
 def test_a_goal_given_as_a_plugin_parameter_is_refused_by_name(tmp_path):
     """A ``.vast`` that still states ``goal_x`` would otherwise be scored against its
     configurations' goals with nothing saying the parameter it states is ignored."""
-    from robovast.results_processing.postprocessing import execute_postprocessing_plugin
-
     module = example_module("nav_metrics")
     campaign = _campaign(tmp_path, {"near": (1.0, 1.0)})
 
-    ok, message, _ = execute_postprocessing_plugin(
-        "NavMetrics", module.NavMetrics(), {"goal_x": 2.5, "goal_y": 0.0},
-        str(campaign), str(tmp_path), provenance_file=str(tmp_path / "prov.json"), debug=True)
-
-    assert not ok
-    assert "goal_x" in message
+    with pytest.raises(TypeError, match="goal_x"):
+        derive(module.NavMetrics(), campaign, {"goal_x": 2.5, "goal_y": 0.0})

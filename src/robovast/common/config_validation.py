@@ -1199,7 +1199,8 @@ def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins
     return problems
 
 
-def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=()):
+def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(),
+                             rows_only=False, handed=None):
     """Resolve every postprocessing command (entry-point name or local file ref).
 
     Uses the same resolver the runtime uses (``resolve_postprocessing_plugin``),
@@ -1212,15 +1213,21 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
     a handler type the decoder does not know is reported here, before launch.
 
     An entry-point name a declared ``plugins:`` spec may provide is reported as
-    :func:`_unresolved_plugin_problem` says.
+    :func:`_unresolved_plugin_problem` says. *rows_only* refuses a step that does not hand
+    its rows over, which a search's postprocessing keeps as its trace. *handed*, a list, is
+    given each step's tables, ``None`` for a step that is not known here (one a staged plugin
+    registers, say).
     """
     from robovast.results_processing.campaign_tables import (  # pylint: disable=import-outside-toplevel
         decoder_groups, is_decoder_command)
     from robovast.results_processing.postprocessing import (  # pylint: disable=import-outside-toplevel
         POSTPROCESSING_GROUP, resolve_postprocessing_plugin)
+    from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
+        hands_rows_over, output_name_problem)
     from robovast_decode.registry import plan_for  # pylint: disable=import-outside-toplevel
 
     problems = []
+    producers = {}
     for i, command in enumerate(entries or []):
         if isinstance(command, str):
             name = command
@@ -1242,15 +1249,97 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                                          field=f"{field_prefix}[{i}]"))
             continue
         try:
-            resolve_postprocessing_plugin(name, vast_dir)
+            plugin = resolve_postprocessing_plugin(name, vast_dir)
         except Exception as e:  # noqa: BLE001 - surface any resolution error
+            if handed is not None:
+                handed.append(None)
             problems.extend(_resolution_problems(
                 "postprocessing", "Postprocessing command", name, POSTPROCESSING_GROUP, e,
                 vast_dir, declared_plugins, field=f"{field_prefix}[{i}]"))
+            continue
+        handing = _step_form_problem(plugin, name)
+        if handing:
+            problems.append(_problem("postprocessing", handing, field=f"{field_prefix}[{i}]"))
+            continue
+        if rows_only and not hands_rows_over(plugin):
+            problems.append(_problem(
+                "postprocessing",
+                f"{name} does not hand its rows over: a search's postprocessing keeps what "
+                f"each batch derived as its trace, so its steps name the tables they produce "
+                f"(outputs) and return their rows from derive().",
+                field=f"{field_prefix}[{i}]"))
+        elif hands_rows_over(plugin):
+            params = (command[name] or {}) if isinstance(command, dict) else {}
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} needs the parameter {param!r}, which the entry does not give.",
+                field=f"{field_prefix}[{i}]")
+                for param in _missing_params(plugin.derive, params))
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} takes no parameter {param!r}: its derive() does not, so the entry "
+                f"states something nothing reads. Remove it.",
+                field=f"{field_prefix}[{i}].{param}")
+                for param in _unread_params(plugin.derive, params))
+        if hands_rows_over(plugin):
+            for table in plugin.outputs:
+                problem = output_name_problem(table)
+                if problem:
+                    problems.append(_problem("postprocessing", f"{name}: {problem}.",
+                                             field=f"{field_prefix}[{i}]"))
+                elif table in producers:
+                    problems.append(_problem(
+                        "postprocessing",
+                        f"{producers[table]} and {name} both produce {table}: a table is one "
+                        f"step's. Rename one step's output.", field=f"{field_prefix}[{i}]"))
+                else:
+                    producers[table] = name
+    if handed is not None:
+        handed.append(set(producers))
     return problems
 
 
-def _search_problems(search, vast_dir, declared_plugins=()):
+def _step_form_problem(plugin, name: str) -> str:
+    """What keeps a step that names ``outputs`` from handing their rows over, or ``""``."""
+    from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
+        BasePostprocessingPlugin)
+    outputs = getattr(plugin, "outputs", ())
+    if isinstance(outputs, str):
+        return (f"{name} names its outputs as a single string ({outputs!r}), which iterates as "
+                f"its characters. Use a tuple: ({outputs!r},).")
+    if outputs and getattr(type(plugin), "derive", None) is BasePostprocessingPlugin.derive:
+        return f"{name} names the tables it produces (outputs) and has no derive()."
+    return ""
+
+
+def _missing_params(func, params: dict) -> list:
+    """The parameters without a default a step's ``derive`` has and *params* does not give."""
+    try:
+        named = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return []
+    return [n for n, p in list(named.items())[3:]
+            if p.default is inspect.Parameter.empty and n not in params
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)]
+
+
+def _unread_params(func, params: dict) -> list:
+    """The keys of *params* a step's ``derive(data, runs, config_dir, **params)`` cannot
+    take, in order; none when it takes ``**kwargs``."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return []
+    named = signature.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in named.values()):
+        return []
+    taken = {n for n, p in named.items()
+             if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.KEYWORD_ONLY)} - {"data", "runs", "config_dir"}
+    return [key for key in params if key not in taken]
+
+
+def _search_problems(search, vast_dir, declared_plugins=(), produced=None):
     """Resolve and interface-check the search strategy and extractor plugins.
 
     Both are referenced like every other plugin (entry-point name or local
@@ -1316,8 +1405,9 @@ def _search_problems(search, vast_dir, declared_plugins=()):
                         f"'{plugin}' does not override the 'extract' method.",
                         field="search.extract.plugin"))
                 else:
+                    problems.extend(_extract_signature_problems(extractor_cls, plugin))
                     problems.extend(
-                        _requires_run_files_problems(extractor_cls, plugin))
+                        _requires_tables_problems(extractor_cls, plugin, produced))
 
     return problems
 
@@ -1365,54 +1455,67 @@ def _strategy_problems(strategy, params, space, budget, stopping, vast_dir, decl
     return problems
 
 
-def _requires_run_files_problems(extractor_cls, plugin):
-    """Refuse a malformed ``requires_run_files`` rather than checking nothing at runtime.
+def _extract_signature_problems(extractor_cls, plugin):
+    """Refuse an extractor of the earlier form by name: one declaring the per-run files it
+    reads (``requires_run_files``), or whose ``extract`` cannot take the rows it is handed."""
+    field = "search.extract.plugin"
+    problems = []
+    if hasattr(extractor_cls, "requires_run_files"):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' declares requires_run_files: an extractor reads the rows the batch's "
+            f"steps hand over, not the runs' files. Name the tables it needs in "
+            f"requires_tables.", field=field))
+    try:
+        named = inspect.signature(extractor_cls.extract).parameters.values()
+    except (TypeError, ValueError):
+        return problems
+    positional = [p for p in named if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if (not any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in named)
+            and len(positional) < 3):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' extract() takes no rows: it is called as extract(config_dir, rows), "
+            f"with the rows the batch's steps handed over for the configuration's runs.",
+            field=field))
+    return problems
 
-    The declaration is what turns a file the extractor cannot find into a
-    ``NoSampleError`` instead of whatever its own code does with a missing path. A typo in
-    it therefore fails the way the thing it protects against fails -- silently, and
-    looking fine -- so it is checked here, where a wrong declaration is still cheap.
 
-    A bare string is refused rather than accepted: iterating one yields its characters, so
-    ``requires_run_files = "poses.csv"`` would ask for a run file called ``p``. An absolute
-    path or one climbing out of the run directory is refused too; the names are resolved
-    against a run directory and nothing else.
+def _requires_tables_problems(extractor_cls, plugin, produced=None):
+    """Refuse a malformed ``requires_tables`` rather than checking nothing at runtime.
+
+    The declaration is what turns a table the batch's steps did not hand over into a
+    ``NoSampleError`` instead of whatever the extractor's own code does with an empty table,
+    so a typo in it is checked here, where a wrong declaration is still cheap. A bare string
+    is refused: iterating one yields its characters. So is a table no step of the search hands
+    over (*produced*, where every step of it could be resolved): no cell would be scored.
     """
-    from pathlib import PurePosixPath  # pylint: disable=import-outside-toplevel
-
-    declared = getattr(extractor_cls, "requires_run_files", ())
+    declared = getattr(extractor_cls, "requires_tables", ())
     field = "search.extract.plugin"
     if isinstance(declared, str):
         return [_problem(
             "search-extractor",
-            f"'{plugin}' declares requires_run_files as a single string "
-            f"({declared!r}), which iterates as its characters -- so it would ask for a "
-            f"run file named {declared[:1]!r}. Use a tuple: ({declared!r},).",
-            field=field)]
+            f"'{plugin}' declares requires_tables as a single string ({declared!r}), which "
+            f"iterates as its characters -- so it would ask for a table named "
+            f"{declared[:1]!r}. Use a tuple: ({declared!r},).", field=field)]
     try:
         names = list(declared)
     except TypeError:
         return [_problem(
             "search-extractor",
-            f"'{plugin}' declares requires_run_files as {type(declared).__name__}, which "
-            f"cannot be iterated. It is a tuple of per-run filenames.",
-            field=field)]
-    problems = []
-    for name in names:
-        if not isinstance(name, str) or not name:
-            problems.append(_problem(
-                "search-extractor",
-                f"'{plugin}' declares a requires_run_files entry that is not a filename: "
-                f"{name!r}.", field=field))
-            continue
-        path = PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts:
-            problems.append(_problem(
-                "search-extractor",
-                f"'{plugin}' declares requires_run_files entry {name!r}, which is not "
-                f"relative to a run directory. The names are resolved inside one run's "
-                f"directory and nowhere else.", field=field))
-    return problems
+            f"'{plugin}' declares requires_tables as {type(declared).__name__}, which "
+            f"cannot be iterated. It is a tuple of table names.", field=field)]
+    malformed = [n for n in names if not isinstance(n, str) or not n or "/" in n]
+    return [_problem("search-extractor",
+                     f"'{plugin}' declares a requires_tables entry that is not a table name: "
+                     f"{name!r}.", field=field) for name in malformed] + [
+        _problem("search-extractor",
+                 f"'{plugin}' reads the table {name!r}, which no step of search.postprocessing "
+                 f"hands over{': they hand over ' + ', '.join(sorted(produced)) if produced else ''}"
+                 f".", field=field)
+        for name in names if produced is not None and name not in malformed
+        and name not in produced]
 
 
 def _plugin_ref_problems(raw, vast_dir):
@@ -1435,9 +1538,14 @@ def _plugin_ref_problems(raw, vast_dir):
 
     search = raw.get("search")
     if isinstance(search, dict):
-        problems.extend(_postprocessing_problems(
-            search.get("postprocessing"), vast_dir, "search.postprocessing", declared))
-        problems.extend(_search_problems(search, vast_dir, declared))
+        handed = []
+        steps = _postprocessing_problems(
+            search.get("postprocessing"), vast_dir, "search.postprocessing", declared,
+            rows_only=True, handed=handed)
+        problems.extend(steps)
+        problems.extend(_search_problems(search, vast_dir, declared,
+                                         None if steps or None in handed
+                                         else set().union(*handed)))
 
     return problems
 

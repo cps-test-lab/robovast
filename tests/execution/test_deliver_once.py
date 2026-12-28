@@ -622,8 +622,11 @@ def test_the_campaigns_own_records_are_not_answered_for(pod):
     """A pod asks about what it may not write and is told nothing of it."""
     (pod.plane.campaign / "_execution").mkdir()
     (pod.plane.campaign / "_execution" / "controller.log").write_text("the driver's\n")
+    (pod.plane.campaign / "_search").mkdir()
+    (pod.plane.campaign / "_search" / "speeds.parquet").write_text("scored")
     from robovast.service import tar_io  # pylint: disable=import-outside-toplevel
     answer = tar_io.held(pod.plane.campaign,
                          [{"path": "_execution/controller.log", "size": 100},
+                          {"path": "_search/speeds.parquet", "size": 6},
                           {"path": "../x", "size": 1}], deny=SERVICE_OWNED)
     assert answer == []
