@@ -67,3 +67,29 @@ def test_a_field_widened_to_optional_needs_no_version():
     assert any("widened" in note for note in additive)
     narrowed = {"SearchConfig": [["strategy", False, "int"]]}
     assert classify(base, narrowed)[0]
+
+
+def test_each_new_version_step_has_its_golden_and_may_have_further_cases():
+    problems = _check_config_version().golden_problems
+    steps = ["fixtures/v4_to_v5.expected.vast", "fixtures/v5_to_v6.expected.vast"]
+    case = ["fixtures/v5_to_v6.packed.input.vast", "fixtures/v5_to_v6.packed.expected.vast"]
+    assert problems(steps, 4, 6) == []
+    assert problems(steps + case, 4, 6) == []
+    assert problems(case, 6, 6) == [], "a case of a step the base has already"
+
+
+@pytest.mark.parametrize("added, said", [
+    (["v4_to_v5.expected.vast", "v5_to_v6.packed.input.vast", "v5_to_v6.packed.expected.vast"],
+     "v5 -> v6 has no golden fixture"),
+    (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v6_to_v7.expected.vast"],
+     "v6_to_v7.expected.vast belongs to no version step"),
+    (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v5_to_v6.packed.expected.vast"],
+     "v5_to_v6.packed has only its expected half"),
+    (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v5_v6.vast"],
+     "v5_v6.vast is neither"),
+    (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v5_to_v9.odd.input.vast"],
+     "v5_to_v9.odd.input.vast is a case of no version step"),
+])
+def test_a_golden_that_is_missing_or_belongs_to_nothing_is_named(added, said):
+    problems = _check_config_version().golden_problems(added, 4, 6)
+    assert said in problems[0]
