@@ -53,7 +53,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -681,7 +681,7 @@ def _build_ground_truth(campaign_dir: str, campaign_id: str, run: Run, source: d
         return
     sources = {f"table:{t}": entry.get("rows", 0) for t, entry in runs.items()}
     # The source itself, so an entry built from another source is not current.
-    sources["source:" + json.dumps(source, sort_keys=True)] = 0
+    sources[_source_key(source)] = 0
     entry = manifest.get("tables", {}).get(GROUND_TRUTH, {}).get("runs", {}).get(run.key)
     if not force and _entry_current(entry, sources) and entry.get("complete"):
         report.skipped.setdefault(GROUND_TRUTH, []).append(run.key)
@@ -787,8 +787,25 @@ def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
     return sum(entry.get("sources", {}).values()) == size
 
 
+class FilesOfRuns:
+    """The tables the files below each run's directory claim, looked at once per run: what one
+    pass over a campaign's entries hands to :func:`settled`."""
+
+    def __init__(self, campaign_dir: str):
+        self._campaign_dir = campaign_dir
+        self._tables: Dict[str, set] = {}
+
+    def __call__(self, run_key: str) -> set:
+        if run_key not in self._tables:
+            files = run_files(os.path.join(self._campaign_dir, run_key))
+            self._tables[run_key] = set(files.tables) | set(files.refused)
+        return self._tables[run_key]
+
+
 def settled(campaign_dir: str, table: str, entry: Optional[dict],
-            manifest: Optional[dict] = None, run_key: Optional[str] = None) -> bool:
+            manifest: Optional[dict] = None, run_key: Optional[str] = None, *,
+            config: Optional[dict] = None,
+            files: Optional[Callable[[str], set]] = None) -> bool:
     """Whether a reader may take *entry* as it is, without asking for a build.
 
     It may when this decoder wrote it under this contract and it is final (``complete``), or a
@@ -799,16 +816,24 @@ def settled(campaign_dir: str, table: str, entry: Optional[dict],
     that is another of the run's tables (``table:<name>``), as a derived table's are, against
     the rows *manifest* holds for *run_key* -- so a run that cannot give a derived table is
     told so once, not built again at every read; the derivation's own configuration
-    (``source:...``) is what the entry was keyed on and is taken as it is.
+    (``source:...``) is measured against *config*, the decoder's.
+
+    An entry that says the run never had the table holds as long as no file of the run gives
+    it (*files*, the run's :class:`FilesOfRuns`): a postprocessing step writes such a file
+    after the run's tables were first built.
     """
     if not written_here(entry):
         return False
     if not entry.get("complete"):
         return live_owned(entry)
+    if run_key is not None and not entry.get("files") and entry.get("known") is False:
+        return table not in (files or FilesOfRuns(campaign_dir))(run_key)
     if not (entry.get("reason") or table == RECORDING_TABLE):
         return True
     for rel, size in entry.get("sources", {}).items():
         if rel.startswith("source:"):
+            if rel != _source_key(ground_truth.source_of(config)):
+                return False
             continue
         if rel.startswith("table:"):
             if manifest is None or run_key is None:
@@ -824,6 +849,11 @@ def settled(campaign_dir: str, table: str, entry: Optional[dict],
         if now != size:
             return False
     return True
+
+
+def _source_key(source: dict) -> str:
+    """The key of a ground truth entry's sources that names the *source* it was derived by."""
+    return "source:" + json.dumps(source, sort_keys=True)
 
 
 def _entry_current(entry: Optional[dict], sources: dict) -> bool:
@@ -902,10 +932,11 @@ def unsettled(campaign_dir: str, runs: Iterable[str], tables: Optional[Iterable[
         names = set(tables) - CAMPAIGN_TABLES
         wanted = {key: names for key in runs}
     out = []
+    files = FilesOfRuns(campaign_dir)
     for key in runs:
         for table in sorted(wanted[key]):
             entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key)
-            if not settled(campaign_dir, table, entry, manifest, key):
+            if not settled(campaign_dir, table, entry, manifest, key, config=config, files=files):
                 out.append(key)
                 break
     return out
@@ -935,7 +966,8 @@ def available_tables(campaign_dir: str, config: Optional[dict] = None,
     return out
 
 
-__all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "RECORDING_TABLE",
+__all__ = ["BAG_METADATA", "BuildReport", "CAMPAIGN_TABLES", "DERIVED_TABLES", "FilesOfRuns",
+           "RECORDING_TABLE",
            "Run", "available_tables", "bag_clock", "bag_information", "build",
            "derived_sources", "find_runs", "recorded_topics", "recording_clock",
            "recording_closed", "run_clock", "topics_of",

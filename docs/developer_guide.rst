@@ -1196,7 +1196,8 @@ its ``search.postprocessing`` steps run, where the runs ran (Jobs on a cluster) 
 processes, so a step reads tables already built and what it costs per run does not grow with
 the campaign. A step that leaves ``tables`` at ``None`` has every table the batch's runs'
 records give built for it, and the batch's log names it. A table an earlier step writes as a
-run's file is read as that file, built when it is read.
+run's file is read as that file, built when it is read; a run that had no such file when the
+batch's tables were built is looked at again once it has one.
 
 **Creating a Postprocessing Plugin:**
 

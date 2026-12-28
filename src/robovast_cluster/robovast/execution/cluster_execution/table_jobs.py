@@ -362,7 +362,7 @@ def cluster_pod_builder(campaign_dir: str, *, namespace: str, kube_context, clus
     ``None`` when the record says nothing about how large a part may be. Nothing that reaches
     the cluster happens before the tables are asked for: *cluster_config* and *admission* are
     callables, and a cluster that cannot be reached then fails the build, which the pass
-    reports and builds in its own process instead.
+    reports by name.
     """
     if recorded_sizing(campaign_dir) is None:
         return None

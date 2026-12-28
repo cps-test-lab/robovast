@@ -121,3 +121,25 @@ def test_it_is_listed_where_its_source_is_and_built_again_for_another_source(tmp
 def test_a_malformed_source_is_refused(source):
     with pytest.raises(ValueError, match="ground_truth"):
         source_of({"ground_truth": source})
+
+
+def test_a_reader_has_a_run_that_gave_none_built_again_for_another_source(tmp_path):
+    """What one source could not give is no answer once the campaign names another."""
+    from robovast_data import Engine, Scope
+
+    run = tmp_path / "a" / "0"
+    run.mkdir(parents=True)
+    (run / "test.xml").write_text('<testsuite errors="0" failures="0" tests="1">'
+                                  '<testcase name="t" time="1.0"/></testsuite>')
+    (run / "metrics.csv").write_text(
+        "timestamp,frame,position.x,position.y\n1,robot_gt,1,1\n")
+    config = tmp_path / "_execution" / "tables.yaml"
+    config.parent.mkdir()
+
+    def problems():
+        return Engine([Scope(str(tmp_path))], workers=1).ensure([GROUND_TRUTH])
+
+    config.write_text("ground_truth: {table: sim_poses, frame_suffix: _gt}\n")
+    assert problems() and problems()
+    config.write_text("ground_truth: {table: metrics, frame_suffix: _gt}\n")
+    assert not problems()

@@ -321,17 +321,19 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
             # A build that succeeded and settled not all its runs: say which, so it is not
             # read as the steps' own cost when they build them as they read.
             shown = ", ".join(left[:10]) + (f" (+{len(left) - 10} more)" if len(left) > 10 else "")
-            logger.warning("the batch's tables of %s were built and %d run(s) still lack some: %s",
+            logger.warning("the batch's tables of %s were built and %d run(s) still lack some, "
+                           "or have no verdict that makes them final: %s",
                            campaign_dir, len(left), shown)
-            output(f"  {len(left)} run(s) still lack some of the tables after the build: {shown}")
+            output(f"  {len(left)} run(s) still lack some of the tables after the build, or have no "
+                   f"verdict that makes them final: {shown}")
         return sorted(set(todo) - set(left))
 
     what = "every table" if names is None else f"{len(names)} table(s)"
     if table_builder is not None:
         missing = todo
         for attempt in range(1, TABLE_BUILD_ATTEMPTS + 1):
-            output(f"Building {what} of {len(missing)} run(s) on the cluster"
-                   + (f" (attempt {attempt} of {TABLE_BUILD_ATTEMPTS})" if attempt > 1 else ""))
+            again = f" (attempt {attempt} of {TABLE_BUILD_ATTEMPTS})" if attempt > 1 else ""
+            output(f"Building {what} of {len(missing)} run(s) on the cluster{again}")
             try:
                 table_builder(names, runs=missing)
             except Exception as exc:  # pylint: disable=broad-except
@@ -341,7 +343,8 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                 logger.warning("the batch's tables of %s could not be built on the cluster "
                                "(attempt %d of %d): %s", campaign_dir, attempt,
                                TABLE_BUILD_ATTEMPTS, exc)
-                missing = unsettled(campaign_dir, missing, names, config)
+                # Of all the batch's runs: a clear since the last attempt took what it built.
+                missing = unsettled(campaign_dir, todo, names, config)
                 if not missing:
                     return todo
                 if attempt == TABLE_BUILD_ATTEMPTS:

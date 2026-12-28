@@ -65,7 +65,7 @@ import pyarrow as pa
 
 from robovast_decode.authored import header, run_files
 from robovast_decode.build import (CAMPAIGN_TABLES, DERIVED_TABLES, RECORDING_TABLE, Run,
-                                   available_tables, build, find_runs, settled)
+                                   FilesOfRuns, available_tables, build, find_runs, settled)
 from robovast_decode.layout import decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
@@ -255,6 +255,7 @@ class Engine:
             runs = self._runs(scope)
             manifest = self._view(scope, runs)
             config = decoder_config(scope.campaign_dir)
+            files = FilesOfRuns(scope.campaign_dir)
             for run in runs:
                 todo = []
                 for table in tables:
@@ -265,7 +266,8 @@ class Engine:
                     demanded.append((scope, table, run.key))
                     entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(
                         run.key)
-                    if settled(scope.campaign_dir, table, entry, manifest, run.key):
+                    if settled(scope.campaign_dir, table, entry, manifest, run.key,
+                               config=config, files=files):
                         # Final, or a live session is appending its parts as the run records:
                         # the query reads the parts written so far.
                         continue
@@ -299,10 +301,19 @@ class Engine:
             running = {}
             done = 0
 
+            def died(exc: BrokenProcessPool, *keys: str) -> BrokenProcessPool:
+                lost = [key for future, (_dir, key) in running.items()
+                        if not future.done() or future.exception() is not None]
+                return BrokenProcessPool(
+                    f"{exc} -- building the tables of {', '.join(sorted({*keys, *lost}))}")
+
             def submit_next() -> None:
                 for scope, config, key, todo in queued:
-                    running[pool.submit(_build_one, scope.campaign_dir, todo, key,
-                                        config)] = (scope.campaign_dir, key)
+                    try:
+                        future = pool.submit(_build_one, scope.campaign_dir, todo, key, config)
+                    except BrokenProcessPool as exc:
+                        raise died(exc, key) from exc
+                    running[future] = (scope.campaign_dir, key)
                     return
 
             for _ in range(min(self.workers, total)):
@@ -316,9 +327,7 @@ class Engine:
                     try:
                         cleared = future.result()
                     except BrokenProcessPool as exc:
-                        building = sorted(key for _dir, key in [where, *running.values()])
-                        raise BrokenProcessPool(
-                            f"{exc} -- building the tables of {', '.join(building)}") from exc
+                        raise died(exc, where[1]) from exc
                     if cleared:
                         self._cleared.add(where)
                     done += 1
