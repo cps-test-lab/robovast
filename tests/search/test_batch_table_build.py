@@ -25,8 +25,8 @@ from robovast.results_processing.campaign_tables import build_batch_tables
 from robovast.search.evaluator import Evaluator
 from robovast.search.stopping import build_stop_conditions
 from robovast.search.strategy import build_strategy
-from robovast_decode.build import build
-from robovast_decode.tables import read_manifest
+from robovast_decode.build import build, unsettled
+from robovast_decode.tables import clear_catalog, read_manifest
 from tests.robovast_decode.test_catalog_cost import _Counting, is_catalog
 
 PLUGIN = textwrap.dedent('''\
@@ -427,6 +427,124 @@ def test_a_worker_process_that_dies_fails_the_batch_by_name(tmp_path, monkeypatc
     monkeypatch.setattr(campaign_tables.Engine, "build", died)
     with pytest.raises(TableBuildFailed, match="a worker process building the batch's tables died"):
         build_batch_tables(str(tmp_path), ["a/0"], ["metrics"], output=lambda _line: None)
+
+
+STEPS = textwrap.dedent('''\
+    import os
+
+    from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
+
+    class Writes(BasePostprocessingPlugin):
+        tables = ("metrics",)
+        outputs = ("derived",)
+
+        def derive(self, data, runs, config_dir):
+            return {"derived": data.table("metrics")[["config_name", "run_id", "value"]]}
+
+    class Counts(BasePostprocessingPlugin):
+        tables = DECLARED
+        outputs = ("counted",)
+
+        def derive(self, data, runs, config_dir):
+            rows = data.table("derived")
+            with open(os.path.join(config_dir, "seen.txt"), "a", encoding="utf-8") as fh:
+                fh.write(f"{len(rows)} ")
+            return {"counted": rows}
+    ''')
+
+
+@pytest.mark.parametrize("builder", [True, False])
+@pytest.mark.parametrize("declared", ['("derived",)', "None"])
+def test_a_step_reads_every_run_of_a_table_an_earlier_step_hands_over(tmp_path, builder,
+                                                                      declared):
+    """Built before the steps, the table is one no run has: the earlier step's rows are read."""
+    backend = _Backend(with_builder=builder)
+    controller = _controller(tmp_path, backend, batches=2)
+    (tmp_path / "steps.py").write_text(STEPS.replace("DECLARED", declared))
+    controller.postprocessing = ["./steps.py:Writes", "./steps.py:Counts"]
+    controller.run()
+    assert (tmp_path / "seen.txt").read_text().split() == ["4", "4"], "each batch's own runs"
+
+
+@pytest.mark.parametrize("builder", [True, False])
+def test_a_table_some_runs_got_a_file_of_after_the_build_is_read_for_all(tmp_path, builder):
+    from robovast_data import Engine, Scope
+
+    backend = _Backend(with_builder=builder)
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=3, options=None)
+    keys = ["a/0", "a/1", "a/2"]
+    (tmp_path / "a" / "0" / "derived.csv").write_text("value\n1\n")
+    build_batch_tables(str(tmp_path), keys, None,
+                       table_builder=backend.table_builder(str(tmp_path)),
+                       output=lambda _line: None)
+    for key in keys[1:]:
+        (tmp_path / key / "derived.csv").write_text("value\n1\n")
+    CampaignStore(tmp_path / STORE_FILENAME)
+    engine = Engine([Scope(str(tmp_path))], workers=1)
+    rows = engine.arrow("SELECT config_name, run_id FROM derived ORDER BY ALL").to_pylist()
+    assert [f"{row['config_name']}/{row['run_id']}" for row in rows] == keys
+    assert unsettled(str(tmp_path), keys, ["derived"]) == []
+
+
+def test_an_empty_file_a_step_leaves_is_looked_at_once(tmp_path):
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=1, options=None)
+    build(str(tmp_path), tables=["derived"], runs=["a/0"])
+    (tmp_path / "a" / "0" / "derived.csv").write_text("")
+    assert unsettled(str(tmp_path), ["a/0"], ["derived"]) == ["a/0"]
+    build(str(tmp_path), tables=["derived"], runs=["a/0"])
+    assert unsettled(str(tmp_path), ["a/0"], ["derived"]) == []
+
+
+def test_a_batch_whose_step_does_not_say_builds_every_table_and_names_the_step(tmp_path, caplog):
+    backend = _Backend()
+    controller = _controller(tmp_path, backend, batches=1)
+    (tmp_path / "plug.py").write_text(PLUGIN.replace('("metrics",)', "None"))
+    with caplog.at_level(logging.INFO):
+        controller.run()
+    [(tables, runs)] = backend.calls
+    assert tables is None and len(runs) == 4
+    assert any("plug.py:Reads" in record.getMessage() for record in caplog.records)
+
+
+def test_the_tables_a_step_reads_can_follow_its_parameters(tmp_path):
+    from robovast.results_processing.postprocessing import tables_read
+
+    (tmp_path / "plug.py").write_text(PLUGIN.replace(
+        'tables = ("metrics",)',
+        "def tables_for(self, params):\n        return [params['table']]"))
+    assert tables_read([{"./plug.py:Reads": {"table": "poses"}}], str(tmp_path)) == (["poses"], [])
+
+
+@pytest.mark.parametrize("when", ["attempt", "pause"])
+def test_a_clear_between_two_attempts_has_every_run_asked_for_again(tmp_path, monkeypatch, when):
+    from robovast.results_processing import campaign_tables
+
+    backend = _Backend()
+    backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                      batch_tag="b", runs=3, options=None)
+    keys, asked = ["a/0", "a/1", "a/2"], []
+
+    def flaky(tables, runs=None):
+        asked.append(sorted(runs))
+        if len(asked) == 1:
+            build(str(tmp_path), tables=tables, runs=["a/0"])
+        elif len(asked) == 2 and when == "attempt":
+            clear_catalog(str(tmp_path))
+        if len(asked) < 3:
+            raise RuntimeError("a Job failed")
+        build(str(tmp_path), tables=tables, runs=runs)
+
+    def pause(*_args):
+        if len(asked) == 2 and when == "pause":
+            clear_catalog(str(tmp_path))
+        return False
+
+    monkeypatch.setattr(campaign_tables, "_pause", pause)
+    assert build_batch_tables(str(tmp_path), keys, ["metrics"], table_builder=flaky,
+                              output=lambda _line: None) == keys
+    assert asked == [keys, ["a/1", "a/2"], keys]
 
 
 def _dies(*_args):
