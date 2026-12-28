@@ -147,3 +147,13 @@ def test_a_build_writes_both_tables_from_the_one_file(tmp_path):
     assert (entries["behaviors"]["runs"]["cfg/0"]["sources"]
             == entries["behaviors_meta"]["runs"]["cfg/0"]["sources"]
             == {"cfg/0/behaviors.jsonl": (run / "behaviors.jsonl").stat().st_size})
+
+
+def test_only_the_lines_before_a_csvs_header_are_its_preamble(tmp_path):
+    from robovast_decode.authored import header
+
+    path = tmp_path / "out.csv"
+    path.write_text('# units: s\n# by hand\na,note,b\n1,"x\n# y",2\n#3,z,4\n')
+    assert header(str(path)) == ["a", "note", "b"]
+    assert read_tables(str(path))["out"] == [
+        {"a": "1", "note": "x\n# y", "b": "2"}, {"a": "#3", "note": "z", "b": "4"}]

@@ -244,10 +244,11 @@ and ``my_speeds.jsonl`` are both the table ``my_speeds`` -- stops the step with 
 postprocessing again. A step with files of its own in the runs' directories names their header in
 ``own_headers`` and has them written anew, as ``nav2_bt_tree`` does; another step's
 ``<table>.csv`` files need that, or to be removed. The file is read as any CSV of a run: a text
-that spells a number is that number there, and a line of a text that begins with ``#`` is left
-out. A step's table is named as a run's own table is, and never as one the decoder builds itself (``runs``,
-``run_health``, ``ground_truth_poses``, the derived tables) or from the runs' recordings:
-validation refuses the first, and the campaign's end refuses either before it writes a file.
+that spells a number is that number there. Its rows need a column of their own beside the run
+they name. A step's table is named as a run's own table is, and never as one the decoder builds
+itself (``runs``, ``run_health``, ``ground_truth_poses``, the derived tables) or from the runs'
+recordings: validation refuses the first, and the campaign's end refuses either before it writes
+a file.
 
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^

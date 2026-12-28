@@ -15,6 +15,7 @@ turns "no row for any run" into a ``NoSampleError`` naming the table.
 # Exercises the evaluator against hand-built extractors.
 # pylint: disable=import-outside-toplevel
 
+import functools
 from pathlib import Path
 
 import pandas as pd
@@ -202,6 +203,8 @@ def test_a_table_no_step_of_the_search_hands_over_is_refused():
 @pytest.mark.parametrize("body, said", [
     ("outputs = ('t',)", "has no derive()"),
     ("outputs = 'run'\n    def derive(self, data, runs, config_dir): return {}", "single string"),
+    ("outputs = 5\n    def derive(self, data, runs, config_dir): return {}", "a tuple"),
+    ("outputs = ('t',)\n    def derive(self, data, runs): return {}", "cannot be called"),
     ("outputs = ('t',)\n    def derive(self, data, runs, config_dir, needed): return {}",
      "needs the parameter 'needed'"),
 ])
@@ -242,3 +245,25 @@ def test_a_table_a_staged_plugins_step_may_hand_over_is_not_refused(tmp_path):
 
     assert "no step of search.postprocessing" not in said("staged_speeds")
     assert "no step of search.postprocessing" in said()
+
+
+@pytest.mark.parametrize("made", [property, functools.cached_property])
+def test_a_declaration_made_with_the_extractor_is_left_to_the_batch(made):
+    class _Made(_Constant):
+        @made
+        def requires_tables(self):
+            return ("speeds",)
+
+    assert _validate(_Made) == []
+
+
+@pytest.mark.parametrize("outputs", ["None", "{}"])
+def test_a_step_that_names_no_outputs_is_an_ordinary_one(tmp_path, outputs):
+    from robovast.common.config_validation import _postprocessing_problems
+
+    (tmp_path / "s.py").write_text(
+        "from robovast.results_processing.postprocessing_plugins import "
+        f"BasePostprocessingPlugin\n\nclass S(BasePostprocessingPlugin):\n    outputs = {outputs}\n"
+        "    def __call__(self, results_dir, config_dir): return True, ''\n")
+    assert _postprocessing_problems(["./s.py:S"], str(tmp_path),
+                                    "results_processing.postprocessing") == []
