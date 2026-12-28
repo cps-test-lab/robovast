@@ -55,7 +55,8 @@ class QuadMetrics(BasePostprocessingPlugin):
     tables = ()  # reads each run's trajectory file, no table
     outputs = ("metrics",)
 
-    def derive(self, data, runs, config_dir: str, trajectory: str = "trajectory.csv") -> dict:
+    def derive(  # pylint: disable=arguments-differ
+            self, data, runs, config_dir: str, trajectory: str = "trajectory.csv") -> dict:
         del data, config_dir  # every input is the run's own file
         rows = []
         for run in runs:

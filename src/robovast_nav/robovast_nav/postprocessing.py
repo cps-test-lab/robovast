@@ -172,7 +172,8 @@ class Nav2BtTree(BasePostprocessingPlugin):
     tables = (RAW_TABLE,)
     outputs = (BEHAVIORS_TABLE,)
 
-    def derive(self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:
+    def derive(  # pylint: disable=arguments-differ
+            self, data, runs, config_dir: str, bt_xml: Optional[str] = None) -> dict:
         # No **kwargs: a parameter this step does not take fails by name instead of being
         # ignored.
         del runs  # the transition log is read for the runs *data* holds

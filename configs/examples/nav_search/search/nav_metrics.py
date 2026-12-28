@@ -200,7 +200,7 @@ class NavMetrics(BasePostprocessingPlugin):
         return [params.get('poses', 'ground_truth_poses'), *_CLEARANCE_TABLES,
                 *_COLLISION_TABLES]
 
-    def derive(self, data, runs, config_dir: str,
+    def derive(self, data, runs, config_dir: str,  # pylint: disable=arguments-differ
                poses: str = 'ground_truth_poses') -> dict:
         # No **kwargs: a parameter this step does not take fails by name instead of being
         # ignored. The goal is the configuration's, so a goal_x/goal_y stated here is refused.
