@@ -784,6 +784,8 @@ def _is_current(manifest: dict, table: str, run_key: str, size: int) -> bool:
         return False
     if entry.get("live") is not None:
         return live_owned(entry)
+    if not entry.get("files") and entry.get("known") is False:
+        return False                # an entry of no file, whatever its sources' bytes come to
     return sum(entry.get("sources", {}).values()) == size
 
 

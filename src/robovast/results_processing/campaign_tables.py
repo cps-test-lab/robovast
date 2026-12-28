@@ -343,7 +343,6 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                 logger.warning("the batch's tables of %s could not be built on the cluster "
                                "(attempt %d of %d): %s", campaign_dir, attempt,
                                TABLE_BUILD_ATTEMPTS, exc)
-                # Of all the batch's runs: a clear since the last attempt took what it built.
                 missing = unsettled(campaign_dir, todo, names, config)
                 if not missing:
                     return todo
@@ -357,6 +356,10 @@ def build_batch_tables(campaign_dir: str, runs: Iterable[str],
                 if _pause(wait, should_stop):
                     output("The batch's table build stopped")
                     return settled_now()
+                # Of all the batch's runs, as they are now: a clear takes what an attempt built.
+                missing = unsettled(campaign_dir, todo, names, config)
+                if not missing:
+                    return todo
                 continue
             return settled_now(built=True)
     output(f"Building {what} of {len(todo)} run(s) in worker processes")

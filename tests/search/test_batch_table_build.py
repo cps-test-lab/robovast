@@ -487,6 +487,16 @@ def test_a_batch_resumed_after_a_step_wrote_some_runs_files_reads_them_all(tmp_p
     assert unsettled(str(tmp_path), keys, ["derived"]) == []
 
 
+def test_an_empty_file_a_step_leaves_is_looked_at_once(tmp_path):
+    _Backend().run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
+                         batch_tag="b", runs=1, options=None)
+    build(str(tmp_path), tables=["derived"], runs=["a/0"])
+    (tmp_path / "a" / "0" / "derived.csv").write_text("")
+    assert unsettled(str(tmp_path), ["a/0"], ["derived"]) == ["a/0"]
+    build(str(tmp_path), tables=["derived"], runs=["a/0"])
+    assert unsettled(str(tmp_path), ["a/0"], ["derived"]) == []
+
+
 def test_a_batch_whose_step_does_not_say_builds_every_table_and_names_the_step(tmp_path, caplog):
     backend = _Backend()
     controller = _controller(tmp_path, backend, batches=1)
@@ -507,7 +517,10 @@ def test_the_tables_a_step_reads_can_follow_its_parameters(tmp_path):
     assert tables_read([{"./plug.py:Reads": {"table": "poses"}}], str(tmp_path)) == (["poses"], [])
 
 
-def test_a_clear_between_two_attempts_has_every_run_asked_for_again(tmp_path):
+@pytest.mark.parametrize("when", ["attempt", "pause"])
+def test_a_clear_between_two_attempts_has_every_run_asked_for_again(tmp_path, monkeypatch, when):
+    from robovast.results_processing import campaign_tables
+
     backend = _Backend()
     backend.run_batch({"configs": [{"name": "a"}]}, campaign_root=str(tmp_path),
                       batch_tag="b", runs=3, options=None)
@@ -517,12 +530,18 @@ def test_a_clear_between_two_attempts_has_every_run_asked_for_again(tmp_path):
         asked.append(sorted(runs))
         if len(asked) == 1:
             build(str(tmp_path), tables=tables, runs=["a/0"])
-        elif len(asked) == 2:
+        elif len(asked) == 2 and when == "attempt":
             clear_catalog(str(tmp_path))
         if len(asked) < 3:
             raise RuntimeError("a Job failed")
         build(str(tmp_path), tables=tables, runs=runs)
 
+    def pause(*_args):
+        if len(asked) == 2 and when == "pause":
+            clear_catalog(str(tmp_path))
+        return False
+
+    monkeypatch.setattr(campaign_tables, "_pause", pause)
     assert build_batch_tables(str(tmp_path), keys, ["metrics"], table_builder=flaky,
                               output=lambda _line: None) == keys
     assert asked == [keys, ["a/1", "a/2"], keys]
