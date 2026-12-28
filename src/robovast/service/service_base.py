@@ -2060,6 +2060,9 @@ class ServiceBase(RobovastInterface):
                 compacted = compact_tables(str(campaign_dir))
                 for table, why in sorted(compacted.skipped.items()):
                     logger.warning("  %s left one file per run: %s", table, why)
+                for table, keys in sorted(compacted.left.items()):
+                    logger.info("  %s: %d run(s) built again meanwhile keep their own files",
+                                table, len(keys))
                 logger.info("%d table(s) of %s compacted into one file each",
                             len(compacted.compacted), campaign_id)
             except Exception:  # pylint: disable=broad-except

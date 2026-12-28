@@ -81,7 +81,9 @@ SEGMENTS_DIR = "segments"
 SCHEMAS_DIR = "schemas"
 RUNS_DIR = "runs"
 CAMPAIGN_MARKS_DIR = "campaign"
-CATALOG_DIRS = (SEGMENTS_DIR, SCHEMAS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR)
+#: Each run's head: the newest segment committed for it (:func:`head`).
+HEADS_DIR = "heads"
+CATALOG_DIRS = (SEGMENTS_DIR, SCHEMAS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR, HEADS_DIR)
 #: The entries a live session holds for its run, one file per run.
 LIVE_DIR = "live"
 CATALOG_VERSION = 2
@@ -393,9 +395,13 @@ _SEQ = re.compile(r"\d{20}-[0-9a-f]{8}")
 
 
 def _head_path(campaign_dir: str, run_key: Optional[str]) -> str:
+    """Where *run_key*'s head is kept, with the catalog it belongs to: what carries the
+    catalog -- a download, a delivered part -- carries the heads too."""
+    root = os.path.join(cache_root(campaign_dir), HEADS_DIR)
     if run_key is None:
-        return os.path.join(cache_root(campaign_dir), ".locks", "campaign.head")
-    return _lock_path(campaign_dir, run_key, ".head")
+        return os.path.join(root, ".campaign")
+    config_name, _, run_id = run_key.rpartition("/")
+    return os.path.join(root, config_name, run_id)
 
 
 def head(campaign_dir: str, run_key: Optional[str]) -> str:
@@ -540,20 +546,28 @@ def _assemble(root: str, keys: Optional[Iterable[str]]) -> Tuple[dict, dict]:
     *keys* ``None`` is every run; else only those runs' entries, with every campaign-wide
     entry. For one table and run the newest segment wins, and a live run's own entry wins
     over a segment committed before the session's last write. A listed segment that is gone
-    by the time it is read is never skipped: the catalog is listed again, since a segment is
-    dropped only after its marks.
+    by the time it is read is not skipped at once: the catalog is listed again, since a
+    segment is dropped only after its marks. One still listed and still gone on that next
+    listing names nothing -- what a copy of a catalog taken while it changed can hold -- and
+    is passed over.
     """
     keys = None if keys is None else list(keys)
+    gone: set = set()
+    absent: set = set()
     for _attempt in range(_RELISTS):
         try:
-            return _assemble_once(root, keys)
-        except _Relist:
-            continue
+            return _assemble_once(root, keys, absent)
+        except _Relist as relist:
+            seq = relist.args[0]
+            if seq in gone:
+                absent.add(seq)
+            gone.add(seq)
     raise RuntimeError(f"the table catalog under {root} kept changing while it was read; "
                        "read it again")
 
 
-def _assemble_once(root: str, keys: Optional[List[str]]) -> Tuple[dict, dict]:
+def _assemble_once(root: str, keys: Optional[List[str]],
+                   absent: frozenset = frozenset()) -> Tuple[dict, dict]:
     if keys is None:
         seqs = _listing(os.path.join(root, SEGMENTS_DIR))
         wanted = None
@@ -568,6 +582,8 @@ def _assemble_once(root: str, keys: Optional[List[str]]) -> Tuple[dict, dict]:
     view = _empty()
     origin: Dict[tuple, str] = {}
     for seq in seqs:
+        if seq in absent:
+            continue
         segment = _segment(root, seq)
         if segment is None:
             raise _Relist(seq)
@@ -660,12 +676,15 @@ GENERATION = ".generation"
 
 def generation(campaign_dir: str) -> str:
     """Which clearing of the campaign's catalog this is: a build reads it before it writes
-    and commits only if it is still the same."""
-    try:
-        with open(os.path.join(cache_root(campaign_dir), GENERATION), encoding="utf-8") as fh:
-            return fh.read().strip()
-    except FileNotFoundError:
-        return ""
+    and commits only if it is still the same. Read holding the clear guard, so never while a
+    clear is under way: a clear writes it anew once it has removed everything."""
+    with _clear_guard(campaign_dir, exclusive=False):
+        try:
+            with open(os.path.join(cache_root(campaign_dir), GENERATION),
+                      encoding="utf-8") as fh:
+                return fh.read().strip()
+        except FileNotFoundError:
+            return ""
 
 
 @contextmanager
@@ -817,9 +836,9 @@ def drop_superseded(campaign_dir: str) -> int:
     its segment and its marks, nor finds files a dropped segment named. A segment whose run's
     lock another holds -- a build under way -- waits for the next sweep. No decision rests on
     a listing alone: a run's listed newest mark must be its :func:`head`, read by name, or
-    its segments wait for the next sweep. Then a segment not marked for all its runs, its
-    marks looked up by name, and newer than a run's head lost its committer, which died
-    between its rename and its marks: no reader of its runs finds it, and it goes.
+    its segments wait for the next sweep. Then a segment goes once no reader of its runs takes
+    an entry from it: superseded, or never marked because its committer died between its
+    rename and its marks, whether or not the run was committed again since.
     """
     root = cache_root(campaign_dir)
     dropped = 0
@@ -840,10 +859,13 @@ def drop_superseded(campaign_dir: str) -> int:
                     heads[None] = head(campaign_dir, None)
                 if any(_listed_head(root, key) != at for key, at in heads.items()):
                     continue                    # a listing behind its run's head: later
-                if _not_marked(root, seq, segment):
-                    if not any(seq > at for at in heads.values()):
-                        continue
-                elif seq in _assemble(root, keys)[1].values():
+                # Newer than a run's head and not marked: its committer died before it
+                # finished. Anything else goes only once no reader of its runs takes an entry
+                # from it -- an unmarked one never had a reader, and a marked one a stale
+                # lookup missed is in the listing, which matches the head.
+                abandoned = (_not_marked(root, seq, segment)
+                             and any(seq > at for at in heads.values()))
+                if not abandoned and seq in _assemble(root, keys)[1].values():
                     continue
                 _drop(root, seq, segment)
                 view = _assemble(root, keys)[0]
@@ -893,16 +915,13 @@ def clear_catalog(campaign_dir: str) -> None:
     """
     root = cache_root(campaign_dir)
     with manifest_lock(campaign_dir), _clear_guard(campaign_dir, exclusive=True):
-        with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
-            fh.write(uuid.uuid4().hex)
         for name in (RUNS_DIR, CAMPAIGN_MARKS_DIR, LIVE_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
-                     TABLES_DIR):
+                     HEADS_DIR, TABLES_DIR):
             shutil.rmtree(os.path.join(root, name), ignore_errors=True)
         _unlink(os.path.join(root, LEGACY_MANIFEST))
-        locks = os.path.join(root, ".locks")
-        for name in _listing(locks):
-            if name.endswith(".head"):
-                _unlink(os.path.join(locks, name))
+        # Last: whoever reads the new generation started after everything was removed.
+        with open(os.path.join(root, GENERATION), "w", encoding="utf-8") as fh:
+            fh.write(uuid.uuid4().hex)
     with _HELD_LOCK:
         _VIEWS.pop(root, None)
 
@@ -940,7 +959,11 @@ def committed_since(campaign_dir: str, run_key: str, tables: Iterable[str],
     root = cache_root(campaign_dir)
     tables = set(tables)
     taken = set()
-    for seq in _listing(_run_marks(root, run_key)):
+    seqs = set(_listing(_run_marks(root, run_key)))
+    newest = head(campaign_dir, run_key)
+    if _SEQ.fullmatch(newest):
+        seqs.add(newest)            # read by name: a listing may lag the newest commit
+    for seq in sorted(seqs):
         if _seq_time(seq) <= since:
             continue
         segment = _segment(root, seq) or {}
@@ -1030,7 +1053,15 @@ class FileCatalog:
                 with run_lock(self.campaign_dir, self._key):
                     commit_segment(self.campaign_dir, changed_entries(self._work, self._before),
                                    since=self._generation)
-                    remove_files(self.campaign_dir, self._superseded)
+                    # A file the run's live entries name now stays: a session whose stamp was
+                    # stale when this build read it may have written again since, and only
+                    # the retirement of an abandoned entry, under the live lock, removes its
+                    # parts.
+                    with _flocked(_lock_path(self.campaign_dir, self._key, ".live.lock")):
+                        live = read_live(self.campaign_dir, self._key)
+                        held = set(_files(live.get("tables", {})))
+                        remove_files(self.campaign_dir,
+                                     [f for f in self._superseded if f not in held])
             except CatalogCleared:
                 committed = False
         self._key, self._work, self._before, self._superseded = None, None, {}, []
@@ -1232,7 +1263,8 @@ def record_run_absent(manifest: dict, table: str, run_key: str, *, sources: dict
 
 
 __all__ = ["CACHE_DIR", "CAMPAIGN_MARKS_DIR", "CATALOG_DIRS", "CATALOG_VERSION", "CLEARED",
-           "CONTEXT_COLUMNS", "CatalogCleared", "FileCatalog", "LIVE_DIR", "LIVE_STALE_S",
+           "CONTEXT_COLUMNS", "CatalogCleared", "FileCatalog", "HEADS_DIR", "LIVE_DIR",
+           "LIVE_STALE_S",
            "SCHEMAS_DIR", "SEGMENTS_DIR", "TableBuffer", "cache_root",
            "campaign_table_path", "changed_entries", "clear_catalog", "commit_segment",
            "committed_since", "committing", "compacted_runs", "drop_superseded", "fixed",

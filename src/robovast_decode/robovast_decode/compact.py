@@ -104,6 +104,9 @@ class CompactReport:
     compacted: Dict[str, int] = field(default_factory=dict)
     #: ``{table: why it was left as it is}``.
     skipped: Dict[str, str] = field(default_factory=dict)
+    #: ``{table: runs a build committed while it was compacted}``: they keep their own entry,
+    #: and a reader takes none of their rows from the compacted file.
+    left: Dict[str, List[str]] = field(default_factory=dict)
     #: Bytes of the files replaced, and of the files that replaced them.
     bytes_before: int = 0
     bytes_after: int = 0
@@ -119,6 +122,8 @@ class _Plan:
     runs: Dict[str, List[str]]
     #: ``{run key: the segment its entry came from}`` when it was planned.
     origins: Dict[str, str] = field(default_factory=dict)
+    #: ``{file of previous: the runs taken from it}``; a file not named takes *carried*.
+    only: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -131,6 +136,8 @@ class _Written:
     replaced: List[str]
     bytes_before: int
     error: str = ""
+    #: ``{run key: bytes of its files read}``: what removing them frees.
+    sizes: Dict[str, int] = field(default_factory=dict)
 
 
 def compacted_path(table: str) -> str:
@@ -153,12 +160,23 @@ def _plans(manifest: dict, origin: Dict[tuple, str],
         if not runs:
             continue
         carried = sorted(compacted_runs(manifest, table) - set(runs))
-        whole = entry.get("campaign") or {}
-        previous = list(whole.get("files") or []) if whole.get("compacted") else []
+        previous = _compacted_files(manifest, table)
         carried = carried if previous else []
         origins = {key: origin.get((table, key), "") for key in list(runs) + carried}
         plans.append(_Plan(table, previous, carried, runs, origins))
     return plans
+
+
+def _compacted_files(manifest: dict, table: str) -> List[str]:
+    """The files of *table*'s compacted campaign entry in *manifest*; none without one."""
+    whole = manifest.get("tables", {}).get(table, {}).get("campaign") or {}
+    return list(whole.get("files") or []) if whole.get("compacted") else []
+
+
+def _wide_head(origin: Dict[tuple, str]) -> str:
+    """The newest campaign-wide segment of a view's *origin*: what the campaign's
+    :func:`~robovast_decode.tables.head` is while no campaign-wide entry was committed since."""
+    return max((seq for (_table, key), seq in origin.items() if key is None), default="")
 
 
 def _heads(origin: Dict[tuple, str]) -> Dict[str, str]:
@@ -180,13 +198,13 @@ def _key_column(table: pa.Table) -> pa.Array:
 def _sources(root: str, plan: _Plan) -> Iterator[pa.Table]:
     """The rows to compact, run after run: those an earlier compaction keeps, then the runs' files."""
     # Typed: with no run carried (every run built again), an untyped array would be of nulls.
-    carried = pa.array(sorted(set(plan.carried)), type=pa.string())
     for rel in plan.previous:
+        taken = pa.array(sorted(set(plan.only.get(rel, plan.carried))), type=pa.string())
         parquet = pq.ParquetFile(os.path.join(root, rel))
         for batch in parquet.iter_batches(batch_size=ROW_GROUP_ROWS):
             rows = pa.Table.from_batches([batch])
             keep = pc.is_in(_key_column(rows),  # pylint: disable=no-member
-                            value_set=carried)
+                            value_set=taken)
             rows = rows.filter(keep)
             if rows.num_rows:
                 yield rows
@@ -270,7 +288,9 @@ def _write_compacted(campaign_dir: str, plan: _Plan, level: int) -> _Written:
     rel = compacted_path(plan.table)
     path = os.path.join(root, rel)
     replaced = list(plan.previous) + [r for key in sorted(plan.runs) for r in plan.runs[key]]
-    before = sum(os.path.getsize(os.path.join(root, r)) for r in replaced)
+    sizes = {key: sum(os.path.getsize(os.path.join(root, r)) for r in plan.runs[key])
+             for key in plan.runs}
+    before = sum(os.path.getsize(os.path.join(root, r)) for r in plan.previous)
     keys = sorted(set(plan.carried) | set(plan.runs))
     try:
         schema = _schema(root, plan)
@@ -322,7 +342,7 @@ def _write_compacted(campaign_dir: str, plan: _Plan, level: int) -> _Written:
             writer.close()
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return _Written(plan.table, rel, rows, schema, keys, replaced, before)
+    return _Written(plan.table, rel, rows, schema, keys, replaced, before, sizes=sizes)
 
 
 def _write_all(campaign_dir: str, plans: List[_Plan], level: int, workers: int,
@@ -361,6 +381,7 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
     planned, origin = read_manifest_with_origin(campaign_dir)
     plans = _plans(planned, origin, tables)
     heads = _heads(origin)
+    wide = _wide_head(origin)
     report = CompactReport()
     written = []
     for plan, out in _write_all(campaign_dir, plans, level, workers, progress):
@@ -376,24 +397,41 @@ def compact(campaign_dir: str, tables: Optional[Iterable[str]] = None, *,
                                               "compacted")
             return report
         manifest = read_manifest_with_origin(campaign_dir)[0]
+        if head(campaign_dir, None) != wide:
+            # A campaign-wide commit since it planned -- another compaction among them -- or
+            # a listing behind one: its files may lack rows of runs that one folded.
+            remove_files(campaign_dir, [out.rel for _, out in written])
+            for plan, _out in written:
+                report.skipped[plan.table] = ("the campaign's tables changed while it was "
+                                              "compacted")
+            return report
         held = []
         for plan, out in written:
-            previous = (manifest.get("tables", {}).get(plan.table, {}).get("campaign")
-                        or {}).get("files") or []
-            if plan.previous and previous != plan.previous:
+            # Unconditionally: a compaction committed since this one planned, onto a table
+            # that had no compacted file then, holds runs this file has no rows for.
+            if _compacted_files(manifest, plan.table) != plan.previous:
                 remove_files(campaign_dir, [out.rel])
                 report.skipped[plan.table] = "its entries changed while it was compacted"
             else:
                 held.append((plan, out))
-        _commit_held(campaign_dir, held, manifest, since, heads)
+        left = _commit_held(campaign_dir, held, manifest, since, heads)
         for plan, out in held:
-            report.compacted[plan.table] = len(out.keys)
-            report.bytes_before += out.bytes_before
+            _report_left(report, plan, out, left)
+            report.bytes_before += out.bytes_before + sum(
+                size for key, size in out.sizes.items() if key not in left)
             report.bytes_after += os.path.getsize(os.path.join(cache_root(campaign_dir),
                                                                out.rel))
     if report.compacted:
         drop_superseded(campaign_dir)
     return report
+
+
+def _report_left(report: CompactReport, plan: _Plan, out: _Written, left: Set[str]) -> None:
+    """Count in *report* the runs *out*'s file holds that a reader takes from it."""
+    report.compacted[plan.table] = len([key for key in out.keys if key not in left])
+    mine = sorted(key for key in plan.origins if key in left)
+    if mine:
+        report.left[plan.table] = mine
 
 
 def _carry_schemas(segment: dict, manifest: dict) -> None:
@@ -500,24 +538,32 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
     prefixes = tuple(r + "/" for r, _ in parts)
     current, current_origin = read_manifest_with_origin(campaign_dir)
     heads = _heads(current_origin)
+    wide = _wide_head(current_origin)
     plans: List[_Plan] = []
     for table in sorted({t for _, m in parts for t in m.get("tables", {})}):
         files, keys, built = [], set(), set()
+        only: Dict[str, List[str]] = {}
         for rel, manifest in parts:
             entry = manifest["tables"].get(table, {})
             built |= set(entry.get("runs", {}))
             whole = entry.get("campaign") or {}
             if whole.get("compacted"):
-                files += [f"{rel}/{f}" for f in whole.get("files") or []]
-                keys |= compacted_runs(manifest, table)
+                mine = compacted_runs(manifest, table)
+                for f in whole.get("files") or []:
+                    files.append(f"{rel}/{f}")
+                    only[f"{rel}/{f}"] = sorted(mine)
+                keys |= mine
         if not files:
             continue
-        whole = current.get("tables", {}).get(table, {}).get("campaign") or {}
-        previous = list(whole.get("files") or []) if whole.get("compacted") else []
-        kept = compacted_runs(current, table) - built
+        previous = _compacted_files(current, table)
+        # Each run's rows from one file: a part's file its own runs', the campaign's earlier
+        # file every other run's it holds -- also those a part built and did not compact,
+        # which keep reading them should that part's entry be left.
+        kept = compacted_runs(current, table) - keys
+        only.update({f: sorted(kept) for f in previous})
         held = sorted(kept | keys | built)
         plans.append(_Plan(table, previous + files, sorted(kept | keys), {},
-                           {key: current_origin.get((table, key), "") for key in held}))
+                           {key: current_origin.get((table, key), "") for key in held}, only))
     written = _write_all(campaign_dir, plans, level, workers, progress)
     for plan, out in written:
         if out.error:
@@ -544,12 +590,15 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
             remove_files(campaign_dir, [out.rel for _, out in written if out.rel])
             raise CatalogCleared(sorted({k for _, out in written for k in out.keys}))
         manifest = read_manifest_with_origin(campaign_dir)[0]
+        if head(campaign_dir, None) != wide:
+            remove_files(campaign_dir, [o.rel for _, o in written if o.rel])
+            raise RuntimeError("the campaign's compacted files changed while its parts were "
+                               "merged; merge again")
         for plan, out in written:
             if not out.rel:
                 continue
-            was = (manifest.get("tables", {}).get(plan.table, {}).get("campaign") or {})
             ours = [f for f in plan.previous if not f.startswith(prefixes)]
-            if ours and was.get("files") != ours:
+            if _compacted_files(manifest, plan.table) != ours:
                 remove_files(campaign_dir, [o.rel for _, o in written if o.rel])
                 raise RuntimeError(f"the compacted file of {plan.table} changed while its parts "
                                    "were merged; merge again")
@@ -568,11 +617,11 @@ def merge(campaign_dir: str, roots: Iterable[str], *, workers: int = 1,
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     os.replace(os.path.join(root, rel, file_rel), target)
 
-        _commit_held(campaign_dir, written, manifest, since, heads, entry_of, place)
+        left = _commit_held(campaign_dir, written, manifest, since, heads, entry_of, place)
         for plan, out in written:
             if not out.rel:
                 continue
-            report.compacted[plan.table] = len(out.keys)
+            _report_left(report, plan, out, left)
             report.bytes_after += os.path.getsize(os.path.join(root, out.rel))
     drop_superseded(campaign_dir)
     return report

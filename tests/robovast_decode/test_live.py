@@ -299,6 +299,8 @@ def test_a_build_leaves_a_live_entry_alone_and_takes_a_stale_one_whole(tmp_path)
     writer.append(Batch("rosbag2_collision", rows))
     with pytest.raises(LostOwnership):
         writer.write({"cfg/0/rosbag2": 2})
+    left = list((campaign / ".cache" / "tables" / "rosbag2_collision").rglob("part-*"))
+    assert not left, f"a part no entry names stays: {left}"
 
 
 # -- the watcher --------------------------------------------------------------------------
