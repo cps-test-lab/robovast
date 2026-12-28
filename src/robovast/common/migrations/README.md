@@ -69,7 +69,8 @@ Then implement the transform in the generated `config/vN_to_vM.py`.
    `test_migration_purity`, which AST-parses every step file.
 2. **Append only. Never edit an existing step.** An edit changes what an
    already-migrated campaign becomes. Each step has a golden fixture in `fixtures/`
-   precisely so an edit fails loudly. The one exception, with its reason in its docstring:
+   precisely so an edit fails loudly, and a branch the ladder's chain does not reach has a
+   case of its own beside it (`vN_to_vM.<case>.input.vast` and `.expected.vast`). The one exception, with its reason in its docstring:
    `config/v5_to_v6.py` keeps `execution.runs_per_job` under `mode: base`.
 3. **`copy.deepcopy(raw)` and mutate the copy. Never `dict(raw)`.** When the caller is
    `upgrade_config_file` the mapping is a ruamel `CommentedMap` holding the author's

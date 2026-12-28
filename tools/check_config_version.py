@@ -44,6 +44,12 @@ _DECLARING_GLOBS = (("configs/examples", "*.vast"), ("docs", "*.rst"))
 _DECLARED_RE = re.compile(r"^[ \t]*version:[ \t]*(\d+)[ \t]*$", re.MULTILINE)
 
 
+#: A step's own golden fixture, and one half of a further case of it (``<case>.input.vast`` and
+#: ``<case>.expected.vast``), for a branch of the step the ladder's single chain does not reach.
+_GOLDEN_RE = re.compile(r"^v(\d+)_to_v(\d+)\.expected\.vast$")
+_CASE_RE = re.compile(r"^(v\d+_to_v\d+\.[^.]+)\.(input|expected)\.vast$")
+
+
 #: Annotations that never described a file that could exist, and the reason each is a
 #: correction rather than a change. Entries are removed once the release they correct has
 #: shipped -- this is not a place to park a breaking change.
@@ -160,6 +166,29 @@ def _fixture_changes(base: str) -> "tuple[list[str], list[str]]":
     return added, touched
 
 
+def golden_problems(added: "list[str]", base_version: int, head_version: int) -> "list[str]":
+    """What is wrong with the *added* golden fixtures of the steps between the two versions:
+    each step has one of its own, and any number of further cases, each with both halves."""
+    steps = {(v, v + 1) for v in range(base_version, head_version)}
+    goldens, cases, problems = set(), {}, []
+    for path in added:
+        name = pathlib.PurePosixPath(path).name
+        if match := _GOLDEN_RE.match(name):
+            goldens.add((int(match.group(1)), int(match.group(2))))
+        elif match := _CASE_RE.match(name):
+            cases.setdefault(match.group(1), set()).add(match.group(2))
+        else:
+            problems.append(f"{name} is neither a step's golden fixture nor a case of one")
+    problems += [f"v{a} -> v{b} has no golden fixture. Run: "
+                 f"python3 tools/new_config_migration.py --regenerate {a}"
+                 for a, b in sorted(steps - goldens)]
+    problems += [f"v{a}_to_v{b}.expected.vast belongs to no version step added here"
+                 for a, b in sorted(goldens - steps)]
+    problems += [f"{case} has only its {'.'.join(halves)} half: a case is an input.vast and an "
+                 f"expected.vast" for case, halves in sorted(cases.items()) if len(halves) == 1]
+    return problems
+
+
 def _stale_declarations(version: int) -> list:
     """One failure naming every shipped ``version:`` that is not *version*, or ``[]``."""
     stale = []
@@ -259,11 +288,8 @@ def main() -> int:
     if delta < 0:
         failures.append(f"SUPPORTED_CONFIG_VERSION went backwards: "
                         f"{base_version} -> {head_version}")
-    if delta > 0 and len(added_goldens) != delta:
-        failures.append(
-            f"{delta} version step(s) added but {len(added_goldens)} golden fixture(s) "
-            f"added. Each step needs exactly one: "
-            f"python3 tools/new_config_migration.py --regenerate <from-version>")
+    if delta >= 0:
+        failures += golden_problems(added_goldens, base_version, head_version)
     if touched_goldens:
         failures.append(
             "an existing golden fixture was modified or deleted:\n    "
