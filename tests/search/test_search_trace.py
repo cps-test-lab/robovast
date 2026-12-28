@@ -441,7 +441,41 @@ class _Cut(BaseException):
     """The process going away: nothing after it runs."""
 
 
-@pytest.mark.parametrize("change", ["raise ValueError('gone')", "rows['v'] = rows['v'] + 100"])
+@pytest.mark.parametrize("before, now, held", [
+    ([], [2.0], [2.0]), ([1.0], [], [1.0]), ([float("nan")], ["a"], [None, "a"]),
+    ([float("nan")], [True], [None, True]), ([1], ["a"], ["1", "a"]), ([True], [2], ["True", "2"]),
+    ([[1]], ["a"], ["[1]", "a"]), ([1], [2.5], [1.0, 2.5]),
+])
+def test_a_resumed_batch_whose_step_gives_other_types_keeps_every_row(tmp_path, before, now, held):
+    import pandas as pd
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    def rows(config, values):
+        return pa.Table.from_pandas(pd.DataFrame(
+            [{"config_name": config, "run_id": 0, "v": v} for v in values],
+            columns=["config_name", "run_id", "v"]), preserve_index=False)
+
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows("x", before)}, {"a": "s"})
+    write_trace(str(tmp_path), "batch-0", 1, {"a": rows("y", now)}, {"a": "s"}, scored={"x"})
+    got = pq.read_table(tmp_path / "_search" / "batch-0" / "a.parquet", partitioning=None)
+    assert got.column("v").to_pylist() == held
+
+
+def test_a_cell_recorded_without_a_trace_gets_no_rows_on_a_resume(tmp_path):
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    rows = pa.table({"config_name": ["x", "y"], "run_id": [0, 0], "v": [1.0, 2.0]})
+    [path] = write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"}, scored={"x"})
+    assert pq.read_table(path, partitioning=None).column("config_name").to_pylist() == ["y"]
+
+
+@pytest.mark.parametrize("change", [
+    "raise ValueError('gone')", "rows['v'] = rows['v'] + 100",
+    "return {'speeds': __import__('pandas').DataFrame([], columns=['config_name', 'run_id'])}"])
 def test_a_search_resumed_mid_batch_keeps_what_its_recorded_cell_was_scored_on(tmp_path, change):
     cfg = _cfg(batches=1)
 

@@ -37,7 +37,7 @@ import re
 import tempfile
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Collection, Dict, List, Optional, Tuple
 
 import pandas as pd
 import pyarrow as pa
@@ -401,13 +401,15 @@ def _claimed_elsewhere(run, table: str, recorded: frozenset, campaign_dir: str, 
 
 
 def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
-                     rows: Dict[str, pa.Table], runs, own_headers=None) -> List[dict]:
+                     rows: Dict[str, pa.Table], runs, own_headers=None,
+                     others: Collection[str] = ()) -> List[dict]:
     """Keep what a step handed over at the campaign's end as each run's own file,
     ``<run>/<table>.csv``, which is the run's table of that name; the provenance entries.
 
     Only postprocessing's own files are written over or removed -- a run with no row loses the
     one an earlier pass wrote. *own_headers* (``{table: columns}``) is how a step knows files it
-    wrote itself. A file the run recorded, or anything else wrote, that is the table is
+    wrote itself; *others* are the files other steps of this pass wrote, which are never this
+    step's. A file the run recorded, or anything else wrote, that is the table is
     refused, naming it: the step's table and the run's file would be one table twice, and
     the run's records are never written over. So is a table the decoder builds itself, or
     builds from the runs' recordings: the file would be written and never read.
@@ -437,8 +439,10 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
     collisions = []
     for table in sorted(rows):
         for run in runs:
-            other = _claimed_elsewhere(run, table, recorded, campaign_dir,
-                                       (own_headers or {}).get(table))
+            other = os.path.relpath(os.path.join(run.path, f"{table}.csv"), results_dir)
+            if other not in others:
+                other = _claimed_elsewhere(run, table, recorded, campaign_dir,
+                                           (own_headers or {}).get(table))
             if other:
                 collisions.append(other)
     if collisions:
@@ -953,7 +957,10 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                         runs, config_dir,
                         os.path.basename(os.path.normpath(campaign_dir)))
                     entries = _write_run_files(campaign_dir, plugin_name, params, handed, runs,
-                                               getattr(plugin_func, "own_headers", None))
+                                               getattr(plugin_func, "own_headers", None),
+                                               {os.path.normpath(e["output"])
+                                                for e in all_provenance_entries
+                                                if e.get("output")})
                 except Exception as exc:  # pylint: disable=broad-except
                     plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []
                 else:

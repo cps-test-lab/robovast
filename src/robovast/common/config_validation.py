@@ -1200,7 +1200,7 @@ def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins
 
 
 def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(),
-                             rows_only=False, produced=None):
+                             rows_only=False, handed=None):
     """Resolve every postprocessing command (entry-point name or local file ref).
 
     Uses the same resolver the runtime uses (``resolve_postprocessing_plugin``),
@@ -1214,8 +1214,9 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
 
     An entry-point name a declared ``plugins:`` spec may provide is reported as
     :func:`_unresolved_plugin_problem` says. *rows_only* refuses a step that does not hand
-    its rows over, which a search's postprocessing keeps as its trace. *produced*, a set, is
-    given the tables the steps hand over.
+    its rows over, which a search's postprocessing keeps as its trace. *handed*, a list, is
+    given each step's tables, ``None`` for a step that is not known here (one a staged plugin
+    registers, say).
     """
     from robovast.results_processing.campaign_tables import (  # pylint: disable=import-outside-toplevel
         decoder_groups, is_decoder_command)
@@ -1250,6 +1251,8 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
         try:
             plugin = resolve_postprocessing_plugin(name, vast_dir)
         except Exception as e:  # noqa: BLE001 - surface any resolution error
+            if handed is not None:
+                handed.append(None)
             problems.extend(_resolution_problems(
                 "postprocessing", "Postprocessing command", name, POSTPROCESSING_GROUP, e,
                 vast_dir, declared_plugins, field=f"{field_prefix}[{i}]"))
@@ -1291,8 +1294,8 @@ def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(
                         f"step's. Rename one step's output.", field=f"{field_prefix}[{i}]"))
                 else:
                     producers[table] = name
-    if produced is not None:
-        produced.update(producers)
+    if handed is not None:
+        handed.append(set(producers))
     return problems
 
 
@@ -1535,13 +1538,14 @@ def _plugin_ref_problems(raw, vast_dir):
 
     search = raw.get("search")
     if isinstance(search, dict):
-        produced = set()
+        handed = []
         steps = _postprocessing_problems(
             search.get("postprocessing"), vast_dir, "search.postprocessing", declared,
-            rows_only=True, produced=produced)
+            rows_only=True, handed=handed)
         problems.extend(steps)
         problems.extend(_search_problems(search, vast_dir, declared,
-                                         None if steps else produced))
+                                         None if steps or None in handed
+                                         else set().union(*handed)))
 
     return problems
 

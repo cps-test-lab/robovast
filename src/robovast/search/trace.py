@@ -80,15 +80,13 @@ def write_trace(campaign_dir: str, batch: str, batch_id: int,
         parts = list(kept.get(table, ()))
         if table in rows:
             held = rows[table]
-            if scored and (own or others):
-                held = held.filter(pc.invert(pc.is_in(  # pylint: disable=no-member
-                    held.column("config_name"), value_set=pa.array(sorted(scored), pa.string()))))
+            if scored:
+                held = held.filter(pc.invert(_of(held, scored)))  # pylint: disable=no-member
             parts.append(_stamped(held, batch, batch_id, steps[table]))
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, f"{table}.parquet")
         tmp = f"{path}.incoming"
-        pq.write_table(pa.concat_tables(parts, promote_options="permissive"), tmp,
-                       compression="zstd")
+        pq.write_table(_as_one(parts), tmp, compression="zstd")
         os.replace(tmp, path)
         written.append(path)
     for path in {*own, *others} - set(written):
@@ -120,12 +118,48 @@ def _rows_of_scored(files: List[str], scored: Collection[str]) -> Dict[str, List
         table = os.path.basename(path)[:-len(".parquet")]
         wanted = set(scored) - seen.setdefault(table, set())
         held = pq.read_table(path, partitioning=None)
-        held = held.filter(pc.is_in(  # pylint: disable=no-member
-            held.column("config_name"), value_set=pa.array(sorted(wanted), pa.string())))
+        held = held.filter(_of(held, wanted))
         if held.num_rows:
             seen[table].update(held.column("config_name").to_pylist())
             kept.setdefault(table, []).append(held)
     return kept
+
+
+def _of(rows: pa.Table, configs: Collection[str]) -> pa.ChunkedArray:
+    """Which of *rows* are of one of *configs*. A table with no row has no type for the name."""
+    return pc.is_in(  # pylint: disable=no-member
+        rows.column("config_name").cast(pa.string()), value_set=pa.array(sorted(configs), pa.string()))
+
+
+def _as_one(parts: List[pa.Table]) -> pa.Table:
+    """*parts* one after the other. A column whose types have no common one -- the step gave
+    another type this time -- takes the type of the parts that hold a value of it, and text
+    where those differ too."""
+    names = list(dict.fromkeys(n for part in parts for n in part.column_names))
+    for name in names:
+        held = [part.column(name) for part in parts if name in part.column_names]
+        if _unify(held):
+            continue
+        values = [[None if v != v else v for v in column.to_pylist()]  # pylint: disable=comparison-with-itself
+                  for column in held]
+        held = [pa.nulls(len(column)) if all(v is None for v in given) else column
+                for column, given in zip(held, values)]
+        if not _unify(held):
+            held = [pa.array([None if v is None else str(v) for v in given], pa.string())
+                    for given in values]
+        columns = iter(held)
+        parts = [part.set_column(part.column_names.index(name), name, next(columns))
+                 if name in part.column_names else part for part in parts]
+    return pa.concat_tables(parts, promote_options="permissive")
+
+
+def _unify(columns: list) -> bool:
+    """Whether *columns* can be put one after the other as they are."""
+    try:
+        pa.concat_tables([pa.table({"c": c}) for c in columns], promote_options="permissive")
+    except pa.ArrowException:
+        return False
+    return True
 
 
 def _stamped(rows: pa.Table, batch: str, batch_id: int, step: str) -> pa.Table:

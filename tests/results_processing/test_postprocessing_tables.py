@@ -462,3 +462,25 @@ def test_a_row_that_names_no_run_of_the_pass_is_refused(tmp_path, body, said):
     ok, message = postprocessing.run_postprocessing(
         str(tmp_path), campaign=root.name, skip_metadata=True)
     assert not ok and "none of the runs" in message and said in message
+
+
+def test_a_file_another_step_of_the_pass_wrote_refuses_the_step_every_time(tmp_path):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows")
+    steps = root / "_config" / "steps.py"
+    steps.write_text(steps.read_text() + (
+        "\n\nclass Writer(BasePostprocessingPlugin):\n"
+        "    def __call__(self, results_dir, config_dir, **kwargs):\n"
+        "        import os\n"
+        "        with open(f'{results_dir}/cfg-a/0/doubled.csv', 'w', encoding='utf-8') as fh:\n"
+        "            fh.write('mine\\n1\\n')\n"
+        "        return True, 'wrote', [{'output': f'{os.path.basename(results_dir)}'\n"
+        "                                          '/cfg-a/0/doubled.csv', 'sources': []}]\n"))
+    vast = root / "_config" / "campaign.vast"
+    vast.write_text(vast.read_text().replace("  - ./steps.py:Step",
+                                             "  - ./steps.py:Writer\n  - ./steps.py:Step"))
+    for _ in range(2):
+        ok, message = postprocessing.run_postprocessing(
+            str(tmp_path), campaign=root.name, skip_metadata=True)
+        assert not ok and "cfg-a/0/doubled.csv" in message
+    assert (root / "cfg-a" / "0" / "doubled.csv").read_text() == "mine\n1\n"

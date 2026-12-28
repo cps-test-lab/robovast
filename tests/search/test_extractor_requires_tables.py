@@ -214,3 +214,31 @@ def test_a_step_that_cannot_hand_its_rows_over_is_refused_by_validation(tmp_path
     (problem,) = _postprocessing_problems(["./s.py:S"], str(tmp_path), "search.postprocessing",
                                           rows_only=True)
     assert said in str(problem)
+
+
+def test_a_table_a_staged_plugins_step_may_hand_over_is_not_refused(tmp_path):
+    from robovast.common.config_plugins import plugin_site_dir
+    from robovast.common.config_validation import _plugin_ref_problems
+
+    site = Path(plugin_site_dir(str(tmp_path)))
+    dist = site / "stepspkg-0.1.0.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: stepspkg\nVersion: 0.1.0\n")
+    (dist / "entry_points.txt").write_text(
+        "[robovast.postprocessing_commands]\nstaged_speeds = stepspkg:Speeds\n")
+    (tmp_path / "e.py").write_text(
+        "from robovast.search.extractor import Extractor, ExtractResult\n\n"
+        "class E(Extractor):\n    requires_tables = ('speeds',)\n\n"
+        "    def extract(self, config_dir, rows):\n"
+        "        return ExtractResult(objectives={'o': 1.0})\n")
+    search = {"strategy": "random", "search_space": {"x": {"type": "float", "low": 0, "high": 1}},
+              "extract": {"plugin": "./e.py:E"}, "budget": [{"batches": 1}],
+              "objectives": [{"name": "o", "direction": "maximize"}]}
+
+    def said(*steps):
+        return " ".join(str(p) for p in _plugin_ref_problems(
+            {"plugins": ["stepspkg"], "search": {**search, "postprocessing": list(steps)}},
+            str(tmp_path)))
+
+    assert "no step of search.postprocessing" not in said("staged_speeds")
+    assert "no step of search.postprocessing" in said()
