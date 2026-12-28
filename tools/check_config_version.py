@@ -47,7 +47,7 @@ _DECLARED_RE = re.compile(r"^[ \t]*version:[ \t]*(\d+)[ \t]*$", re.MULTILINE)
 #: A step's own golden fixture, and one half of a further case of it (``<case>.input.vast`` and
 #: ``<case>.expected.vast``), for a branch of the step the ladder's single chain does not reach.
 _GOLDEN_RE = re.compile(r"^v(\d+)_to_v(\d+)\.expected\.vast$")
-_CASE_RE = re.compile(r"^(v\d+_to_v\d+\.[^.]+)\.(input|expected)\.vast$")
+_CASE_RE = re.compile(r"^(v(\d+)_to_v(\d+)\.[^.]+)\.(input|expected)\.vast$")
 
 
 #: Annotations that never described a file that could exist, and the reason each is a
@@ -176,7 +176,10 @@ def golden_problems(added: "list[str]", base_version: int, head_version: int) ->
         if match := _GOLDEN_RE.match(name):
             goldens.add((int(match.group(1)), int(match.group(2))))
         elif match := _CASE_RE.match(name):
-            cases.setdefault(match.group(1), set()).add(match.group(2))
+            cases.setdefault(match.group(1), set()).add(match.group(4))
+            start, end = int(match.group(2)), int(match.group(3))
+            if end != start + 1 or end > head_version:
+                problems.append(f"{name} is a case of no version step")
         else:
             problems.append(f"{name} is neither a step's golden fixture nor a case of one")
     problems += [f"v{a} -> v{b} has no golden fixture. Run: "

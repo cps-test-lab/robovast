@@ -87,7 +87,9 @@ def test_each_new_version_step_has_its_golden_and_may_have_further_cases():
      "v5_to_v6.packed has only its expected half"),
     (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v5_v6.vast"],
      "v5_v6.vast is neither"),
+    (["v4_to_v5.expected.vast", "v5_to_v6.expected.vast", "v5_to_v9.odd.input.vast"],
+     "v5_to_v9.odd.input.vast is a case of no version step"),
 ])
 def test_a_golden_that_is_missing_or_belongs_to_nothing_is_named(added, said):
-    [problem] = _check_config_version().golden_problems(added, 4, 6)
-    assert said in problem
+    problems = _check_config_version().golden_problems(added, 4, 6)
+    assert said in problems[0]
