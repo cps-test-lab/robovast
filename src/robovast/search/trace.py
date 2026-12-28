@@ -74,10 +74,12 @@ def write_trace(campaign_dir: str, batch: str, batch_id: int,
     own = _files_in(directory)
     others = (_files_in(top) if "/" in batch
               else [f for name in _dirs_in(top) for f in _files_in(os.path.join(top, name))])
-    # What another group of repetitions holds already is not taken over from the whole batch's.
-    beside = ([f for name in _dirs_in(top) for f in _files_in(os.path.join(top, name))
-               if f not in own] if "/" in batch else [])
-    kept = _rows_of_scored(own + others, scored, beside)
+    # What a group of repetitions holds already is not taken over from the whole batch's.
+    grouped = ([f for name in _dirs_in(top) for f in _files_in(os.path.join(top, name))]
+               if "/" in batch else own)
+    kept = _rows_of_scored(own, scored)
+    for table, parts in _rows_of_scored(others, scored, but_of=grouped).items():
+        kept.setdefault(table, []).extend(parts)
     written = []
     for table in sorted({*rows, *kept}):
         parts = list(kept.get(table, ()))
@@ -113,12 +115,12 @@ def _dirs_in(directory: str) -> List[str]:
 
 
 def _rows_of_scored(files: List[str], scored: Collection[str],
-                    beside: Collection[str] = ()) -> Dict[str, List[pa.Table]]:
+                    but_of: Collection[str] = ()) -> Dict[str, List[pa.Table]]:
     """The rows of the configurations in *scored* in *files*, by table: of each configuration
-    from the first file that has it, and none of one a file in *beside* has."""
+    from the first file that has it, and none of one a file in *but_of* has."""
     kept: Dict[str, List[pa.Table]] = {}
     seen: Dict[str, set] = {}
-    for path in beside if scored else ():
+    for path in but_of if scored else ():
         seen.setdefault(os.path.basename(path)[:-len(".parquet")], set()).update(
             pq.read_table(path, columns=["config_name"], partitioning=None)
             .column("config_name").to_pylist())

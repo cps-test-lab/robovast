@@ -43,6 +43,7 @@ import pandas as pd
 import pyarrow as pa
 import yaml
 
+from robovast.common.campaign_data import POSTPROCESSING_RECORD, postprocessing_entries
 from robovast.common.common import load_config
 from robovast.common.plugin_ref import is_file_ref, load_ref
 from robovast.common.results_utils import campaign_vast_or_none, find_campaign_vast_file
@@ -372,14 +373,29 @@ RUN_FILE_MARK = "# robovast postprocessing output: "
 _RUN_COLUMNS = frozenset({"campaign_id", "config_name", "run_id"})
 
 
-def _left_in_runs(campaign_dir: str, plugin_name: str, params: dict, tables, runs) -> List[dict]:
-    """The provenance entries of the files an earlier pass kept *tables* in, which a step that
-    fails now leaves: they are postprocessing's still, and a raw download leaves them out."""
+def _left_by_earlier(campaign_dir: str, entries: List[dict]) -> List[dict]:
+    """The earlier pass's provenance entries of the run files its steps kept rows in and this
+    pass, whose own are *entries*, left as they are: a step that fails leaves its files, which
+    are what the earlier entry says of them and stay postprocessing's."""
     results_dir = os.path.dirname(os.path.normpath(campaign_dir))
-    paths = [os.path.join(run.path, f"{table}.csv") for table in tables for run in runs]
-    return [{"output": os.path.relpath(path, results_dir), "sources": [],
-             "plugin": plugin_name, "params": params}
-            for path in paths if os.path.isfile(path) and _marked(path)]
+    transient = os.path.join(campaign_dir, os.path.dirname(POSTPROCESSING_RECORD))
+    try:
+        with open(os.path.join(campaign_dir, POSTPROCESSING_RECORD), "rb") as fh:
+            earlier = postprocessing_entries(fh.read()) or []
+    except FileNotFoundError:
+        return []
+
+    def from_results(path: str) -> str:
+        return os.path.relpath(os.path.join(transient, path), results_dir)
+
+    written = {os.path.normpath(e["output"]) for e in entries if e.get("output")}
+    left = []
+    for entry in earlier:
+        output = from_results(entry["output"]) if entry.get("output") else ""
+        if output and output not in written and _marked(os.path.join(results_dir, output)):
+            left.append({**entry, "output": output,
+                         "sources": [from_results(p) for p in entry.get("sources") or []]})
+    return left
 
 
 def _first_line(path: str) -> str:
@@ -988,9 +1004,7 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                                                 for e in all_provenance_entries
                                                 if e.get("output")})
                 except Exception as exc:  # pylint: disable=broad-except
-                    plugin_success, message = False, f"{type(exc).__name__}: {exc}"
-                    entries = _left_in_runs(campaign_dir, plugin_name, params,
-                                            plugin_func.outputs, runs)
+                    plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []
                 else:
                     earlier.update({t: h.to_pandas() for t, h in handed.items()})
                     plugin_success = True
@@ -1013,6 +1027,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
     if should_stop is not None and should_stop():
         output(f"⏹  {POSTPROCESSING_CANCELLED}")
         return False, POSTPROCESSING_CANCELLED
+
+    if failures:
+        all_provenance_entries.extend(_left_by_earlier(campaign_dir, all_provenance_entries))
 
     _record_campaign_providers(campaign_dir, output)
 

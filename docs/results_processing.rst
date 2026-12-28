@@ -247,8 +247,8 @@ postprocessing again. A step with files of its own in the runs' directories name
 that spells a number is that number there. Its rows need a column of their own beside the run
 they name. A step's table is named as a run's own table is, and never as one the decoder builds
 itself (``runs``, ``run_health``, ``ground_truth_poses``, the derived tables) or from the runs'
-recordings:
-validation refuses the first, and the campaign's end refuses either before it writes a file.
+recordings: validation refuses the first, and the campaign's end refuses either before it writes
+a file.
 
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^

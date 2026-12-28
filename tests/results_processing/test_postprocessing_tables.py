@@ -505,17 +505,36 @@ def test_rows_with_no_column_of_their_own_are_refused_at_the_campaigns_end(tmp_p
     assert not list(root.glob("*/*/doubled.csv"))
 
 
-def test_the_files_a_step_that_fails_now_left_before_stay_out_of_a_raw_download(tmp_path):
+@pytest.mark.parametrize("fails", ["raises", "is gone"])
+def test_the_files_a_step_that_fails_now_left_before_stay_what_they_were(tmp_path, fails):
+    """The record names them as the earlier pass made them, so a raw download leaves them out."""
+    from robovast.common.campaign_data import postprocessing_entries
     from robovast.execution import campaign_archive
 
     root = _campaign_tree(tmp_path)
-    _with_step(root, "rows")
-    ok, message = postprocessing.run_postprocessing(
-        str(tmp_path), campaign=root.name, skip_metadata=True)
+    vast = root / "_config" / "campaign.vast"
+    _with_step(root, "rows.assign(k=k)")
+    steps = root / "_config" / "steps.py"
+    steps.write_text(steps.read_text().replace("config_dir):", "config_dir, k):"))
+    vast.write_text(vast.read_text().replace("./steps.py:Step", "./steps.py:Step: {k: 3}"))
+
+    def run():
+        return postprocessing.run_postprocessing(
+            str(tmp_path), campaign=root.name, skip_metadata=True)
+
+    def recorded():
+        entries = postprocessing_entries((root / POSTPROCESSING_RECORD).read_bytes())
+        return sorted((e["output"], e["params"]["k"]) for e in entries)
+
+    ok, message = run()
     assert ok, message
-    _with_step(root, "1 / 0")
-    ok, _message = postprocessing.run_postprocessing(
-        str(tmp_path), campaign=root.name, skip_metadata=True)
-    assert not ok and (root / "cfg-a" / "1" / "doubled.csv").exists()
+    before = recorded()
+    assert len(before) == 4 and {k for _path, k in before} == {3}
+    vast.write_text(vast.read_text().replace("k: 3", "k: 5"))
+    steps.write_text(steps.read_text().replace("k=k", "k=1 / 0") if fails == "raises"
+                     else "raise ImportError('gone')\n")
+    for _ in range(2):
+        ok, _message = run()
+        assert not ok and recorded() == before
     skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
     assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")

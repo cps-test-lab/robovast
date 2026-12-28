@@ -543,3 +543,18 @@ def test_a_batch_cut_while_its_grouping_changed_holds_each_scored_row_once(tmp_p
     held = [r for p in (tmp_path / "_search").rglob("*.parquet")
             for r in pq.read_table(p, partitioning=None).to_pylist()]
     assert [r["config_name"] for r in held] == ["x"]
+
+
+def test_a_group_keeps_its_own_scored_rows_beside_another_groups(tmp_path):
+    import pyarrow as pa
+
+    from robovast.search.trace import write_trace
+
+    def write(batch, v, scored=()):
+        rows = pa.table({"config_name": ["x"], "run_id": [0], "v": [v]})
+        return write_trace(str(tmp_path), batch, 1, {"a": rows}, {"a": "s"}, scored=scored)
+
+    write("batch-0/reps-2", 1.0)
+    write("batch-0/reps-3", 2.0)
+    [path] = write("batch-0/reps-3", 3.0, scored={"x"})
+    assert pq.read_table(path, partitioning=None).column("v").to_pylist() == [2.0]
