@@ -68,7 +68,7 @@ Rename the file.
 what the campaign declares. ``describe_campaign_data`` lists the table with how many of its
 runs it is built for, and its columns once it is built for one.
 
-**While the run goes.** The manifest records the size of the file each run's table was built
+**While the run goes.** The table catalog records the size of the file each run's table was built
 from, and a file that has grown since is read again, whole, on the next request; the entry
 is complete once the run has its ``test.xml``. So a producer that flushes each row makes it
 visible to the next query, plot or panel -- read on request, not pushed: the stream that

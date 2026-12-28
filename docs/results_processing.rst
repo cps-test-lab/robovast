@@ -358,8 +358,8 @@ compared with a run that kept one instance throughout.
 Tables
 ------
 
-A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged by
-``.cache/MANIFEST.json``: one file per run as it is built, and one file for the whole table once it
+A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged beside them in
+``.cache/``: one file per run as it is built, and one file for the whole table once it
 is compacted (:ref:`compacted tables <results-tables-compacted>`). Every table carries
 ``campaign_id``, ``config_name`` and ``run_id`` in its own rows, so it joins to ``runs`` and to
 every other table on ``(config_name, run_id)``.
@@ -511,7 +511,7 @@ The build is done by ``robovast-decode``, a pure-Python distribution (mcap, rosb
 no ROS install, no execution image, no container. The service, a notebook on a laptop and the
 ``robovast-decode`` command line build the same rows from the same records.
 
-``.cache/MANIFEST.json`` records, per table and run, the files that make it up, their schema,
+The catalog records, per table and run, the files that make it up, their schema,
 the source bytes they were built from, the decoder version that built them — and, for a run that
 has no rows for a table or only part of them, the reason. A compacted run's entry keeps all of
 that and names no file of its own: its rows are in the table's compacted file.
@@ -548,7 +548,7 @@ is running** and follows it as it goes.
 
 A run being followed *as it records* (:mod:`robovast_decode.live`) is the exception: a session
 reads each new record of the growing bag, flushes the handlers' rows in batches, and writes them
-as parquet **parts** the manifest names under the run's entry with a ``live`` stamp. A query reads
+as parquet **parts** the run's own live entry names, with a ``live`` stamp. A query reads
 every part written so far and leaves the entry to the session while the stamp is fresh; once the
 run has its verdict and the recorder closed the bag, the parts are merged into the run's one
 file and the entry is complete. A stamp that has gone stale belongs to a session that died, and
@@ -1444,7 +1444,7 @@ re-trigger is refused while one is already running.
 Because it re-enters that phase as a tracked campaign, a re-trigger can also be **stopped**
 like one: ``stop`` cancels it, the campaign returns to ``finished``, and
 ``postprocessing_error`` says it was cancelled rather than that it failed. Nothing already built
-is lost and nothing claims to be built that is not: a table is recorded in the manifest only once
+is lost and nothing claims to be built that is not: a table is recorded in the catalog only once
 its files are written, and the provenance record that says a campaign is postprocessed is written
 last, so a cancelled campaign simply reads as not postprocessed (see :doc:`architecture`).
 
@@ -1644,8 +1644,8 @@ Querying
 --------
 
 SQL over a campaign is answered by an in-process **DuckDB** engine (the ``robovast-data``
-distribution) over views defined per query from the campaign's manifest — no database server, no
-import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
+distribution) over views defined per query from the campaign's table catalog — no database server,
+no import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
 ``query_campaign_data_sql`` tool, the HTTP ``POST /campaigns/{id}/query`` route (and its CSV twin,
 ``query.csv``), health checks, and a notebook's ``.sql()``.
 

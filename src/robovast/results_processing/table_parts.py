@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from robovast_decode.build import find_runs
-from robovast_decode.tables import CACHE_DIR, MANIFEST, TABLES_DIR
+from robovast_decode.tables import CACHE_DIR, CATALOG_DIRS, SEGMENTS_DIR, TABLES_DIR
 
 #: Where the service keeps the parts it planned, relative to the campaign directory.
 TABLE_PARTS_DIR = "_execution/table_parts"
@@ -193,7 +193,7 @@ def build_part(campaign_dir: str, tables: Optional[Iterable[str]], workers: int,
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(target)
     cache = os.path.join(campaign_dir, CACHE_DIR)
-    for entry in (MANIFEST, TABLES_DIR):
+    for entry in CATALOG_DIRS + (TABLES_DIR,):
         if os.path.exists(os.path.join(cache, entry)):
             os.replace(os.path.join(cache, entry), os.path.join(target, entry))
     return out
@@ -211,7 +211,7 @@ def merge_parts(campaign_dir: str, parts: Iterable[Tuple[int, str]], *,
     roots = []
     for generation, name in parts:
         rel = part_cache_rel(generation, name)
-        if not os.path.isfile(os.path.join(campaign_dir, rel, MANIFEST)):
+        if not os.path.isdir(os.path.join(campaign_dir, rel, SEGMENTS_DIR)):
             raise FileNotFoundError(f"table part {name} delivered nothing to {rel}")
         roots.append(rel[len(CACHE_DIR) + 1:])
     report = merge(campaign_dir, roots, workers=workers, progress=progress)

@@ -13,7 +13,7 @@ import yaml
 from robovast_decode.build import available_tables, build, settled
 from robovast_decode.tables import read_manifest
 
-from .conftest import make_campaign
+from .conftest import make_campaign, run_table_file
 
 _HEADER = "timestamp,pid,name,cpu_percent,memory_rss_bytes\n"
 _SCEN = "scenario_execution_ros"
@@ -73,7 +73,7 @@ def _run(root, config, run, index=None, start_epoch=None, duration=10.0, failure
 
 
 def _rows(root, table, config="cfg-a", run=0):
-    return pq.read_table(root / ".cache" / "tables" / table / config / f"{run}.parquet").to_pylist()
+    return pq.read_table(run_table_file(root, table, config, run)).to_pylist()
 
 
 def _ordinary(tmp_path):
@@ -98,11 +98,11 @@ def test_a_runs_derived_tables_come_from_its_job_through_the_manifest(tmp_path):
 def test_the_derived_tables_are_typed(tmp_path):
     root = _ordinary(tmp_path)
     build(str(root), tables=["resource_usage", "run_log", "run_clock"], config=CONFIG)
-    schema = pq.read_schema(root / ".cache/tables/resource_usage/cfg-a/0.parquet")
+    schema = pq.read_schema(run_table_file(root, "resource_usage", "cfg-a", 0))
     assert str(schema.field("cpu_percent").type) == "double"
     assert str(schema.field("memory_rss_bytes").type) == "int64"
     assert str(schema.field("shm_used_bytes").type) == "int64"
-    log = pq.read_schema(root / ".cache/tables/run_log/cfg-a/0.parquet")
+    log = pq.read_schema(run_table_file(root, "run_log", "cfg-a", 0))
     assert str(log.field("seq").type) == "int64" and str(log.field("wall_ts").type) == "double"
     (clock,) = _rows(root, "run_clock")
     assert clock["clock_map_source"] == "none" and clock["clock_map_samples"] == 0
@@ -196,7 +196,7 @@ def test_a_shared_run_without_a_test_xml_takes_nothing_of_the_job(tmp_path):
     report = build(str(root), tables=["run_log", "scenario_timestamps"],
                    config={"containers": ["robovast"]})
     assert _rows(root, "run_log", run=1) == []
-    assert not (root / ".cache" / "tables" / "scenario_timestamps" / "cfg-a" / "1.parquet").exists()
+    assert run_table_file(root, "scenario_timestamps", "cfg-a", 1) is None
     assert any("cfg-a/1" in note and "no readable trial window" in note for note in report.notes)
     assert _rows(root, "scenario_timestamps", run=0)[0]["status"] == "failed"
 
@@ -218,9 +218,9 @@ def test_a_second_build_of_an_unchanged_job_does_nothing(tmp_path):
 def test_rosout_is_joined_from_the_jobs_recording(tmp_path):
     campaign = make_campaign(tmp_path / "nav")
     build(str(campaign), tables=["run_log", "run_clock"])
-    rows = pq.read_table(campaign / ".cache/tables/run_log/cfg/0.parquet").to_pylist()
+    rows = pq.read_table(run_table_file(campaign, "run_log", "cfg", 0)).to_pylist()
     assert any(r["source"] == "rosout" for r in rows)
-    (clock,) = pq.read_table(campaign / ".cache/tables/run_clock/cfg/0.parquet").to_pylist()
+    (clock,) = pq.read_table(run_table_file(campaign, "run_clock", "cfg", 0)).to_pylist()
     assert clock["clock_map_source"] == "ros_clock_bag" and clock["clock_map_samples"] > 1
 
 

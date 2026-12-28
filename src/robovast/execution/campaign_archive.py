@@ -78,9 +78,23 @@ WITH_TABLES = "tables"
 RAW = "raw"
 CONTENTS = (WITH_TABLES, RAW)
 
-#: What of a campaign's top-level ``.cache`` a download with its tables carries: the
-#: catalogue and the table files. Its exports, locks and anything else stay behind.
-_TABLE_CACHE = (".cache/MANIFEST.json", ".cache/tables")
+def _table_cache() -> tuple:
+    """What of a campaign's top-level ``.cache`` a download with its tables carries: the
+    catalog and the table files. Its exports, locks, a live run's entries and anything else
+    stay behind. Imported here, not at the module's top: the decoder brings pyarrow, which a
+    plain ``vast`` start does not pay for."""
+    from robovast_decode.tables import (  # pylint: disable=import-outside-toplevel
+        CACHE_DIR, CATALOG_DIRS, TABLES_DIR)
+    return tuple(f"{CACHE_DIR}/{name}" for name in CATALOG_DIRS + (TABLES_DIR,))
+
+def _catalog_walk() -> tuple:
+    """The cache directory, and its catalog's directories in the order a download walks them:
+    heads, marks, segments, schemas, then the tables they name."""
+    from robovast_decode.tables import (  # pylint: disable=import-outside-toplevel
+        CACHE_DIR, CAMPAIGN_MARKS_DIR, HEADS_DIR, RUNS_DIR, SCHEMAS_DIR, SEGMENTS_DIR,
+        TABLES_DIR)
+    return CACHE_DIR, (HEADS_DIR, RUNS_DIR, CAMPAIGN_MARKS_DIR, SEGMENTS_DIR, SCHEMAS_DIR,
+                       TABLES_DIR)
 
 #: What postprocessing writes whatever its steps are, relative to the campaign directory:
 #: its own record, the campaign's metadata and provenance, and the providers it recorded.
@@ -127,6 +141,7 @@ def download_skip(campaign_root: str, contents: str):
         raise ValueError(f"a campaign download is one of {', '.join(CONTENTS)}, "
                          f"not {contents!r}")
     derived = postprocessing_outputs(campaign_root) if contents == RAW else frozenset()
+    table_cache = _table_cache()
 
     def skip(rel: str) -> bool:
         parts = rel.split("/")
@@ -134,7 +149,7 @@ def download_skip(campaign_root: str, contents: str):
             if contents == RAW or parts[0] != ".cache" or ".cache" in parts[1:]:
                 return True
             return not (rel == ".cache" or any(rel == keep or rel.startswith(keep + "/")
-                                               for keep in _TABLE_CACHE))
+                                               for keep in table_cache))
         return any(rel == out or rel.startswith(out + "/") for out in derived)
 
     return skip
@@ -343,6 +358,7 @@ def _add_live_tree(tar: tarfile.TarFile, campaign_root: str, skip) -> None:
     root = os.path.normpath(str(campaign_root))
     base = os.path.basename(root)
     tar.add(root, arcname=base, recursive=False)
+    catalog = f"{base}/{_catalog_walk()[0]}"
     stack = [(root, base)]
     while stack:
         path, arc = stack.pop()
@@ -350,6 +366,13 @@ def _add_live_tree(tar: tarfile.TarFile, campaign_root: str, skip) -> None:
             entries = sorted(os.scandir(path), key=lambda e: e.name)
         except OSError:
             continue
+        if arc == catalog:
+            # The table catalog in the reverse of the order a commit writes it, so what is
+            # carried is a cut a reader can take: every mark's segment, every segment's files,
+            # unless something removed them meanwhile. Directories are walked last-pushed first.
+            order = _catalog_walk()[1]
+            entries.sort(key=lambda e: (len(order) - order.index(e.name)
+                                        if e.name in order else 0))
         for entry in entries:
             child = f"{arc}/{entry.name}"
             rel = child.partition("/")[2]

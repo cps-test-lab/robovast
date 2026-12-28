@@ -24,11 +24,12 @@ from robovast_decode.handlers import (SIM_POSE_FIELDNAMES, Handler, HandlerError
                                       SimJoints, SimPoses, SimRecording)
 from robovast_decode.live import Session, Watcher
 from robovast_decode.registry import ROQSIM_BAG, plan_for
-from robovast_decode.tables import CONTEXT_COLUMNS
+from robovast_decode.tables import CONTEXT_COLUMNS, read_manifest
 
 from .conftest import (ROQSIM_BODIES, ROQSIM_JOINTS, ROQSIM_POSE_FIELDS, ROQSIM_SAMPLES,
                        ROQSIM_WALL_START,
                        make_campaign, make_roqsim_campaign, write_roqsim_mcap)
+from .conftest import run_table_file
 
 TABLES = ["sim_poses", "joint_states", "clock_map", "sim_recording", "sim_entities"]
 
@@ -37,11 +38,11 @@ ENCODINGS = pytest.mark.parametrize("encoding", ["json", "cbor"])
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def _table(campaign, table, config="cfg", run_id=0) -> pa.Table:
-    return pq.read_table(campaign / ".cache" / "tables" / table / config / f"{run_id}.parquet")
+    return pq.read_table(run_table_file(campaign, table, config, run_id))
 
 
 def _without_context(table: pa.Table):

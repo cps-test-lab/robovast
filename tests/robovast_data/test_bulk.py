@@ -157,3 +157,24 @@ def test_a_frame_loops_result_joins_the_tables_by_stamp(tmp_path):
     # The first frame precedes every pose, so it has no match; the rest join.
     assert len(joined) == len(stamps) - 1 and joined.x.notna().all()
     assert joined.seen.tolist() == [0, 0, 1]
+
+
+def test_an_export_whose_campaign_holds_an_earlier_cache_opens(tmp_path):
+    """Opening an export enters its tables while holding the catalog's lock, and reading the
+    catalog retires an earlier cache: the retiring must not wait on that lock."""
+    import threading
+
+    root, _ = _campaign_with_bulk(tmp_path)
+    export, poses = _export_of(tmp_path, root, DATA_CONTRACT)
+    cache = export / root.name / ".cache"
+    cache.mkdir()
+    (cache / "MANIFEST.json").write_text('{"version": 1, "tables": {}}')
+    opened = []
+    worker = threading.Thread(
+        target=lambda: opened.append(Campaign(str(export), workers=1).table("poses")),
+        daemon=True)
+    worker.start()
+    worker.join(60)
+    assert not worker.is_alive(), "opening the export hung on the catalog's lock"
+    assert len(opened[0]) == len(poses)
+    assert not (cache / "MANIFEST.json").exists()

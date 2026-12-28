@@ -286,3 +286,23 @@ UNDECODABLE_TOPICS = {
     "/torn": ("std_msgs/msg/String", [string_cdr("a"), b"\x00\x01", string_cdr("c")]),
     "/fine": ("std_msgs/msg/String", [string_cdr("a"), string_cdr("b"), string_cdr("c")]),
 }
+
+
+def run_table_file(campaign, table: str, config_name: str, run_id):
+    """The file *table* of one run is read from, as the catalog names it; ``None`` when the
+    run has none. Every build writes a run's file under a name of its own."""
+    from robovast_decode.tables import cache_root, read_manifest
+
+    key = f"{config_name}/{run_id}"
+    entry = read_manifest(str(campaign), keys=[key]).get("tables", {}).get(table, {}).get(
+        "runs", {}).get(key) or {}
+    files = entry.get("files") or []
+    return Path(cache_root(str(campaign))) / files[0] if files else None
+
+
+def is_run_file(rel: str, table: str, config_name: str, run_id) -> bool:
+    """Whether *rel* (relative to the cache root) is a finished file of that run's table."""
+    import re
+
+    return re.fullmatch(rf"tables/{re.escape(table)}/{re.escape(config_name)}/"
+                        rf"{run_id}-[0-9a-f]{{12}}\.parquet", rel) is not None

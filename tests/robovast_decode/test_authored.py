@@ -17,6 +17,7 @@ from robovast_decode.authored import (JSONL_READERS, META_SUFFIX, read_rows, rea
                                       run_files)
 from robovast_decode.build import build
 from robovast_decode.tables import read_manifest
+from .conftest import run_table_file
 
 META = {"format": "behavior_tree_log", "version": 1, "scenario": "demo",
         "scenario_file": "/config/scenario.osc", "scenario_sha256": None, "tick_period": 0.1,
@@ -133,7 +134,7 @@ def test_a_build_writes_both_tables_from_the_one_file(tmp_path):
 
     assert not report.failed and not report.unknown
     assert report.built == {"behaviors": ["cfg/0"], "behaviors_meta": ["cfg/0"]}
-    meta = pq.read_table(campaign / ".cache" / "tables" / "behaviors_meta" / "cfg" / "0.parquet")
+    meta = pq.read_table(run_table_file(campaign, "behaviors_meta", "cfg", 0))
     row = meta.to_pylist()[0]
     assert meta.num_rows == 1
     assert (row["campaign_id"], row["config_name"], row["run_id"]) == (

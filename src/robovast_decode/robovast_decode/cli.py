@@ -43,7 +43,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="robovast-decode",
         description="Build the tables of a campaign directory from its recordings. Tables are "
-                    "parquet files under <campaign>/.cache/, cataloged by .cache/MANIFEST.json; "
+                    "parquet files under <campaign>/.cache/, with the catalog that names them; "
                     "one already built from the same recording is not built again.")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)

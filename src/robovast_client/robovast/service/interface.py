@@ -3727,8 +3727,8 @@ class RobovastInterface(ABC):
         """Yield the campaign as a ``tar.gz``, in chunks, for ``GET .../archive``.
 
         What comes out is the campaign as this service holds it: its records, what
-        postprocessing derived from them, and its built tables (``.cache/MANIFEST.json`` and
-        ``.cache/tables``), so it opens in a notebook without building anything. *raw* is
+        postprocessing derived from them, and its built tables (the ``.cache/`` catalog and
+        its table files), so it opens in a notebook without building anything. *raw* is
         the records alone: no table cache and nothing postprocessing recorded producing, so
         an import postprocesses it afresh. Streamed, never buffered: the tree is tarred
         into the response as it is read.
