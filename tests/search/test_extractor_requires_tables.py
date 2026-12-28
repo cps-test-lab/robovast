@@ -202,6 +202,8 @@ def test_a_table_no_step_of_the_search_hands_over_is_refused():
 @pytest.mark.parametrize("body, said", [
     ("outputs = ('t',)", "has no derive()"),
     ("outputs = 'run'\n    def derive(self, data, runs, config_dir): return {}", "single string"),
+    ("outputs = 5\n    def derive(self, data, runs, config_dir): return {}", "a tuple"),
+    ("outputs = ('t',)\n    def derive(self, data, runs): return {}", "cannot be called"),
     ("outputs = ('t',)\n    def derive(self, data, runs, config_dir, needed): return {}",
      "needs the parameter 'needed'"),
 ])
@@ -242,3 +244,12 @@ def test_a_table_a_staged_plugins_step_may_hand_over_is_not_refused(tmp_path):
 
     assert "no step of search.postprocessing" not in said("staged_speeds")
     assert "no step of search.postprocessing" in said()
+
+
+def test_a_declaration_made_with_the_extractor_is_left_to_the_batch():
+    class _Made(_Constant):
+        @property
+        def requires_tables(self):
+            return ("speeds",)
+
+    assert _validate(_Made) == []

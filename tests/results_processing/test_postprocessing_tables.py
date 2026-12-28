@@ -484,3 +484,38 @@ def test_a_file_another_step_of_the_pass_wrote_refuses_the_step_every_time(tmp_p
             str(tmp_path), campaign=root.name, skip_metadata=True)
         assert not ok and "cfg-a/0/doubled.csv" in message
     assert (root / "cfg-a" / "0" / "doubled.csv").read_text() == "mine\n1\n"
+
+
+def test_a_text_of_several_lines_is_kept_whole(tmp_path):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows.assign(trace='SIG\\n#0 abort\\n#1 main', v=7)")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    got = query_data_db(root, "SELECT trace, v FROM doubled")["rows"]
+    assert [(r["trace"], r["v"]) for r in got] == [("SIG\n#0 abort\n#1 main", 7)] * 4
+
+
+def test_rows_with_no_column_of_their_own_are_refused_at_the_campaigns_end(tmp_path):
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows[['config_name', 'run_id']]")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and "no column but the run" in message
+    assert not list(root.glob("*/*/doubled.csv"))
+
+
+def test_the_files_a_step_that_fails_now_left_before_stay_out_of_a_raw_download(tmp_path):
+    from robovast.execution import campaign_archive
+
+    root = _campaign_tree(tmp_path)
+    _with_step(root, "rows")
+    ok, message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert ok, message
+    _with_step(root, "1 / 0")
+    ok, _message = postprocessing.run_postprocessing(
+        str(tmp_path), campaign=root.name, skip_metadata=True)
+    assert not ok and (root / "cfg-a" / "1" / "doubled.csv").exists()
+    skip = campaign_archive.download_skip(str(root), campaign_archive.RAW)
+    assert skip("cfg-a/1/doubled.csv") and not skip("cfg-a/1/nav_metrics.csv")

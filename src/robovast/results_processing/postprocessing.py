@@ -368,6 +368,32 @@ def derive_batch(commands, campaign_dir: str, config_dir: str, run_keys,
 RUN_FILE_MARK = "# robovast postprocessing output: "
 
 
+#: The columns that name a row's run: a run's own file leaves them out.
+_RUN_COLUMNS = frozenset({"campaign_id", "config_name", "run_id"})
+
+
+def _left_in_runs(campaign_dir: str, plugin_name: str, params: dict, tables, runs) -> List[dict]:
+    """The provenance entries of the files an earlier pass kept *tables* in, which a step that
+    fails now leaves: they are postprocessing's still, and a raw download leaves them out."""
+    results_dir = os.path.dirname(os.path.normpath(campaign_dir))
+    paths = [os.path.join(run.path, f"{table}.csv") for table in tables for run in runs]
+    return [{"output": os.path.relpath(path, results_dir), "sources": [],
+             "plugin": plugin_name, "params": params}
+            for path in paths if os.path.isfile(path) and _marked(path)]
+
+
+def _first_line(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.readline()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _marked(path: str) -> bool:
+    return _first_line(path).startswith(RUN_FILE_MARK)
+
+
 def _ours(path: str, recorded: frozenset, rel: str, header=None) -> bool:
     """Whether the run file at *path* is postprocessing's: named as its output by an earlier
     pass's record, written by a step's rows (its first line says so), or a file the step knows
@@ -375,13 +401,8 @@ def _ours(path: str, recorded: frozenset, rel: str, header=None) -> bool:
     (:attr:`~.postprocessing_plugins.BasePostprocessingPlugin.own_headers`)."""
     if rel in recorded:
         return True
-    try:
-        with open(path, encoding="utf-8") as fh:
-            first = fh.readline()
-    except (OSError, UnicodeDecodeError):
-        return False
-    return first.startswith(RUN_FILE_MARK) or (
-        header is not None and first.rstrip("\r\n") == ",".join(header))
+    return _marked(path) or (
+        header is not None and _first_line(path).rstrip("\r\n") == ",".join(header))
 
 
 def _claimed_elsewhere(run, table: str, recorded: frozenset, campaign_dir: str, header) -> str:
@@ -426,6 +447,11 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
         problem = output_name_problem(table)
         if problem:
             raise ValueError(f"{plugin_name}: {problem}")
+        if held_rows := rows[table].num_rows:
+            if not set(rows[table].column_names) - _RUN_COLUMNS:
+                raise ValueError(
+                    f"{plugin_name}: the {held_rows} row(s) of {table} have no column but the run "
+                    "they name, and a run's file holds none of those; give them a value")
     recorded_by = recorded_tables(campaign_dir, decoder_config(campaign_dir),
                                   [run.key for run in runs])
     taken = {table: sorted(recorded_by[table]) for table in rows if table in recorded_by}
@@ -478,8 +504,8 @@ def _write_run_files(campaign_dir: str, plugin_name: str, params: dict,
         tmp = f"{path}.incoming"
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             fh.write(f"{RUN_FILE_MARK}{plugin_name}\n")
-            # Text quoted: the decoder skips a line that begins with "#".
-            mine.drop(columns=["campaign_id", "config_name", "run_id"]).to_csv(
+            # Text quoted: a header that begins with "#" would be read as the preamble.
+            mine.drop(columns=sorted(_RUN_COLUMNS)).to_csv(
                 fh, index=False, quoting=csv.QUOTE_NONNUMERIC)
         os.replace(tmp, path)
         entries.append({"output": os.path.relpath(path, results_dir), "sources": [],
@@ -962,7 +988,9 @@ def run_postprocessing(  # pylint: disable=too-many-return-statements,too-many-b
                                                 for e in all_provenance_entries
                                                 if e.get("output")})
                 except Exception as exc:  # pylint: disable=broad-except
-                    plugin_success, message, entries = False, f"{type(exc).__name__}: {exc}", []
+                    plugin_success, message = False, f"{type(exc).__name__}: {exc}"
+                    entries = _left_in_runs(campaign_dir, plugin_name, params,
+                                            plugin_func.outputs, runs)
                 else:
                     earlier.update({t: h.to_pandas() for t, h in handed.items()})
                     plugin_success = True

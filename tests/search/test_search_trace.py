@@ -518,3 +518,28 @@ def test_a_search_resumed_mid_batch_keeps_what_its_recorded_cell_was_scored_on(t
     assert {k: v for k, v in after.items() if k[0] == scored[0]} == before
     others = [v for k, v in after.items() if k[0] != scored[0]]
     assert all(v > 100 for v in others), "the cell scored now is scored on the rows of now"
+
+
+def test_a_batch_cut_while_its_grouping_changed_holds_each_scored_row_once(tmp_path, monkeypatch):
+    import pyarrow as pa
+
+    from robovast.search import trace
+
+    rows = pa.table({"config_name": ["x"], "run_id": [0], "v": [1.0]})
+    none = rows.slice(0, 0)
+
+    def write(batch, given):
+        trace.write_trace(str(tmp_path), batch, 1, {"a": given}, {"a": "s"}, scored={"x"})
+
+    trace.write_trace(str(tmp_path), "batch-0", 1, {"a": rows}, {"a": "s"})
+    with monkeypatch.context() as cut:
+        def gone(_path):
+            raise _Cut()
+        cut.setattr(trace.os, "unlink", gone)
+        with pytest.raises(_Cut):
+            write("batch-0/reps-1", none)
+    write("batch-0/reps-2", none)
+    write("batch-0/reps-1", none)
+    held = [r for p in (tmp_path / "_search").rglob("*.parquet")
+            for r in pq.read_table(p, partitioning=None).to_pylist()]
+    assert [r["config_name"] for r in held] == ["x"]

@@ -1307,8 +1307,21 @@ def _step_form_problem(plugin, name: str) -> str:
     if isinstance(outputs, str):
         return (f"{name} names its outputs as a single string ({outputs!r}), which iterates as "
                 f"its characters. Use a tuple: ({outputs!r},).")
+    if not isinstance(outputs, (tuple, list, set, frozenset)):
+        return (f"{name} names its outputs as {type(outputs).__name__}. It is a tuple of table "
+                f"names.")
     if outputs and getattr(type(plugin), "derive", None) is BasePostprocessingPlugin.derive:
         return f"{name} names the tables it produces (outputs) and has no derive()."
+    if outputs and callable(getattr(plugin, "derive", None)):
+        try:
+            signature = inspect.signature(plugin.derive)
+        except (TypeError, ValueError):
+            return ""
+        try:
+            signature.bind_partial(None, None, None)
+        except TypeError:
+            return (f"{name}'s derive{signature} cannot be called: a step is given the tables, "
+                    f"the runs and the config directory, derive(self, data, runs, config_dir).")
     return ""
 
 
@@ -1492,6 +1505,8 @@ def _requires_tables_problems(extractor_cls, plugin, produced=None):
     over (*produced*, where every step of it could be resolved): no cell would be scored.
     """
     declared = getattr(extractor_cls, "requires_tables", ())
+    if isinstance(declared, property):
+        return []       # known of the extractor once it is made, with its params
     field = "search.extract.plugin"
     if isinstance(declared, str):
         return [_problem(
