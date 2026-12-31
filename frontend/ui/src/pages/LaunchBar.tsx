@@ -15,8 +15,10 @@ import TuneRoundedIcon from '@mui/icons-material/TuneRounded'
 import Stack from '@mui/material/Stack'
 import TextField from '@mui/material/TextField'
 import { useActiveView } from '@/lib/activeView'
+import { useCompact } from '@/lib/compact'
 import { isGlob, matchConfigs, matchesPattern } from '@/lib/configFilter'
 import { DESCRIPTION_MAX_LEN, robovast } from '@/lib/robovastClient'
+import { composingLabel } from '@/lib/awaitPreview'
 import { ErrorText } from '@/components/StatusView'
 
 // Pull the `execution.runs` scalar out of a .vast (YAML) so the launcher can show "Runs per config"
@@ -50,8 +52,16 @@ export function runsFromVast(content: string): number | null {
 // create_campaign, sitting at the top of the Campaigns page. On success it only invalidates the
 // ['campaigns'] list — the launched campaign then shows up as a card below like any other, so there
 // is no second, page-local copy of campaign state to drift out of sync with a delete.
+// A field's width beside its neighbours on a wide screen, and the whole row on a narrow one: the
+// minimum widths that keep a wide form readable would push a phone's page sideways.
+const fieldWidth = (min: number) => ({ minWidth: { xs: 0, sm: min }, width: { xs: '100%', sm: 'auto' } })
+
 export function LaunchBar() {
   const qc = useQueryClient()
+  // On a compact screen the form starts folded to one button: a phone mostly follows campaigns, and
+  // the list is what it opens on. Launching from one still works, a tap away.
+  const { compact } = useCompact()
+  const [unfolded, setUnfolded] = useState(false)
   const [workspaceId, setWorkspaceId] = useState('')
   // The config filter as chips (picked names, or globs entered with Enter) plus whatever is still
   // being typed; together they are the comma-separated filter the service reads.
@@ -131,9 +141,15 @@ export function LaunchBar() {
     queryFn: () => robovast.previewConfigurations(workspaceId, 0, configPath, false),
     enabled: active && !!workspaceId && !!configPath && configFile.isSuccess,
     refetchInterval: (q) => (q.state.data?.state === 'composing' ? 1000 : false),
+    // A landed preview is given once: asking again composes again, which only an edit calls for.
+    refetchOnWindowFocus: false,
   })
+  // A search .vast's configurations are a sample of its draws: no filter selects from them.
+  const search = configNames.data?.state === 'ready' && configNames.data.search
   const names =
-    configNames.data?.state === 'ready' ? configNames.data.configurations.map((c) => c.name) : []
+    configNames.data?.state === 'ready' && !search
+      ? configNames.data.configurations.map((c) => c.name)
+      : []
   const composing = configNames.isLoading || configNames.data?.state === 'composing'
 
   // A filter picked for one .vast means nothing for the next.
@@ -143,26 +159,26 @@ export function LaunchBar() {
   }, [workspaceId, configPath])
 
   const configFilter = [...filterTokens, filterInput.trim()].filter(Boolean).join(',')
-  const matched = configNames.data?.state === 'ready' ? matchConfigs(names, configFilter) : null
+  const matched =
+    configNames.data?.state === 'ready' && !search ? matchConfigs(names, configFilter) : null
   // Launching this would only produce a campaign that fails composing its configurations.
   const noMatch = !!configFilter && matched?.length === 0
 
-  const progress = configNames.data?.progress
   const filterHelp = configNames.isError
     ? (configNames.error as Error).message
     : configNames.data?.state === 'failed'
       ? `could not list configurations: ${configNames.data.error.split('\n')[0]}`
-      : composing
-        ? progress
-          ? `composing: ${progress.done} of ${progress.total} variations done`
-          : 'composing configurations…'
-        : matched
-          ? noMatch
-            ? `matches none of the ${names.length} configurations`
-            : configFilter
-              ? `${matched.length} of ${names.length} configurations`
-              : `${names.length} configurations`
-          : undefined
+      : search
+        ? 'a search draws its configurations while it runs; a filter does not apply to it'
+        : composing
+          ? composingLabel(configNames.data)
+          : matched
+            ? noMatch
+              ? `matches none of the ${names.length} configurations`
+              : configFilter
+                ? `${matched.length} of ${names.length} configurations`
+                : `${names.length} configurations`
+            : undefined
 
   const create = useMutation({
     mutationFn: () =>
@@ -180,10 +196,24 @@ export function LaunchBar() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['campaigns'] }),
   })
 
-  const canLaunch = !!workspaceId && !create.isPending && !noMatch
+  // A search refuses a config filter, so a launch with one would only fail.
+  const canLaunch = !!workspaceId && !create.isPending && !noMatch && !(search && configFilter)
+
+  if (compact && !unfolded) {
+    return (
+      <Button
+        fullWidth
+        variant="outlined"
+        startIcon={<PlayArrowRoundedIcon />}
+        onClick={() => setUnfolded(true)}
+      >
+        Launch a campaign…
+      </Button>
+    )
+  }
 
   return (
-    <Paper sx={{ p: 2 }}>
+    <Paper sx={{ p: compact ? 1.5 : 2 }}>
       <Stack spacing={1.5}>
         <Stack
           direction="row"
@@ -208,7 +238,7 @@ export function LaunchBar() {
             }
             error={workspaces.isError}
             size="small"
-            sx={{ minWidth: 200 }}
+            sx={fieldWidth(200)}
           >
             {(workspaces.data?.workspaces ?? []).map((w) => (
               <MenuItem key={w.workspace_id} value={w.workspace_id}>
@@ -224,7 +254,7 @@ export function LaunchBar() {
               value={configPath}
               onChange={(e) => setConfigPath(e.target.value)}
               size="small"
-              sx={{ minWidth: 200 }}
+              sx={fieldWidth(200)}
             >
               {vastFiles.map((p) => (
                 <MenuItem key={p} value={p}>
@@ -268,7 +298,7 @@ export function LaunchBar() {
               onChange={(e) => setCampaignName(e.target.value)}
               placeholder="overrides the .vast name"
               size="small"
-              sx={{ minWidth: 260 }}
+              sx={fieldWidth(260)}
               slotProps={{ inputLabel: { shrink: true } }}
             />
             <TextField
@@ -277,7 +307,7 @@ export function LaunchBar() {
               onChange={(e) => setDescription(e.target.value.slice(0, DESCRIPTION_MAX_LEN))}
               placeholder="what this run is for"
               size="small"
-              sx={{ minWidth: 320 }}
+              sx={fieldWidth(320)}
               slotProps={{
                 inputLabel: { shrink: true },
                 htmlInput: { maxLength: DESCRIPTION_MAX_LEN },
@@ -300,7 +330,7 @@ export function LaunchBar() {
               multiple
               freeSolo
               size="small"
-              sx={{ minWidth: 320 }}
+              sx={fieldWidth(320)}
               options={names}
               value={filterTokens}
               onChange={(_, v) => setFilterTokens(v)}

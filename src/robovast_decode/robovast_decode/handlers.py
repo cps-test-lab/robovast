@@ -53,6 +53,7 @@ receive time *is* the simulated time, taken inside the simulator: ``timestamp`` 
 from __future__ import annotations
 
 import base64
+import bisect
 import contextlib
 import json
 import math
@@ -67,8 +68,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pyarrow as pa
 
+from .definitions import CBOR_ENCODING, JSON_ENCODING
 from .tables import TableBuffer, fixed
-from .tf import TransformBuffer, TransformError
+from .tf import ExtrapolationError, TransformBuffer, TransformError
 from .types import json_text
 from .values import (DEFAULT_CLOCK_TOLERANCE_S, ClockDecimator, column_values, flatten,
                      message_to_dict, table_columns)
@@ -100,6 +102,14 @@ class Handler:
 
     def message(self, topic: str, msg, typename: str, log_time: int) -> None:
         raise NotImplementedError
+
+    def channel(self, topic: str, encoding: str, metadata: Dict[str, str]) -> None:
+        """A channel record of a topic this handler reads, as it is met, before its messages:
+        the channel's message encoding and its metadata string map.
+
+        Nothing by default; a handler whose messages are read by a layout the channel states
+        overrides it. Called again for the topic's record in each segment of a recording.
+        """
 
     def metadata(self, name: str, data: Dict[str, str]) -> None:
         """A metadata record of the recording, as it is met: its name and its string map.
@@ -181,8 +191,23 @@ class TfPoses(Handler):
     was not published or is not connected to ``map``, and an empty trajectory must not read
     as a measured one. An explicit ``frames`` list requires itself.
 
-    A frame published once on ``/tf_static`` before the chain to ``map`` exists is resolved
-    when it arrives and never again, exactly as a ``tf2`` lookup at that moment would be.
+    **A transform is resolved at its own stamp, once the buffer can answer for that stamp**,
+    not only at the moment it arrives. One that cannot be placed in ``map`` yet -- its
+    ``map -> odom`` partner at or after that stamp has not arrived -- waits on the edge that
+    lacked the sample, and is tried again when that edge gets a sample stamped at or after it;
+    one whose frame is not connected to ``map`` at all is tried again only when an edge the
+    buffer did not have arrives. A transform is so looked up about once for each sample that
+    could change the answer, not once for every message. The rows do not depend on how the
+    transforms of different publishers were interleaved: as long as each edge's transforms
+    arrive in stamp order, the bracketing samples a lookup interpolates between are the same
+    whatever came in between. One that can no longer be answered -- its time is before an
+    edge's oldest sample, or the buffer's cache has moved past it -- gives no row, as a ``tf2``
+    lookup would.
+
+    A ``/tf_static`` transform stamped zero has no time of its own: it is resolved at the first
+    moment its chain connects to ``map``, at the latest time that chain then has in common, as
+    a ``tf2`` lookup at time zero would be at that moment; until then it is tried again at
+    every sample, since any edge's sample moves that time.
     """
 
     ALL = "all"
@@ -198,6 +223,14 @@ class TfPoses(Handler):
         self._tf = TransformBuffer()
         self._counts: Dict[str, int] = {f: 0 for f in self._frames}
         self._edges: set = set()
+        #: Transforms waiting for a newer sample of an edge, by that edge's child frame, each
+        #: list oldest stamp first: ``(stamp_ns, child, log_time, static, stamp_s)``. Under
+        #: ``None``, those tried at every sample.
+        self._waiting: Dict[Optional[str], list] = {}
+        #: Transforms whose frame is not connected to ``map``, oldest stamp first: tried again
+        #: only once an edge the buffer did not have arrives.
+        self._unlinked: list = []
+        self._newest = 0
 
     def topics(self) -> List[str]:
         return ["/tf", "/tf_static"]
@@ -208,27 +241,89 @@ class TfPoses(Handler):
     def message(self, topic, msg, typename, log_time):
         static = topic == "/tf_static"
         buf = self._buffer(self._table, fixed(POSE_FIELDNAMES))
+        new_edge = False
+        arrived = []
+        #: ``{child frame: newest stamp}`` of the samples this message brought.
+        sampled: Dict[str, int] = {}
         for transform in msg.transforms:
             child = transform.child_frame_id
             t = transform.transform.translation
             r = transform.transform.rotation
-            self._tf.set_transform(child, transform.header.frame_id,
-                                   _stamp_ns(transform.header.stamp),
+            stamp = _stamp_ns(transform.header.stamp)
+            self._tf.set_transform(child, transform.header.frame_id, stamp,
                                    (t.x, t.y, t.z), (r.x, r.y, r.z, r.w), static=static)
-            self._edges.add(f"{transform.header.frame_id} -> {child}")
+            edge = f"{transform.header.frame_id} -> {child}"
+            if edge not in self._edges:
+                self._edges.add(edge)
+                new_edge = True
+            sampled[child] = max(sampled.get(child, stamp), stamp)
+            if not static:
+                # A static transform's stamp is no time the buffer's caches have reached: it
+                # must not move the horizon the waiting transforms are dropped behind.
+                self._newest = max(self._newest, stamp)
             if self._all:
                 self._counts.setdefault(child, 0)
             elif child not in self._counts:
                 continue
+            arrived.append((stamp, child, log_time, static, _seconds(transform.header.stamp)))
+        self._resolve(buf, sampled, new_edge, arrived)
+
+    @staticmethod
+    def _prune(entries: list, horizon: int) -> None:
+        """Drop the transforms of sorted *entries* stamped before *horizon*: the buffer has moved
+        past them and ``tf2`` has no answer. Those stamped zero, at the head, have no time to
+        fall behind and stay."""
+        lo = bisect.bisect_left(entries, (1,))
+        hi = bisect.bisect_left(entries, (horizon,))
+        if hi > lo:
+            del entries[lo:hi]
+
+    def _resolve(self, buf, sampled: Dict[str, int], new_edge: bool, arrived: list) -> None:
+        """Try what may now be answered: the transforms that just *arrived*, those waiting on an
+        edge that got a sample stamped at or after them (*sampled*: a sample can only help
+        answer a time at or before its own stamp), and, when a *new_edge* arrived, those not
+        connected to ``map``. Nothing else is tried."""
+        horizon = self._newest - self._tf.cache_time
+        self._prune(self._unlinked, horizon)
+        for entries in self._waiting.values():
+            self._prune(entries, horizon)
+        if not self._tf.knows("map"):
+            for entry in arrived:
+                bisect.insort(self._unlinked, entry)
+            return
+        tries = []
+        for frame in [None, *sampled]:
+            entries = self._waiting.get(frame)
+            if not entries:
+                continue
+            upto = (len(entries) if frame is None
+                    else bisect.bisect_right(entries, (sampled[frame], "\uffff")))
+            tries += entries[:upto]
+            del entries[:upto]
+        if new_edge:
+            tries += self._unlinked
+            self._unlinked = []
+        tries += arrived
+        for entry in tries:
+            stamp, child, log_time, static, seconds = entry
+            if stamp and stamp < horizon:
+                continue                    # the buffer has moved past it: tf2 has no answer
             try:
-                (px, py, pz), (qx, qy, qz, qw) = self._tf.lookup(
-                    "map", child, _stamp_ns(transform.header.stamp))
+                (px, py, pz), (qx, qy, qz, qw) = self._tf.lookup("map", child, stamp)
+            except ExtrapolationError as exc:
+                # At time zero the lookup is at the chain's latest common time, which any
+                # edge's sample moves: such a transform waits on no one edge.
+                if not exc.past or stamp == 0:
+                    edge = None if stamp == 0 else exc.frame
+                    bisect.insort(self._waiting.setdefault(edge, []), entry)
+                continue
             except TransformError:
+                bisect.insort(self._unlinked, entry)
                 continue
             buf.add({
                 "frame": child,
                 "timestamp": log_time / 1_000_000_000.0,
-                "stamp": None if static else _seconds(transform.header.stamp),
+                "stamp": None if static else seconds,
                 "position.x": px, "position.y": py, "position.z": pz,
                 "orientation.x": qx, "orientation.y": qy, "orientation.z": qz,
                 "orientation.w": qw,
@@ -607,6 +702,61 @@ def _sample_times(msg: dict) -> Tuple[float, float]:
     return float(msg["t"]), float(msg["w"])
 
 
+#: The rows of a ``cbor`` ``poses`` channel's array, in order, as its ``fields`` metadata states.
+SIM_POSE_FIELDS = ("x", "y", "z", "qx", "qy", "qz", "qw", "vx", "vy", "vz", "wx", "wy", "wz")
+
+
+class _TrackLayout:
+    """How one track channel's messages are read, from its channel record.
+
+    A ``json`` channel's message names every value (``{"bodies": {name: [13]}}``,
+    ``{"q": {name: v}}``). A ``cbor`` channel's message holds integers only: the names are the
+    channel's metadata (*names_key*, a JSON array), and an integer ``k`` is the value
+    ``k / 10**decimals`` -- divided, which gives back exactly the double of the value rounded
+    to that many decimals, where multiplying by ``10**-decimals`` would not.
+    """
+
+    def __init__(self, table: str, topic: str, encoding: str, metadata: Dict[str, str],
+                 names_key: str, fields: Optional[Sequence[str]] = None):
+        self.encoding = encoding
+        self.names: List[str] = []
+        self.scale = 1
+        if encoding == JSON_ENCODING:
+            return
+        if encoding != CBOR_ENCODING:
+            raise HandlerError(f"{table}: channel {topic!r} has message encoding {encoding!r}, "
+                               "not json or cbor")
+        for key in (names_key, "decimals") + (("fields",) if fields else ()):
+            if key not in metadata:
+                raise HandlerError(f"{table}: cbor channel {topic!r} has no {key!r} in its "
+                                   "metadata")
+        try:
+            names = json.loads(metadata[names_key])
+            decimals = int(metadata["decimals"])
+            stated = json.loads(metadata["fields"]) if fields else None
+        except (ValueError, TypeError) as exc:
+            raise HandlerError(f"{table}: cbor channel {topic!r} has unreadable metadata: "
+                               f"{exc}") from exc
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise HandlerError(f"{table}: cbor channel {topic!r} states {names_key!r} as "
+                               f"{metadata[names_key]!r}, not a JSON array of names")
+        self.names = names
+        if fields and stated != list(fields):
+            raise HandlerError(f"{table}: cbor channel {topic!r} states fields {stated}, "
+                               f"not {list(fields)}")
+        if decimals < 0:
+            raise HandlerError(f"{table}: cbor channel {topic!r} states {decimals} decimals")
+        self.scale = 10 ** decimals
+
+    def values(self, table: str, array, shape: Tuple[int, ...], what: str) -> np.ndarray:
+        """*array* as values, refused unless it is an integer array of *shape*."""
+        if not isinstance(array, np.ndarray) or array.dtype.kind not in "iu":
+            raise HandlerError(f"{table}: {what} is not an integer typed array")
+        if array.shape != shape:
+            raise HandlerError(f"{table}: {what} has shape {array.shape}, not {shape}")
+        return array / self.scale
+
+
 #: The pose contract as the simulator writes it: one exact clock, its wall-time bridge, and no
 #: ``stamp``, since ``timestamp`` is already the measurement.
 SIM_POSE_FIELDNAMES = [
@@ -625,10 +775,18 @@ class SimPoses(Handler):
     second the pose was true, ``wall_time`` the epoch second of the same sample, ``frame`` the
     body's name, the quaternion in ``(x, y, z, w)`` order and a world-frame twist. A body
     whose vector is not the thirteen values the contract states fails the table.
+
+    The channel is read by its message encoding (see :class:`_TrackLayout`): ``json``, a map of
+    body name to its thirteen values; ``cbor``, a ``pose`` array of thirteen rows (the
+    :data:`SIM_POSE_FIELDS`) by one column per body of the channel's ``bodies``.
     """
 
     TOPIC = "poses"
     TABLE = "sim_poses"
+
+    def __init__(self):
+        super().__init__()
+        self._layout: Optional[_TrackLayout] = None  # no channel record met: JSON
 
     def topics(self):
         return [self.TOPIC]
@@ -636,10 +794,25 @@ class SimPoses(Handler):
     def tables(self):
         return [self.TABLE]
 
+    def channel(self, topic, encoding, metadata):
+        self._layout = _TrackLayout(self.TABLE, topic, encoding, metadata, "bodies",
+                                    SIM_POSE_FIELDS)
+
+    def _bodies(self, msg, sim):
+        layout = self._layout
+        if layout is None or layout.encoding == JSON_ENCODING:
+            yield from msg["bodies"].items()
+            return
+        if "pose" not in msg:
+            raise HandlerError(f"sim_poses: a cbor message at t={sim} has no 'pose'")
+        values = layout.values(self.TABLE, msg["pose"],
+                               (len(SIM_POSE_FIELDS), len(layout.names)), f"'pose' at t={sim}")
+        yield from zip(layout.names, values.T.tolist())
+
     def message(self, topic, msg, typename, log_time):
         sim, wall = _sample_times(msg)
         buf = self._buffer(self.TABLE, fixed(SIM_POSE_FIELDNAMES))
-        for frame, values in msg["bodies"].items():
+        for frame, values in self._bodies(msg, sim):
             if len(values) != 13:
                 raise HandlerError(f"sim_poses: body {frame!r} has {len(values)} values at "
                                    f"t={sim}, not the 13 of the pose contract")
@@ -659,11 +832,20 @@ class SimPoses(Handler):
 
 
 class SimJoints(Handler):
-    """The ``joints`` channel: one row per hinge or slide joint per sample, its position."""
+    """The ``joints`` channel: one row per hinge or slide joint per sample, its position.
+
+    Read by the channel's message encoding (see :class:`_TrackLayout`): ``json``, a map of
+    joint name to position; ``cbor``, a ``q`` array of one value per joint of the channel's
+    ``joints``.
+    """
 
     TOPIC = "joints"
     TABLE = "joint_states"
     FIELDNAMES = ["timestamp", "wall_time", "joint", "position"]
+
+    def __init__(self):
+        super().__init__()
+        self._layout: Optional[_TrackLayout] = None  # no channel record met: JSON
 
     def topics(self):
         return [self.TOPIC]
@@ -671,10 +853,22 @@ class SimJoints(Handler):
     def tables(self):
         return [self.TABLE]
 
+    def channel(self, topic, encoding, metadata):
+        self._layout = _TrackLayout(self.TABLE, topic, encoding, metadata, "joints")
+
+    def _joints(self, msg, sim):
+        layout = self._layout
+        if layout is None or layout.encoding == JSON_ENCODING:
+            return msg["q"].items()
+        if "q" not in msg:
+            raise HandlerError(f"joint_states: a cbor message at t={sim} has no 'q'")
+        values = layout.values(self.TABLE, msg["q"], (len(layout.names),), f"'q' at t={sim}")
+        return zip(layout.names, values.tolist())
+
     def message(self, topic, msg, typename, log_time):
         sim, wall = _sample_times(msg)
         buf = self._buffer(self.TABLE, fixed(self.FIELDNAMES))
-        for joint, position in msg["q"].items():
+        for joint, position in self._joints(msg, sim):
             buf.add({"timestamp": sim, "wall_time": wall, "joint": joint,
                      "position": float(position)})
 
@@ -806,6 +1000,7 @@ class SimEntities(_LastMetadata):
 
 
 __all__ = ["ActionTopics", "Clock", "Costmaps", "Handler", "HandlerError", "LEVEL_BY_NAME",
-           "Nav2BtLog", "POSE_FIELDNAMES", "Rosout", "SIM_POSE_FIELDNAMES", "SimClock",
+           "Nav2BtLog", "POSE_FIELDNAMES", "Rosout", "SIM_POSE_FIELDNAMES", "SIM_POSE_FIELDS",
+           "SimClock",
            "SimEntities", "SimJoints", "SimPoses", "SimRecording", "TfPoses", "TopicTable",
            "Videos"]

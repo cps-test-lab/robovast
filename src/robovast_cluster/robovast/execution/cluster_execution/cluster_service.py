@@ -35,7 +35,8 @@ A campaign's home is the service's results volume, so every file, scene, config 
 query path is the inherited one and nothing here reads
 results from anywhere but the campaign directory. Pods reach that directory through
 the data plane (:mod:`.pod_access`): a Job fetches its inputs as one tar stream and
-delivers its outputs as one, so a finished Job's results are already home. Finished
+delivers what the campaign does not hold of its outputs as one, so a finished Job's results
+are already home. Finished
 campaigns survive a service restart untouched; a campaign still *running* when the
 service restarts is picked up again (:mod:`.campaign_resume`).
 """
@@ -221,7 +222,10 @@ class ClusterService(ServiceBase):
         # outlive a container, and the deployment mounts the directory it names (see
         # serve_backend / service_deploy).
         super().__init__(store=store, results_dir=results_dir)
-        self.namespace = namespace or os.environ.get("ROBOVAST_NAMESPACE", "default")
+        if "ROBOVAST_NAMESPACE" in os.environ:
+            raise ValueError("ROBOVAST_NAMESPACE is set, but the namespace setting is "
+                             "ROBOVAST_KUBE_NAMESPACE: rename it")
+        self.namespace = namespace or os.environ.get("ROBOVAST_KUBE_NAMESPACE", "default")
         # Which kubeconfig context to dispatch into. The in-cluster config is what the
         # API client uses, but the context *name* still resolves per-cluster resource
         # lists -- deploy stamps it into ROBOVAST_KUBE_CONTEXT for the in-pod driver.
@@ -855,6 +859,15 @@ class ClusterService(ServiceBase):
             cluster_config=self._cluster_config, admission=self._admission_controller,
             should_stop=stop_checker(state))
 
+    def _bag_writer(self, campaign_id, campaign_dir):
+        """Jobs on this cluster, a part of the runs each, in the campaign's own images
+        (``bag_jobs``)."""
+        from .bag_jobs import cluster_bag_writer  # noqa: PLC0415
+        return cluster_bag_writer(
+            campaign_id, str(campaign_dir), namespace=self.namespace,
+            kube_context=self.kube_context, cluster_config=self._cluster_config,
+            admission=self._admission_controller)
+
     def _admit_scheduling(self, request) -> None:
         """Admit a rank or a hold: see :meth:`_queues_campaigns`."""
         del request
@@ -1346,10 +1359,11 @@ class ClusterService(ServiceBase):
     def _job_run(cls, job) -> dict:
         """``config_name`` and ``run_id`` of the run a Job executes, as :class:`JobSummary` fields.
 
-        Read off the Job's ``RUN_OUTPUT_DIR``, which the backend stamps on every run's pod
-        (:func:`~.kubernetes_backend.run_of_output_dir`): the Job's *name* is a Kubernetes name
-        and carries no run. Empty -- both fields absent -- for a calibration probe, which executes
-        no run, and for a Job that carries no such variable.
+        Read off the Job's ``RUN_OUTPUT_DIR``, which the backend stamps on the pod of a Job of
+        one run (:func:`~.kubernetes_backend.run_of_output_dir`): the Job's *name* is a Kubernetes
+        name and carries no run. Empty -- both fields absent -- for a calibration probe, which
+        executes no run, and for a Job of several runs, which has no one run to name; the run
+        such a Job is on at the moment is :meth:`_job_live_run`'s answer.
         """
         from .kubernetes_backend import RUN_OUTPUT_DIR_ENV, run_of_output_dir
         if cls._job_kind(job) != JobKind.RUN:

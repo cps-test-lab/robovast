@@ -1455,7 +1455,15 @@ export interface paths {
          *     source resolves the directory before it reads the stream.
          */
         put: operations["upload_campaign_outputs_data_campaigns__campaign_id__outputs_put"];
-        post?: never;
+        /**
+         * Campaign Outputs Held
+         * @description What the campaign holds of the files a pod is about to deliver.
+         *
+         *     Asked before the ``PUT`` on the same path, so a pod sends only what the campaign
+         *     does not hold. The data plane reads each copy it answers for, so it runs on a
+         *     worker under the uploads' limiter: it is the same disk.
+         */
+        post: operations["campaign_outputs_held_data_campaigns__campaign_id__outputs_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1504,7 +1512,11 @@ export interface paths {
          * @description Take a tar into the staged slot *slot*, creating it.
          */
         put: operations["upload_staged_data_staged__slot__put"];
-        post?: never;
+        /**
+         * Staged Held
+         * @description What the staged slot holds of the files a pod is about to deliver into it.
+         */
+        post: operations["staged_held_data_staged__slot__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1522,7 +1534,10 @@ export interface paths {
         put?: never;
         /** Exec In Container */
         post: operations["exec_in_container_exec_post"];
-        /** Stop Exec Container */
+        /**
+         * Stop Exec Container
+         * @description Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.
+         */
         delete: operations["stop_exec_container_exec_delete"];
         options?: never;
         head?: never;
@@ -2169,6 +2184,8 @@ export interface components {
              * @default 0
              */
             n_units: number;
+            /** Stage */
+            stage: string | null;
         };
         /** Body_describe_world_workspaces__workspace_id__world_post */
         Body_describe_world_workspaces__workspace_id__world_post: {
@@ -2569,6 +2586,10 @@ export interface components {
              * @default
              */
             description: string;
+            /** Ended At Stage */
+            ended_at_stage: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Error
              * @default
@@ -2903,10 +2924,10 @@ export interface components {
         };
         /**
          * ExecContainerState
-         * @description State of the single exec container, as of one call.
+         * @description State of one exec container, as of one call.
          *
          *     Also embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can
-         *     attribute the shortfall to its own held container instead of guessing.
+         *     attribute the shortfall to held containers instead of guessing.
          */
         ExecContainerState: {
             /**
@@ -3066,6 +3087,38 @@ export interface components {
             target: string | null;
         };
         /**
+         * ExportBags
+         * @description Where writing the runs' whole bags has got to, in an export that writes any.
+         *
+         *     Only the runs whose recording gives a part their live bag left out are written; the
+         *     others ship as recorded and are not counted here.
+         */
+        ExportBags: {
+            /** Failed */
+            failed: {
+                [key: string]: string;
+            };
+            /** Incomplete */
+            incomplete: {
+                [key: string]: string;
+            };
+            /**
+             * Runs
+             * @default 0
+             */
+            runs: number;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Written
+             * @default 0
+             */
+            written: number;
+        };
+        /**
          * ExportRef
          * @description A started export: its id, and where its file will be once it is done.
          */
@@ -3092,7 +3145,7 @@ export interface components {
              * @default none
              * @enum {string}
              */
-            bags: "none" | "mcap" | "sqlite3";
+            bags: "none" | "live" | "mcap" | "sqlite3";
             /**
              * Format
              * @default parquet
@@ -3104,6 +3157,8 @@ export interface components {
              * @default true
              */
             records: boolean;
+            /** Runs */
+            runs?: string[] | null;
             /** Tables */
             tables?: string[] | null;
         };
@@ -3112,6 +3167,7 @@ export interface components {
          * @description Where one export has got to (poll like an image build's :class:`ImageBuildStatus`).
          */
         ExportStatus: {
+            bags: components["schemas"]["ExportBags"] | null;
             /**
              * Bytes
              * @default 0
@@ -3210,6 +3266,46 @@ export interface components {
             job_name: string;
             /** Level */
             level: string;
+        };
+        /**
+         * Held
+         * @description The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+         *     no longer than the sender's. A file not named is held by no answer, and is sent
+         *     whole.
+         */
+        Held: {
+            /** Files */
+            files: components["schemas"]["HeldCopy"][];
+        };
+        /**
+         * HeldCopy
+         * @description What the tree holds of one asked-about file: its copy's size and SHA-256.
+         */
+        HeldCopy: {
+            /** Path */
+            path: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldFile
+         * @description A file a sender is about to deliver: its path in the tree and its size.
+         */
+        HeldFile: {
+            /** Path */
+            path: string;
+            /** Size */
+            size: number;
+        };
+        /**
+         * HeldQuery
+         * @description What a sender asks before it delivers: which of these the tree already holds.
+         */
+        HeldQuery: {
+            /** Files */
+            files: components["schemas"]["HeldFile"][];
         };
         /**
          * ImageBuildError
@@ -3827,6 +3923,16 @@ export interface components {
              * @default 0
              */
             files: number;
+            /**
+             * Held Bytes
+             * @default 0
+             */
+            held_bytes: number;
+            /**
+             * Held Files
+             * @default 0
+             */
+            held_files: number;
             /** Refused */
             refused: string[];
             /** Resync */
@@ -3938,6 +4044,10 @@ export interface components {
          *     the background (``progress`` then counts its steps once the first is counted), ``ready``
          *     once every other field holds, and ``failed`` when the expansion raised, with ``error``
          *     saying why; the counts and ``configurations`` are empty in every state but ``ready``.
+         *     ``stage`` says what a ``composing`` preview waits on before it can compose: the build of
+         *     the image the campaign's simulator runs in, which the preview builds when it is not built
+         *     yet. ``search`` marks a search ``.vast``, whose configurations are one sample of what it
+         *     draws while it runs: their names are not ones a config filter can select.
          */
         PreviewResponse: {
             /** Aux Containers */
@@ -3958,12 +4068,29 @@ export interface components {
              * @default
              */
             error: string;
+            /**
+             * Jobs
+             * @default 0
+             */
+            jobs: number;
+            /** Pods */
+            pods: string[];
             progress: components["schemas"]["StepProgress"] | null;
             /**
              * Runs Per Config
              * @default 0
              */
             runs_per_config: number;
+            /**
+             * Search
+             * @default false
+             */
+            search: boolean;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
             /**
              * State
              * @default ready
@@ -4055,7 +4182,10 @@ export interface components {
             disk_node: string | null;
             /** Disk Unavailable */
             disk_unavailable: string | null;
-            exec_container: components["schemas"]["ExecContainerState"] | null;
+            /** Exec Containers */
+            exec_containers: {
+                [key: string]: components["schemas"]["ExecContainerState"];
+            };
             /**
              * Jobs Pending
              * @default 0
@@ -4391,18 +4521,19 @@ export interface components {
          *     cannot. Read from ``campaign.db`` through the record directory, so it is live during a run
          *     and still there for a finished campaign after a service restart.
          *
+         *     A search runs in one or more stages, each with its own objective, so the trajectory is per
+         *     stage: ``stages`` lists them in the file's order and each batch names its stage. A search
+         *     without stages has one, named ``search``.
+         *
          *     ``unavailable`` is set instead of returning an empty ``batches`` list, because an empty list
-         *     reads as "measured, and there was nothing": ``batch_mode`` (not a search), ``multi_objective``
-         *     (more than one objective, so there is no scalar column to trend — the values are in
-         *     ``objectives_json``), ``no_store`` (nothing readable).
+         *     reads as "measured, and there was nothing": ``batch_mode`` (not a search), ``no_store``
+         *     (nothing readable). A stage with several objectives says so on its own entry.
          */
         SearchHistory: {
             /** Batches */
             batches: components["schemas"]["BatchObjective"][];
-            /** Direction */
-            direction: string | null;
-            /** Objective Name */
-            objective_name: string | null;
+            /** Stages */
+            stages: components["schemas"]["StageObjective"][];
             /** Unavailable */
             unavailable: string | null;
         };
@@ -4644,6 +4775,47 @@ export interface components {
             url: string | null;
         };
         /**
+         * StageObjective
+         * @description One stage of a search, as its history shows it: what it searched, and how it ended.
+         *
+         *     ``outcome`` is ``not_run`` for a stage the campaign ended before, ``condition`` for the stage
+         *     whose answer or region found nothing to stand on (``stop_reason`` names the rule), else
+         *     ``running``, ``done``, ``stopped``, ``error`` or ``unproductive``. ``unavailable`` is
+         *     ``multi_objective`` for a stage with several objectives, whose batches have no scalar to
+         *     trend.
+         */
+        StageObjective: {
+            /** Answer */
+            answer: {
+                [key: string]: unknown;
+            } | null;
+            /** Direction */
+            direction: string | null;
+            /** Idx */
+            idx: number;
+            /** Name */
+            name: string;
+            /** Objective Name */
+            objective_name: string | null;
+            /**
+             * Outcome
+             * @default not_run
+             */
+            outcome: string;
+            /** Over */
+            over: string[];
+            /** Region */
+            region: {
+                [key: string]: unknown;
+            } | null;
+            /** Stop Kind */
+            stop_kind: string | null;
+            /** Stop Reason */
+            stop_reason: string | null;
+            /** Unavailable */
+            unavailable: string | null;
+        };
+        /**
          * StagedArchive
          * @description Where an uploaded campaign archive landed on the service host.
          *
@@ -4736,6 +4908,10 @@ export interface components {
             runs: components["schemas"]["RunProgress"];
             /** Search Since */
             search_since: number | null;
+            /** Search Stage */
+            search_stage: {
+                [key: string]: unknown;
+            } | null;
             /** Share Error */
             share_error: string | null;
             /** Stage */
@@ -5079,6 +5255,13 @@ export interface components {
              * @default 0
              */
             configs: number;
+            /**
+             * Jobs
+             * @default 0
+             */
+            jobs: number;
+            /** Pods */
+            pods: string[];
             /** Problems */
             problems: components["schemas"]["ValidationProblem"][];
             /**
@@ -7680,6 +7863,41 @@ export interface operations {
             };
         };
     };
+    campaign_outputs_held_data_campaigns__campaign_id__outputs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                campaign_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_campaign_points_data_campaigns__campaign_id__points_get: {
         parameters: {
             query: {
@@ -7791,6 +8009,41 @@ export interface operations {
             };
         };
     };
+    staged_held_data_staged__slot__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slot: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HeldQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Held"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     exec_in_container_exec_post: {
         parameters: {
             query?: never;
@@ -7826,7 +8079,11 @@ export interface operations {
     };
     stop_exec_container_exec_delete: {
         parameters: {
-            query?: never;
+            query?: {
+                workspace_id?: string;
+                campaign_id?: string;
+                image_family?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7840,6 +8097,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExecStopResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

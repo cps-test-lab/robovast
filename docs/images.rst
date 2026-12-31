@@ -34,9 +34,10 @@ The four images
      - The service (``vast serve``): the REST API and the web UI. ``python:3.12-slim``, with
        no ROS and no GL — deliberately, so the long-lived Deployment stays small.
    * - ``robovast-sidecar``
-     - An alpine helper carrying ``curl`` and GNU ``tar`` — the two halves of every
-       ``curl | tar`` fetch and ``tar | curl`` delivery a pod makes against the service's
-       data plane. It is the init container that lands a job's inputs, the ``uploader``
+     - An alpine helper carrying ``curl``, GNU ``tar`` and ``python3`` — what every
+       ``curl | tar`` fetch and every delivery a pod makes against the service's data plane
+       runs on (a delivery's sender is a standard-library Python script the pod receives as a
+       file with its inputs). It is the init container that lands a job's inputs, the ``uploader``
        that delivers its ``/out``, and the context fetch of an **experiment-image build**
        Job — which is why that Job carries
        the deployment's registry pull Secret: on a private registry a credential-less
@@ -105,8 +106,8 @@ one; vendor driver and message packages routinely are. Without this key the only
 be to bake such a package into a shared family image, which makes every unrelated campaign pay
 for it.
 
-``ros_packages`` closes that: each entry is a git repository, cloned at a pinned ref and
-colcon-built into the container's ``/ws`` overlay.
+``ros_packages`` closes that: each entry is a git repository, cloned at a pinned ref with the
+submodules that ref names, and colcon-built into the container's ``/ws`` overlay.
 
 .. code-block:: yaml
 

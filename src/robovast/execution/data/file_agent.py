@@ -17,20 +17,21 @@
 
 """The file agent of a cluster scenario pod: ships the growth of the run's files while it runs.
 
-A pod's ``/out`` reaches the campaign in one tar once the run is over (the uploader,
-``pod_upload``). This script makes the run's log files, line-format files (CSV, JSONL) and
-bags visible in the campaign directory **as they grow**: it watches ``/out`` with inotify,
-coalesces what changed for one second, and delivers the new bytes of each grown file to the
-data plane as a byte range -- a tar member carrying the pax header ``ROBOVAST.offset``,
-which the data plane appends when its copy of the file ends at that offset
-(``robovast.service.tar_io.extract_stream``).
+A pod's ``/out`` is complete in the campaign once the run is over and the uploader
+(``pod_upload``) has delivered what the campaign does not hold of it. This script makes the
+run's log files, line-format files (CSV, JSONL) and bags visible in the campaign directory
+**as they grow**: it watches ``/out`` with inotify, coalesces what changed for one second,
+and delivers the new bytes of each grown file to the data plane as a byte range -- a tar
+member carrying the pax header ``ROBOVAST.offset``, which the data plane appends when its
+copy of the file ends at that offset (``robovast.service.tar_io.extract_stream``).
 
 * **What it ships** (:func:`shipped_as`): line files -- ``*.log`` under a ``logs/``
   directory, ``*.csv`` and ``*.jsonl`` -- as complete lines; the bags' ``*.mcap`` under
   ``rosbag2/``, ``logs/rosout_bag/`` and ``roqsim_bag/`` as every new byte, since a
   write-through bag is readable up to its last complete record; and the small files that
   appear beside a bag (``metadata.yaml``, ``message_definitions.json``) whole, each time
-  they are written. Never a data-plane temp file.
+  they are written. Never a data-plane temp file. The data plane reads the same rule to
+  know which files grow, and extends only those in place (``tar_io.grows``).
 * **Complete lines only** for a line file: a delivery ends at the last ``\\n`` of what the
   file holds, so a reader of the campaign's copy never parses half a line. The final drain
   sends the rest.
@@ -38,7 +39,7 @@ which the data plane appends when its copy of the file ends at that offset
   repaired by sending the file whole (a member without the header replaces it).
 * **Restart-safe**: the delivered offsets persist in ``/ipc/file_agent.json``.
 * **Best effort**: a failed delivery is retried on the next cycle with a bounded backoff.
-  The uploader's run-end tar is what makes the campaign's copy complete.
+  The uploader's run-end delivery is what makes the campaign's copy complete.
 
 It ends when ``done.main`` and every ``done.<sidecar>`` named on its command line exist in
 ``/ipc`` -- or when ``done.main`` has existed for ``--grace`` seconds -- with a final drain,
@@ -123,6 +124,23 @@ WATCH_MASK = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO
 
 _EVENT = struct.Struct("iIII")
 
+#: The kernel's per-user inotify limits, by the errno that reports one used up. Every process
+#: of one user on a host shares them, the containers that run as that user included.
+_LIMITS = {errno.EMFILE: ("the host's fs.inotify.max_user_instances is used up, which every process "
+                          "of this user on the host shares, so raise it on the host; or this "
+                          "process's open-file limit is, so raise that (ulimit -n)"),
+           errno.ENOSPC: ("the host's fs.inotify.max_user_watches is used up; every process of "
+                          "this user on the host shares it, so raise it on the host")}
+
+
+def _inotify_error(call: str, err: int) -> OSError:
+    """The ``OSError`` of a failed inotify *call*, naming the host limit an *err* means."""
+    message = f"{call}: {os.strerror(err)}"
+    limit = _LIMITS.get(err)
+    if limit is not None:
+        message += f" -- {limit}"
+    return OSError(err, message)
+
 
 class Inotify:
     """A recursive inotify watch over one or more directory trees, via ``ctypes`` on libc.
@@ -142,8 +160,7 @@ class Inotify:
         self._libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
         fd = self._libc.inotify_init1(IN_CLOEXEC)
         if fd < 0:
-            err = ctypes.get_errno()
-            raise OSError(err, f"inotify_init1: {os.strerror(err)}")
+            raise _inotify_error("inotify_init1", ctypes.get_errno())
         self.fd = fd
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_w, False)
@@ -170,7 +187,7 @@ class Inotify:
             err = ctypes.get_errno()
             if err in (errno.ENOENT, errno.ENOTDIR):
                 return False  # gone before it could be watched
-            raise OSError(err, f"inotify_add_watch {path}: {os.strerror(err)}")
+            raise _inotify_error(f"inotify_add_watch {path}", err)
         self._dirs[wd] = path
         return True
 
@@ -573,7 +590,7 @@ def drain(agent: Agent) -> bool:
 def _end(agent: Agent, ipc_dir: str, why: str) -> int:
     log(f"{why}: final drain")
     if not drain(agent):
-        log("the final drain did not complete; the uploader's tar carries the rest")
+        log("the final drain did not complete; the uploader's delivery carries the rest")
     with open(os.path.join(ipc_dir, f"done.{AGENT_CONTAINER}"), "w", encoding="utf-8"):
         pass
     return 0

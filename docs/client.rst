@@ -63,7 +63,10 @@ Every group is named after what it acts on, so the group tells you what you are 
        launches in one step; ``--wait-and-download`` blocks and pulls the results down.
    * - ``vast campaign list|status``
      - What has run, and where one campaign has got to. The list marks a live campaign whose
-       queue priority or hold is not the default (``[prio -1]``, ``[paused]``). ``--json``
+       queue priority or hold is not the default (``[prio -1]``, ``[paused]``). A search in
+       stages shows the stage it is in (``stage 2/4 human``); one that ended before its last
+       stage says where (``finished at human`` in the list, ``ended at stage 2/4 human
+       (region): ...`` in the status). ``--json``
        prints one JSON object with the fields the MCP ``list_campaigns`` and
        ``get_campaign_status`` tools return (stall verdict, health findings and ``next_step``
        included), with the ``Target:`` line on stderr so stdout parses.
@@ -249,6 +252,25 @@ the scenario in the image that would run it (the only check that sees an ``impor
 osc.<library>`` that image lacks). So a service that cannot start one is reported as ``unchecked``
 rather than counted as a pass; ``--no-world-check`` / ``--no-scenario-check`` ask for the
 narrower verdict on the file alone.
+
+A campaign whose simulator container adds packages has its simulator asked in the image the
+campaign builds, since a world its own package ships exists only there. When that image is
+not built yet, ``preview`` builds it -- the same build ``run`` starts, which ``run`` then finds
+and reuses -- and answers once it is built; a failed build fails it, naming the build (``vast
+image log <build>``). ``vast workspace preview`` prints, on stderr, that the image is being
+built while it waits, as the web UI's launch bar shows it. It first runs the checks
+``validate`` runs before it composes, which need no image: a file with a problem of its own --
+a missing scenario file, a schema error, an unknown variation -- fails the preview at once with
+that problem, worded as ``validate`` words it, and starts no build. For a search ``.vast`` it
+previews one sample and says that ``--filter`` does not apply to it.
+``validate`` does not wait: once the checks that need no image pass, it starts the build, or
+joins the one running, and reports the simulator's checks as ``unchecked``, naming the build and
+``vast image log <build>``, or why the build cannot start; validating again once it is built
+answers them. A preview that failed is shown once, and the next one
+composes again. The local ``vast configuration`` commands (``list``, ``info``,
+``generate``, ``validate``, ``variation-points``) compose without a service, so for such a
+campaign they refuse, naming ``vast workspace preview`` as the command that builds the image
+and asks there.
 
 Omit the path when the workspace holds exactly one ``.vast`` and the service will resolve
 it, naming the candidates if there are several. ``--push DIR`` does the push and the launch

@@ -15,8 +15,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
-#: Released together, so one version covers them. ``robovast-sim-roqsim`` is here although
-#: it depends on nothing of ours: ``robovast`` names it as an extra at *exactly* the version
+#: Released together, so one version covers them. ``robovast-sim-roqsim`` would be here even
+#: depending on nothing of ours: ``robovast`` names it as an extra at *exactly* the version
 #: being released (the publish workflow pins every path dependency that way), so a number of
 #: its own would be one the extra could never resolve.
 IN_STEP = (

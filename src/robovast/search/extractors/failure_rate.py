@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 class FailureRate(Extractor):
-    def extract(self, config_dir: Path) -> ExtractResult:
+    def extract(self, config_dir: Path, rows) -> ExtractResult:  # noqa: ARG002 - test.xml
         completed = completed_run_dirs(config_dir)
         if not completed:
             # Not 0.0. This cell produced no result at all, and 0.0 here reads as "nothing

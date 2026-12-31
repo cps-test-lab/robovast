@@ -54,6 +54,7 @@ from robovast.common.config import match_var_marker
 from robovast.common.config_generation import (_collect_analysis_input_files,
                                               _plugin_run_files,
                                               generate_scenario_variations)
+from robovast.execution.jobs import declared_runs_per_job
 
 from .types import ParamSet
 
@@ -346,8 +347,13 @@ def preview_search_sample(vast_file: str, sample_size: int = 0, *,
     cells those were -- they differ whenever a draw repeats, which a discrete space does
     routinely. ``infeasible`` lists ``{name, params}`` per distinct param set that could
     not be composed, and ``configs`` are the composed config dicts.
+
+    A search in stages is previewed by its first stage, the one a launch runs first: its
+    strategy draws over its own dimensions, and each draw stands at the initial values of the
+    rest, as the campaign's first batch will. ``stage`` names it.
     """
     from robovast.common.config import validate_config
+    from robovast.search.stages import carried, initial_point, stages_of
     from robovast.search.strategy import build_strategy
 
     vast_file = os.path.abspath(vast_file)
@@ -358,20 +364,24 @@ def preview_search_sample(vast_file: str, sample_size: int = 0, *,
     # The campaign's own batch size is the representative sample — it is what one
     # real ask/tell round draws — capped, because composing runs the variation
     # plugins for real and a preview should stay cheap.
-    n = sample_size or min(search_cfg.per_batch, _PREVIEW_SAMPLE_CAP)
+    first = stages_of(search_cfg)[0]
+    n = sample_size or min(first.config.per_batch, _PREVIEW_SAMPLE_CAP)
     # Collapsed exactly as a real batch is, so the preview reports what the campaign would
     # compose rather than failing on a repeat the campaign itself would have absorbed. Both
     # counts are reported: on a discrete space they differ by a lot, and a preview that
     # showed only the survivors would look like a strategy proposing fewer sets than the
     # campaign asked for.
-    drawn = build_strategy(search_cfg, os.path.dirname(vast_file)).ask(n)
-    param_sets = distinct_draws(drawn, "This preview")
+    drawn = build_strategy(first.config, os.path.dirname(vast_file)).ask(n)
+    point = carried(initial_point(search_cfg), first)
+    param_sets = [ParamSet(values={**point, **ps.values}, n_reps=ps.n_reps)
+                  for ps in distinct_draws(drawn, "This preview")]
 
     with tempfile.TemporaryDirectory(prefix="robovast_preview_") as artifacts:
         campaign_data, name_by_id = Compose(vast_file).compose(
             param_sets, artifacts, container_queries=container_queries)
 
     return {
+        "stage": first.name,
         "sampled": len(drawn),
         "distinct": len(param_sets),
         "composed": len(name_by_id),
@@ -379,6 +389,10 @@ def preview_search_sample(vast_file: str, sample_size: int = 0, *,
                        for ps in param_sets if ps.id not in name_by_id],
         "configs": campaign_data.get("configs", []),
         "runs_per_config": campaign_data.get("execution", {}).get("runs", 1),
+        "runs_per_job": declared_runs_per_job(campaign_data.get("execution", {})),
+        # The plan a preview reports is computed from the composed configurations and the
+        # execution block they were composed under, as the backend computes it.
+        "execution": campaign_data.get("execution", {}),
         # Carried so the search arm of the pre-flight report can say which derived inputs
         # went unproduced, exactly as the batch arm reads it off the composition. Without
         # it a fix to one arm silently misses the other.

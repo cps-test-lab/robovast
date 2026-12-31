@@ -13,6 +13,7 @@ import {
   campaignStatus,
   firstRunSelection,
   objectiveDirection,
+  resolveLoadedSelection,
   resolveSelection,
   runNodeId,
   selectionNodeId,
@@ -310,6 +311,15 @@ describe('resolveSelection', () => {
       .toEqual(CAMPAIGN_SEL)
   })
 
+  it('takes the address as given while the rows are still on their way', () => {
+    const run = { level: 'run', configName: 'nav_fast', runId: 0 } as const
+    expect(resolveLoadedSelection(undefined, true, run)).toEqual({ sel: run, batch: null })
+    expect(resolveLoadedSelection(undefined, true, { level: 'batch', batch: 2 }).batch).toBe(2)
+    // Once they are in, it is resolveSelection: here, and in which round; or not here at all.
+    expect(resolveLoadedSelection(ROWS, true, run)).toEqual(resolveSelection(ROWS, true, run))
+    expect(resolveLoadedSelection([], true, run).sel).toEqual(CAMPAIGN_SEL)
+  })
+
   it('does not resolve a run that was never composed', () => {
     const rows = [row('nope', null, 'composition_failed', { batch: 0 })]
     expect(resolveSelection(rows, true, { level: 'run', configName: 'nope', runId: 0 }).sel)
@@ -358,5 +368,33 @@ describe('the `running` status', () => {
     expect(c({ phase: 'running' })).toBe('running')
     expect(c({ phase: 'finished', postprocessed: true, num_passed: 1, num_failed: 0 }))
       .not.toBe('running')
+  })
+})
+
+// A search in stages proposes each round from one stage: the round is named by it, and its best
+// is taken in that stage's direction, which need not be the campaign's.
+describe('buildCampaignChildren, a search in stages', () => {
+  const staged = [
+    { ...row('ca', 0, 'passed', { batch: 0, objective: -1 }), stage: 'obstacle',
+      stage_direction: 'minimize' },
+    { ...row('cb', 0, 'passed', { batch: 0, objective: 2 }), stage: 'obstacle',
+      stage_direction: 'minimize' },
+    { ...row('cc', 0, 'passed', { batch: 1, objective: 3 }), stage: 'speed',
+      stage_direction: 'maximize' },
+    { ...row('cd', 0, 'passed', { batch: 1, objective: 5 }), stage: 'speed',
+      stage_direction: 'maximize' },
+  ]
+
+  it("labels each round with its stage and takes its best in the stage's direction", () => {
+    const [b0, b1] = buildCampaignChildren(CID, staged, { grouped: true, direction: 'minimize' })
+    expect(b0.label).toBe('obstacle · batch 0  best -1')
+    expect(b1.label).toBe('speed · batch 1  best 5')
+  })
+
+  it('keeps the plain label for the one stage of a search without stages', () => {
+    const [b0] = buildCampaignChildren(
+      CID, [{ ...row('ca', 0, 'passed', { batch: 0, objective: 0.5 }), stage: 'search' }],
+      { grouped: true })
+    expect(b0.label).toBe('batch 0  best 0.5')
   })
 })

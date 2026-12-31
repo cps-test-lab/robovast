@@ -591,3 +591,36 @@ def test_a_workspace_seeded_from_such_a_campaign_is_launchable(svc, tmp_path):
     seeded = svc.store.registry.project_dir(workspace_id) / "pilot.vast"
     assert "node_labels" not in seeded.read_text()
     load_config(str(seeded))
+
+
+_NEVER_RUN_COMMAND_VAST = _POOL_KEYS_VAST.replace(
+    "    scenario: {image: 'base:1'}  # the image the pilot ran\n"
+    "  kubernetes:\n    jobs:\n      node_labels: {pool: bench}\n",
+    "    scenario:\n      image: 'base:1'  # the image the pilot ran\n"
+    "      command: [python3, -m, runner]\n")
+
+
+def test_a_campaign_carrying_a_never_run_command_is_retriggered_without_it(svc, tmp_path):
+    """The scenario container ran scenario-execution whatever its command said; the staged
+    copy is launched strictly, which refuses the command by name, so it goes."""
+    from robovast.common.common import load_config
+
+    _archived_with_pool_keys(tmp_path, _NEVER_RUN_COMMAND_VAST)
+    plan = _prepare(svc, "pilot-2026-08-08-120000")
+    staged = (plan.staging_dir / "pilot.vast").read_text()
+    assert "command" not in staged and "# the image the pilot ran" in staged
+    load_config(plan.config_path)                      # strict: the launch path
+    archived = tmp_path / "results" / "pilot-2026-08-08-120000" / "_config" / "pilot.vast"
+    assert "command" in archived.read_text()
+
+
+def test_a_workspace_seeded_from_a_campaign_with_a_never_run_command_is_launchable(
+        svc, tmp_path):
+    from robovast.common.common import load_config
+
+    _archived_with_pool_keys(tmp_path, _NEVER_RUN_COMMAND_VAST)
+    workspace_id = svc.store.registry.create("seeded")["workspace_id"]
+    svc._seed_from_campaign(workspace_id, "pilot-2026-08-08-120000")   # noqa: SLF001
+    seeded = svc.store.registry.project_dir(workspace_id) / "pilot.vast"
+    assert "command" not in seeded.read_text()
+    load_config(str(seeded))

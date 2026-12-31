@@ -181,33 +181,34 @@ def get_campaign_status(campaign_id: str) -> dict:
     """Is it progressing, is it wedged, and are there results? One read, no waiting.
 
     To *wait*, background ``vast campaign wait <campaign_id>``: it exits when the campaign is
-    genuinely over. This is a single look at one you are not waiting on.
+    genuinely over.
 
     Three fields decide what to do next, and ``status`` is none of them.
 
-    ``stalled`` — a campaign holds ``running`` for its whole life whether or not anything is
-    happening. ``true``: nothing completed for longer than one run may take
-    (``progress_age_s`` vs ``progress_deadline_s``); ``stall_reason`` names the next call.
-    ``false``: inside the declared budget. ``null``: **no verdict is possible** — not
-    "healthy"; ``stall_verdict`` says why (no declared timeout, a phase that executes no
-    runs, or a batch queued for capacity). Judge ``progress_age_s`` yourself.
+    ``stalled`` — ``running`` holds whether or not anything happens. ``true``: nothing
+    completed for longer than one run may take (``progress_age_s`` vs
+    ``progress_deadline_s``); ``stall_reason`` names the next call. ``false``: inside the
+    declared budget. ``null``: **no verdict is possible**, not "healthy"; ``stall_verdict``
+    says why. Judge ``progress_age_s`` yourself.
 
     ``health_findings`` — ``error``-level reports a running job's own **simulator** made about
-    itself; what ends a ``vast campaign wait`` early, and it needs no declared timeout.
-    ``get_job_state`` is the fuller read.
+    itself; they end a ``vast campaign wait`` early. ``get_job_state`` is the fuller read.
 
-    ``postprocessed`` — ``finished`` does not imply the campaign-end pass ran: one whose
-    postprocessing failed still finishes, with ``postprocessing_error``; its tables still
-    build on first use, and ``run_postprocessing`` reruns the pass without re-running anything.
+    ``postprocessed`` — ``finished`` does not imply the campaign-end pass ran; a failed one
+    leaves ``postprocessing_error``, and ``run_postprocessing`` reruns it alone.
 
-    **On a search**, ``objective_history`` (one row per batch, the most recent 20:
-    ``min``/``max``/``mean`` and ``best_so_far``) and ``batches_since_improvement`` say whether
-    it is still improving, which ``best_objective`` alone cannot. Read the spread: a flat best
-    with a wide range is still exploring; a range collapsed onto the best is re-sampling one
-    region and further batches buy little. Live during the run. Weigh it against ``budget``: a
-    ``no_improvement`` or ``target_objective`` criterion may be about to stop it, and
-    pre-empting a declared criterion kills a search one batch before it converges; one that
-    declares neither is one only you can stop.
+    **On a search**, ``objective_history`` (per batch, the last 20: ``min``/``max``/``mean``,
+    ``best_so_far``) and ``batches_since_improvement`` say whether it still improves. A flat
+    best with a wide range is still exploring; a range collapsed onto the best is re-sampling
+    one region. Weigh it against ``budget``: pre-empting a ``no_improvement`` or
+    ``target_objective`` criterion kills a search one batch before it converges.
+
+    **In stages**, ``search_stage`` (``{idx, name, of}``) is the current stage, whose
+    ``budget``, ``best_objective`` and history rows (each naming its ``stage``) these are;
+    ``search_stages`` lists each stage's ``outcome`` (``not_run`` if never reached) and the
+    cell its answer selected. One that ended early carries ``ended_at_stage``, ``stage_rule``
+    and ``stages_not_run``, and ``stop.reason`` says why: its result is that stage's, not
+    the line's.
 
     Args:
         campaign_id: The id from ``start_campaign``.
@@ -216,32 +217,23 @@ def get_campaign_status(campaign_id: str) -> dict:
         ``{campaign_id, backend, status, mode, stage, progress, phase_age_s,
         progress_age_s, stalled, postprocessed, batch_runs_done, batch_runs_total,
         batch_runs_failed, batch_runs_no_result, batch_outcomes_counted}``, plus, on a
-        search,
-        ``objective_name``/``objective_direction``/``batches_since_improvement``/
-        ``objective_history`` (and ``objective_history_omitted`` when older batches were
-        dropped, or ``objective_history_unavailable: "multi_objective"`` when the search
-        declares more than one objective and so has no single value to trend), plus
-        ``progress_deadline_s`` +
-        ``nodes_skipped`` (``{node: why}``, present only when this campaign has left a machine
-        out -- its probe never ran, so nothing may be placed there; the campaign is smaller and
-        slower than its plan, and ``_execution/execution.yaml`` records the same fact for a
-        reader who arrives after it ends), plus
-        ``stall_reason`` or ``stall_verdict``, ``health_findings``, ``next_step``, and the
-        search fields (``best_objective``, ``budget``, ``batches_done``, ``stop``) when each
-        applies; or ``{error}``.
+        search, ``search_stage``/``search_stages``/``objective_name``/
+        ``objective_direction``/``batches_since_improvement``/``objective_history`` (and
+        ``objective_history_omitted``, or ``objective_history_unavailable:
+        "multi_objective"`` when the stage has several objectives), plus
+        ``progress_deadline_s``, ``nodes_skipped`` (``{node: why}``, only when a machine was
+        left out: the campaign is smaller and slower than its plan), ``stall_reason`` or
+        ``stall_verdict``, ``health_findings``, ``next_step``, and ``best_objective``,
+        ``budget``, ``batches_done``, ``stop`` where they apply; or ``{error}``.
 
         Run counts are batch-scoped; ``progress`` is overall (``null`` when a search's
-        completion cannot honestly be known). ``phase_age_s`` is the only signal for a
-        phase with no run counter — ``initializing``, ``building``.
+        completion cannot be known). ``phase_age_s`` is the only signal for a phase with no
+        run counter — ``initializing``, ``building``.
 
-        **Read ``batch_outcomes_counted`` before ``batch_runs_failed``.** The failure
-        counts are written once, when the current batch's per-run verdicts are tallied, so
-        until then they read 0 — and 0 is also what a batch that lost nothing reads. While
-        it is ``false``, ``batch_runs_failed: 0`` means "not counted yet" and is not
-        evidence of a healthy sweep; a poll mid-batch has read exactly that and concluded
-        the opposite. Whatever it says, a run's own JUnit verdict
-        (``run_view.status``/``passed``) remains the authority on that run; this aggregate
-        is a convenience, and this flag says when it is one worth having.
+        **Read ``batch_outcomes_counted`` before ``batch_runs_failed``**: until the batch's
+        per-run verdicts are tallied the failure counts read 0, which is not evidence of a
+        healthy sweep. A run's own JUnit verdict (``run_view.status``/``passed``) remains the
+        authority on that run.
     """
     client = service_access.require_service()
     return status_report(client, campaign_id)
@@ -405,7 +397,8 @@ def list_campaign_jobs(campaign_id: str) -> dict:
         ``{jobs, counts}`` where each job is ``{job_name, kind, config_name, run_id, status,
         display_name, detail, node, started_at, usage}`` and counts tallies
         ``running/pending/waiting/completed/failed/killed/blocked/total`` over the campaign's
-        own runs, plus ``calibration`` beside them. Or ``{error}``.
+        own jobs -- one per run unless ``execution.runs_per_job`` packs several -- plus
+        ``calibration`` beside them. Or ``{error}``.
 
         ``kind`` is ``run`` for one of the campaign's trials, or ``calibration`` for a
         node-sizing probe (a cluster job that measures a machine before work is placed on
@@ -414,7 +407,8 @@ def list_campaign_jobs(campaign_id: str) -> dict:
 
         ``config_name`` and ``run_id`` are the run a job executes, keyed as the campaign's
         tables key it -- the job's ``job_name`` is a Kubernetes name and says nothing about
-        its run. Absent on a probe and on a job still ``waiting`` for capacity.
+        its run. Absent on a probe, on a job still ``waiting`` for capacity, and on a job
+        holding several runs, which names no one run.
 
         ``node`` is the machine the job's pod was placed on -- absent on a job the scheduler
         has not placed yet. Reading it across a listing says whether a
@@ -895,11 +889,11 @@ def exec_in_container(command: str = "", workspace_id: str = "", config_path: st
     implicitly, so ``build_experiment_image`` first. ``campaign_id`` runs the image that
     campaign recorded: "what did that run actually see?". ``container.image`` names what ran.
 
-    **At most one container exists at a time**, so ``reused: false`` means a fresh one and
-    whatever the previous ran is gone; ``stop_container`` ends it. A started scenario logs
-    to ``log_path`` *inside* the container, not ``stdout`` — read it with a follow-up
-    ``command="tail -200 <log_path>"``. Reuse keys on the image ref, so ``fresh`` is how you
-    ask whether a re-pushed floating tag's bytes landed.
+    ``keep_alive`` holds **one container per source**, reached only by calls naming it;
+    ``reused: false`` means a fresh one. ``stop_container`` with the source ends it. A
+    started scenario logs to ``log_path`` *inside* the container — ``tail`` it in a follow-up.
+    Reuse keys on the image ref, so ``fresh`` is how you ask whether a re-pushed floating
+    tag's bytes landed.
 
     Args:
         command: Shell command; pipes and ``&&`` work. Empty needs ``config_name``.
@@ -940,21 +934,26 @@ def exec_in_container(command: str = "", workspace_id: str = "", config_path: st
     if not out.get("log_path"):
         out.pop("log_path", None)
     # A held container is a real resource — it can hold a stack's worth of memory and shows
-    # up in get_resource_usage as `exec_container` — and nothing else reaps it while the
+    # up in get_resource_usage under `exec_containers` — and nothing else reaps it while the
     # caller thinks it is done. That is worth one line; a plain call gets no hint.
     if (out.get("container") or {}).get("kept"):
-        out["next_step"] = "stop_container() when done with this container"
+        source = (f"workspace_id={workspace_id!r}" if workspace_id
+                  else f"campaign_id={campaign_id!r}")
+        out["next_step"] = f"stop_container({source}) when done with this container"
     return out
 
 
-@lacks("exec_in_container holds one container at a time, so there is nothing to name")
-def stop_container() -> dict:
-    """Stop the held ``exec_in_container`` container. Frees the memory it holds.
-
-    Nothing held reports ``stopped: false``, which is an empty result rather than an error.
-    """
+def stop_container(workspace_id: str = "", campaign_id: str = "") -> dict:
+    """Stop the container ``exec_in_container`` holds for one source, named as that call
+    named it. Others' are left alone; nothing held is ``stopped: false``, not an error."""
     client = service_access.require_service()
-    return client.stop_exec_container().model_dump()
+    named = [name for name, value in (("workspace_id", workspace_id),
+                                      ("campaign_id", campaign_id)) if value]
+    if len(named) != 1:
+        raise ValueError("name the source the container is held for: exactly one of "
+                         f"workspace_id or campaign_id, not {len(named)}")
+    return client.stop_exec_container(workspace_id=workspace_id,
+                                      campaign_id=campaign_id).model_dump()
 
 
 # -- Plugin class ------------------------------------------------------------
