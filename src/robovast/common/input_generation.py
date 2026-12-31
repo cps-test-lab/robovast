@@ -402,6 +402,7 @@ def run_input_generators(vast_dir, entries, progress_update_callback=None,
         claimed[out] = index
 
         generator_cls = resolve_input_generator(name, vast_dir, plugins)
+        generator_cls.check_parameters(params)
         if not container_queries and generator_cls.get_required_container(params) is not None:
             # Recorded rather than dropped: what it would have written is missing from this
             # composition, and a caller that cannot see which entry went unrun would report
@@ -442,7 +443,6 @@ def _run_one(name, generator_cls, params, out, out_dir, vast_dir, field, progres
     from robovast.common.config_generation import (  # pylint: disable=import-outside-toplevel
         aux_image_digest, aux_images_fixed)
 
-    generator_cls.check_parameters(params)
     spec = generator_cls.get_required_container(params)
     container_runner = None
     image_digest = None
@@ -730,8 +730,16 @@ def _mount_targets(inputs, mount_at) -> dict:
     """``mount_at`` as ``{index of the declared input: target path}``.
 
     An entry naming no declared input is a typo that would otherwise leave the tree
-    unmounted and fail inside the tool, so it is refused here, by name.
+    unmounted and fail inside the tool, so it is refused here, by name. So is either
+    parameter of another shape.
     """
+    if not isinstance(inputs, (list, tuple, type(None))):
+        raise CampaignConfigError(
+            f"shell generator 'inputs' must be a list of paths, got {inputs!r}.")
+    if not isinstance(mount_at, (dict, type(None))):
+        raise CampaignConfigError(
+            f"shell generator 'mount_at' must map a declared input to its path in the "
+            f"container, got {mount_at!r}.")
     declared_inputs = list(inputs or [])
     targets = {}
     for declared, target in (mount_at or {}).items():
