@@ -207,11 +207,14 @@ RTF_COLUMNS = frozenset({"wall_ts", "sim_ts"})
 
 def run_rtf_sql() -> str:
     """``run_rtf_view`` over ``clock_map``: one row per window of :data:`RTF_WINDOW_S`
-    simulated seconds that holds two samples or more.
+    simulated seconds the map covers.
 
-    The factor is ``sim_span_s / wall_span_s`` between the window's own first and last sample
-    in wall order. A window with fewer than two samples, or no wall time between them, has no
-    row rather than a factor nobody measured.
+    ``clock_map`` keeps a sample only where a straight line between its neighbours would
+    mispredict, so a steady stretch has none for many windows. Each window is therefore
+    given its share of every segment between two samples: the simulated time that falls in
+    it, and the wall time that took at the segment's own rate. A segment that advances no
+    simulated time is a pause, whole in the window it stands in; one where simulated time
+    goes back is a restarted clock and counts for none.
     """
     return f"""
         WITH sample AS (
@@ -219,20 +222,39 @@ def run_rtf_sql() -> str:
                    CAST(wall_ts AS DOUBLE) AS wall, CAST(sim_ts AS DOUBLE) AS sim
             FROM clock_map
             WHERE wall_ts IS NOT NULL AND sim_ts IS NOT NULL),
-        per_window AS (
-            SELECT campaign_id, config_name, run_id,
-                   CAST(FLOOR(sim / {RTF_WINDOW_S}) AS BIGINT) AS idx,
-                   COUNT(*) AS samples,
-                   MAX(wall) - MIN(wall) AS wall_span_s,
-                   ARG_MAX(sim, wall) - ARG_MIN(sim, wall) AS sim_span_s
+        segment AS (
+            SELECT campaign_id, config_name, run_id, sim AS sim_from,
+                   LEAD(sim) OVER run_order AS sim_to,
+                   LEAD(wall) OVER run_order - wall AS wall_s
             FROM sample
+            WINDOW run_order AS (
+                PARTITION BY campaign_id, config_name, run_id ORDER BY wall, sim)),
+        part AS (
+            SELECT campaign_id, config_name, run_id, sim_from, sim_to, wall_s,
+                   UNNEST(RANGE(CAST(FLOOR(sim_from / {RTF_WINDOW_S}) AS BIGINT),
+                                CAST(GREATEST(CEIL(sim_to / {RTF_WINDOW_S}),
+                                              FLOOR(sim_from / {RTF_WINDOW_S}) + 1) AS BIGINT)
+                                )) AS idx
+            FROM segment
+            WHERE wall_s > 0 AND sim_to >= sim_from),
+        share AS (
+            SELECT campaign_id, config_name, run_id, idx, wall_s, sim_to - sim_from AS sim_s,
+                   LEAST(sim_to, (idx + 1) * {RTF_WINDOW_S})
+                       - GREATEST(sim_from, idx * {RTF_WINDOW_S}) AS sim_in
+            FROM part),
+        per_window AS (
+            SELECT campaign_id, config_name, run_id, idx,
+                   SUM(CASE WHEN sim_s > 0 THEN wall_s * sim_in / sim_s ELSE wall_s END)
+                       AS wall_span_s,
+                   SUM(sim_in) AS sim_span_s
+            FROM share
             GROUP BY campaign_id, config_name, run_id, idx)
         SELECT campaign_id, config_name, run_id,
                CAST(idx * {RTF_WINDOW_S} AS DOUBLE) AS sim_start,
                CAST((idx + 1) * {RTF_WINDOW_S} AS DOUBLE) AS sim_end,
                wall_span_s, sim_span_s, sim_span_s / wall_span_s AS realtime_factor
         FROM per_window
-        WHERE samples >= 2 AND wall_span_s > 0
+        WHERE wall_span_s > 0
     """
 
 

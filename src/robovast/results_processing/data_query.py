@@ -503,8 +503,8 @@ _TABLE_DESCRIPTIONS = {
     ("main", "run_rtf_view"): (
         "The realtime factor per simulated second, from each run's clock_map: config_name, "
         "run_id, sim_start, sim_end, wall_span_s, sim_span_s, realtime_factor. One row per "
-        "second of sim time holding two clock samples or more, measured between that "
-        "window's own first and last sample. run_clock gives one factor for the whole run; "
+        "second of sim time the map covers, interpolated between its decimated samples. "
+        "run_clock gives one factor for the whole run; "
         "this finds the stretch that ran slow: SELECT config_name, run_id, MIN(realtime_factor) "
         "FROM run_rtf_view GROUP BY 1, 2. Join on (config_name, run_id)."),
     ("main", "_recording"): (
