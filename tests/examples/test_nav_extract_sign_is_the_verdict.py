@@ -85,7 +85,7 @@ def test_with_room_to_spare_the_sign_is_the_verdict(tmp_path, passed, to_goal, d
     assert (robustness < 0) == (not passed)
 
 
-def test_a_passed_run_closer_than_the_contact_threshold_is_negative_and_no_failure_mode(tmp_path):
+def test_a_passed_run_closer_than_the_contact_threshold_is_negative_yet_no_failure(tmp_path):
     """It arrived, and counts as unsafe: the clearance is measured, not bounded by the verdict,
     so near misses stay ordered."""
     near, mode = _score(tmp_path, "near", clearance=0.02, duration=30.0, to_goal=0.1,
