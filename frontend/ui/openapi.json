@@ -121,6 +121,17 @@
             "default": 0,
             "title": "N Units",
             "type": "integer"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
           }
         },
         "required": [
@@ -131,7 +142,8 @@
           "mean",
           "min",
           "n_scored",
-          "n_units"
+          "n_units",
+          "stage"
         ],
         "title": "BatchObjective",
         "type": "object"
@@ -742,6 +754,18 @@
             "title": "Description",
             "type": "string"
           },
+          "ended_at_stage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At Stage"
+          },
           "error": {
             "default": "",
             "title": "Error",
@@ -855,6 +879,7 @@
           "campaign_id",
           "created_by",
           "description",
+          "ended_at_stage",
           "error",
           "finished_at",
           "mode",
@@ -1293,7 +1318,7 @@
         "type": "object"
       },
       "ExecContainerState": {
-        "description": "State of the single exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to its own held container instead of guessing.",
+        "description": "State of one exec container, as of one call.\n\nAlso embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can\nattribute the shortfall to held containers instead of guessing.",
         "properties": {
           "config": {
             "default": "",
@@ -1495,6 +1520,49 @@
         "title": "ExecStopResult",
         "type": "object"
       },
+      "ExportBags": {
+        "description": "Where writing the runs' whole bags has got to, in an export that writes any.\n\nOnly the runs whose recording gives a part their live bag left out are written; the\nothers ship as recorded and are not counted here.",
+        "properties": {
+          "failed": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Failed",
+            "type": "object"
+          },
+          "incomplete": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Incomplete",
+            "type": "object"
+          },
+          "runs": {
+            "default": 0,
+            "title": "Runs",
+            "type": "integer"
+          },
+          "stage": {
+            "default": "",
+            "title": "Stage",
+            "type": "string"
+          },
+          "written": {
+            "default": 0,
+            "title": "Written",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "failed",
+          "incomplete",
+          "runs",
+          "stage",
+          "written"
+        ],
+        "title": "ExportBags",
+        "type": "object"
+      },
       "ExportRef": {
         "description": "A started export: its id, and where its file will be once it is done.",
         "properties": {
@@ -1521,6 +1589,7 @@
             "default": "none",
             "enum": [
               "none",
+              "live",
               "mcap",
               "sqlite3"
             ],
@@ -1540,6 +1609,20 @@
             "default": true,
             "title": "Records",
             "type": "boolean"
+          },
+          "runs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runs"
           },
           "tables": {
             "anyOf": [
@@ -1562,6 +1645,16 @@
       "ExportStatus": {
         "description": "Where one export has got to (poll like an image build's :class:`ImageBuildStatus`).",
         "properties": {
+          "bags": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExportBags"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "bytes": {
             "default": 0,
             "title": "Bytes",
@@ -1612,6 +1705,7 @@
           }
         },
         "required": [
+          "bags",
           "bytes",
           "done",
           "error",
@@ -1720,6 +1814,84 @@
           "level"
         ],
         "title": "HealthFinding",
+        "type": "object"
+      },
+      "Held": {
+        "description": "The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file\nno longer than the sender's. A file not named is held by no answer, and is sent\nwhole.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldCopy"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "Held",
+        "type": "object"
+      },
+      "HeldCopy": {
+        "description": "What the tree holds of one asked-about file: its copy's size and SHA-256.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "size"
+        ],
+        "title": "HeldCopy",
+        "type": "object"
+      },
+      "HeldFile": {
+        "description": "A file a sender is about to deliver: its path in the tree and its size.",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0.0,
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size"
+        ],
+        "title": "HeldFile",
+        "type": "object"
+      },
+      "HeldQuery": {
+        "description": "What a sender asks before it delivers: which of these the tree already holds.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/HeldFile"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "HeldQuery",
         "type": "object"
       },
       "ImageBuildError": {
@@ -2691,6 +2863,16 @@
             "title": "Files",
             "type": "integer"
           },
+          "held_bytes": {
+            "default": 0,
+            "title": "Held Bytes",
+            "type": "integer"
+          },
+          "held_files": {
+            "default": 0,
+            "title": "Held Files",
+            "type": "integer"
+          },
           "refused": {
             "items": {
               "type": "string"
@@ -2709,6 +2891,8 @@
         "required": [
           "bytes",
           "files",
+          "held_bytes",
+          "held_files",
           "refused",
           "resync"
         ],
@@ -2854,7 +3038,7 @@
         "type": "object"
       },
       "PreviewResponse": {
-        "description": "Result of :meth:`RobovastInterface.preview_configurations`.\n\n``state`` is ``ready`` for a preview that waited for the expansion (the default). A\npreview asked for with ``wait=False`` answers ``composing`` while the expansion runs in\nthe background (``progress`` then counts its steps once the first is counted), ``ready``\nonce every other field holds, and ``failed`` when the expansion raised, with ``error``\nsaying why; the counts and ``configurations`` are empty in every state but ``ready``.",
+        "description": "Result of :meth:`RobovastInterface.preview_configurations`.\n\n``state`` is ``ready`` for a preview that waited for the expansion (the default). A\npreview asked for with ``wait=False`` answers ``composing`` while the expansion runs in\nthe background (``progress`` then counts its steps once the first is counted), ``ready``\nonce every other field holds, and ``failed`` when the expansion raised, with ``error``\nsaying why; the counts and ``configurations`` are empty in every state but ``ready``.\n``stage`` says what a ``composing`` preview waits on before it can compose: the build of\nthe image the campaign's simulator runs in, which the preview builds when it is not built\nyet. ``search`` marks a search ``.vast``, whose configurations are one sample of what it\ndraws while it runs: their names are not ones a config filter can select.",
         "properties": {
           "aux_containers": {
             "items": {
@@ -2888,6 +3072,18 @@
             "title": "Error",
             "type": "string"
           },
+          "jobs": {
+            "default": 0,
+            "title": "Jobs",
+            "type": "integer"
+          },
+          "pods": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pods",
+            "type": "array"
+          },
           "progress": {
             "anyOf": [
               {
@@ -2902,6 +3098,16 @@
             "default": 0,
             "title": "Runs Per Config",
             "type": "integer"
+          },
+          "search": {
+            "default": false,
+            "title": "Search",
+            "type": "boolean"
+          },
+          "stage": {
+            "default": "",
+            "title": "Stage",
+            "type": "string"
           },
           "state": {
             "default": "ready",
@@ -2930,8 +3136,12 @@
           "configs",
           "configurations",
           "error",
+          "jobs",
+          "pods",
           "progress",
           "runs_per_config",
+          "search",
+          "stage",
           "state",
           "total_trials",
           "truncated"
@@ -3008,15 +3218,12 @@
             ],
             "title": "Disk Unavailable"
           },
-          "exec_container": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ExecContainerState"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "exec_containers": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ExecContainerState"
+            },
+            "title": "Exec Containers",
+            "type": "object"
           },
           "jobs_pending": {
             "default": 0,
@@ -3111,7 +3318,7 @@
           "disk",
           "disk_node",
           "disk_unavailable",
-          "exec_container",
+          "exec_containers",
           "jobs_pending",
           "jobs_running",
           "memory_capacity_bytes",
@@ -3504,7 +3711,7 @@
         "type": "object"
       },
       "SearchHistory": {
-        "description": "A search's per-batch objective trajectory: how the objective MOVED, not just its best.\n\nAnswers \"is this search still improving?\", which the single ``Status.best_objective``\ncannot. Read from ``campaign.db`` through the record directory, so it is live during a run\nand still there for a finished campaign after a service restart.\n\n``unavailable`` is set instead of returning an empty ``batches`` list, because an empty list\nreads as \"measured, and there was nothing\": ``batch_mode`` (not a search), ``multi_objective``\n(more than one objective, so there is no scalar column to trend \u2014 the values are in\n``objectives_json``), ``no_store`` (nothing readable).",
+        "description": "A search's per-batch objective trajectory: how the objective MOVED, not just its best.\n\nAnswers \"is this search still improving?\", which the single ``Status.best_objective``\ncannot. Read from ``campaign.db`` through the record directory, so it is live during a run\nand still there for a finished campaign after a service restart.\n\nA search runs in one or more stages, each with its own objective, so the trajectory is per\nstage: ``stages`` lists them in the file's order and each batch names its stage. A search\nwithout stages has one, named ``search``.\n\n``unavailable`` is set instead of returning an empty ``batches`` list, because an empty list\nreads as \"measured, and there was nothing\": ``batch_mode`` (not a search), ``no_store``\n(nothing readable). A stage with several objectives says so on its own entry.",
         "properties": {
           "batches": {
             "items": {
@@ -3513,27 +3720,12 @@
             "title": "Batches",
             "type": "array"
           },
-          "direction": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Direction"
-          },
-          "objective_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Objective Name"
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/StageObjective"
+            },
+            "title": "Stages",
+            "type": "array"
           },
           "unavailable": {
             "anyOf": [
@@ -3549,8 +3741,7 @@
         },
         "required": [
           "batches",
-          "direction",
-          "objective_name",
+          "stages",
           "unavailable"
         ],
         "title": "SearchHistory",
@@ -3922,6 +4113,125 @@
         "title": "ShareWorkspaceArchive",
         "type": "object"
       },
+      "StageObjective": {
+        "description": "One stage of a search, as its history shows it: what it searched, and how it ended.\n\n``outcome`` is ``not_run`` for a stage the campaign ended before, ``condition`` for the stage\nwhose answer or region found nothing to stand on (``stop_reason`` names the rule), else\n``running``, ``done``, ``stopped``, ``error`` or ``unproductive``. ``unavailable`` is\n``multi_objective`` for a stage with several objectives, whose batches have no scalar to\ntrend.",
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Direction"
+          },
+          "idx": {
+            "title": "Idx",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "objective_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective Name"
+          },
+          "outcome": {
+            "default": "not_run",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "over": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Over",
+            "type": "array"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
+          },
+          "stop_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Kind"
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Reason"
+          },
+          "unavailable": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable"
+          }
+        },
+        "required": [
+          "answer",
+          "direction",
+          "idx",
+          "name",
+          "objective_name",
+          "outcome",
+          "over",
+          "region",
+          "stop_kind",
+          "stop_reason",
+          "unavailable"
+        ],
+        "title": "StageObjective",
+        "type": "object"
+      },
       "StagedArchive": {
         "description": "Where an uploaded campaign archive landed on the service host.\n\nThe PUT that streams the bytes deliberately stops here rather than importing: import is\none op with one report, and making the byte channel a second entrance to it would give\nthe same operation two implementations to keep in step.",
         "properties": {
@@ -4117,6 +4427,18 @@
             ],
             "title": "Search Since"
           },
+          "search_stage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search Stage"
+          },
           "share_error": {
             "anyOf": [
               {
@@ -4260,6 +4582,7 @@
           "results_bytes",
           "runs",
           "search_since",
+          "search_stage",
           "share_error",
           "stage",
           "stall_reason",
@@ -4777,6 +5100,18 @@
             "title": "Configs",
             "type": "integer"
           },
+          "jobs": {
+            "default": 0,
+            "title": "Jobs",
+            "type": "integer"
+          },
+          "pods": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pods",
+            "type": "array"
+          },
           "problems": {
             "items": {
               "$ref": "#/components/schemas/ValidationProblem"
@@ -4824,6 +5159,8 @@
         },
         "required": [
           "configs",
+          "jobs",
+          "pods",
           "problems",
           "runs_per_config",
           "scenario_checked",
@@ -9140,6 +9477,57 @@
       }
     },
     "/data/campaigns/{campaign_id}/outputs": {
+      "post": {
+        "description": "What the campaign holds of the files a pod is about to deliver.\n\nAsked before the ``PUT`` on the same path, so a pod sends only what the campaign\ndoes not hold. The data plane reads each copy it answers for, so it runs on a\nworker under the uploads' limiter: it is the same disk.",
+        "operationId": "campaign_outputs_held_data_campaigns__campaign_id__outputs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "campaign_id",
+            "required": true,
+            "schema": {
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Campaign Outputs Held",
+        "tags": [
+          "data"
+        ]
+      },
       "put": {
         "description": "Take a tar of run outputs into the campaign. Streamed, never buffered.\n\nA campaign that is not here is a 404, reached before any member is written: the\nsource resolves the directory before it reads the stream.",
         "operationId": "upload_campaign_outputs_data_campaigns__campaign_id__outputs_put",
@@ -9326,6 +9714,57 @@
           "data"
         ]
       },
+      "post": {
+        "description": "What the staged slot holds of the files a pod is about to deliver into it.",
+        "operationId": "staged_held_data_staged__slot__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "title": "Slot",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Held"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Staged Held",
+        "tags": [
+          "data"
+        ]
+      },
       "put": {
         "description": "Take a tar into the staged slot *slot*, creating it.",
         "operationId": "upload_staged_data_staged__slot__put",
@@ -9370,7 +9809,40 @@
     },
     "/exec": {
       "delete": {
+        "description": "Stop the container held for the one source a query parameter names (workspace_id, campaign_id or image_family); other sources' containers are left alone.",
         "operationId": "stop_exec_container_exec_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "workspace_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "campaign_id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Campaign Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "image_family",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Image Family",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9381,6 +9853,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Stop Exec Container",

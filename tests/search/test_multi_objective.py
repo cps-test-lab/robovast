@@ -73,7 +73,7 @@ class _Backend(ExecutionBackend):
 class _TwoObjectiveEvaluator:
     """Scores a cell on both objectives: clearance rises with x, and costs time to get."""
 
-    def evaluate(self, config_dir, param_set):
+    def evaluate(self, config_dir, param_set, rows):  # noqa: ARG002
         x = float(param_set.values['x'])
         return Evaluation(params=param_set,
                           objectives={'clearance': x, 'time': x},
@@ -121,7 +121,7 @@ def test_the_front_excludes_a_dominated_cell(tmp_path):
     cfg = _cfg(TWO, batches=1, per_batch=3)
 
     class _Dominated(_TwoObjectiveEvaluator):
-        def evaluate(self, config_dir, param_set):
+        def evaluate(self, config_dir, param_set, rows):  # noqa: ARG002
             # x=0.0 -> (0.5, 0.5) beats x=0.1 -> (0.4, 0.6) on both.
             x = float(param_set.values['x'])
             table = {0.0: (0.5, 0.5), 0.1: (0.4, 0.6), 0.2: (0.9, 0.9)}

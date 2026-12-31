@@ -1,4 +1,4 @@
-"""The Kubernetes half of container exec: one aux pod, exec'd into.
+"""The Kubernetes half of container exec: an aux pod per slot, exec'd into.
 
 The :class:`~robovast.service.container_exec.ExecRunner` of the cluster, built on the
 same two primitives the aux-pod container runner already uses — a kept-alive pod and
@@ -39,7 +39,7 @@ import logging
 import shutil
 from pathlib import Path
 
-from robovast.service.container_exec import SLOT_USER, POD_LABEL, ExecSpec, container_name
+from robovast.service.container_exec import POD_LABEL, ExecSpec, container_name
 
 from . import pod_access
 
@@ -63,14 +63,14 @@ WORKSPACE_SUBDIR = "workspace"
 SOURCES_ROOT = "/sources"
 
 
-def _pod_name(slot: str = SLOT_USER) -> str:
-    # The slot's container name. Every slot keeps POD_LABEL, so the stray
-    # sweep finds a query pod too — its slot key is derived from an identity no restarted
-    # service still remembers.
+def _pod_name(slot: str) -> str:
+    # The slot's container name. Every slot keeps POD_LABEL, so the stray sweep finds each
+    # pod -- its slot key is derived from a source or identity no restarted service still
+    # remembers.
     return container_name(slot)
 
 
-def exec_slot(namespace: str, slot: str = SLOT_USER) -> str:
+def exec_slot(namespace: str, slot: str) -> str:
     """The staged slot holding this namespace's exec tree for *slot*.
 
     Namespaced because a pod name is unique only *per namespace*, while one service may
@@ -83,7 +83,7 @@ def exec_slot(namespace: str, slot: str = SLOT_USER) -> str:
 
 
 class KubeExecRunner:
-    """Runs exec commands in a single aux pod, staged through the service's data plane.
+    """Runs exec commands in an aux pod per slot, staged through the service's data plane.
 
     *stage_dir*, *discard_staged* and *token_for* are the service's own
     ``staged_dir(slot)``, ``discard_staged(slot)`` and ``scoped_token(scope)``: the service
@@ -118,23 +118,24 @@ class KubeExecRunner:
 
     # -- ExecRunner ---------------------------------------------------------
 
-    def run_once(self, spec: ExecSpec, limit_s: int) -> tuple[int, str, str, bool]:
+    def run_once(self, spec: ExecSpec, limit_s: int,
+                 slot: str) -> tuple[int, str, str, bool]:
         """No throwaway-pod path: create, exec, delete — the pod *is* the container.
 
         A one-shot here is a held pod that is torn down immediately, because a
         pod cannot both run a command and hand back its output the way ``docker run``
         does without polling logs to completion.
         """
-        self.start_held(spec, limit_s)
+        self.start_held(spec, limit_s, slot)
         try:
-            return self.exec_in_held(spec, limit_s, detach=False)
+            return self.exec_in_held(spec, limit_s, detach=False, slot=slot)
         finally:
-            self.stop_held()
+            self.stop_held(slot)
 
     # -- ExecRunner, continued ----------------------------------------------
 
     def start_held(self, spec: ExecSpec, deadline_s: int,
-                   slot: str = SLOT_USER) -> None:
+                   slot: str) -> None:
         from kubernetes.client.rest import ApiException
 
         from .kube_client import raise_api_error, wait_pod_ready
@@ -185,7 +186,7 @@ class KubeExecRunner:
             container_names={aux.container_name(): HELD_CONTAINER},
             extra_labels=_labels())
 
-    def _stage(self, spec: ExecSpec, slot: str = SLOT_USER) -> Path:
+    def _stage(self, spec: ExecSpec, slot: str) -> Path:
         """Write ``/config`` (and the workspace, if any) into the slot's staged tree.
 
         A plain copy: the tar the pod fetches carries every mode, so a staged run file
@@ -200,7 +201,7 @@ class KubeExecRunner:
             shutil.copytree(spec.workspace_dir, root / WORKSPACE_SUBDIR)
         return root
 
-    def _discard_staged(self, slot: str = SLOT_USER) -> bool:
+    def _discard_staged(self, slot: str) -> bool:
         """Delete the slot's staged tree. Best-effort, but noisy when it fails.
 
         Cleanup must not turn a successful stop into an error — but a leaked tree is
@@ -244,7 +245,7 @@ class KubeExecRunner:
         return code, timed_out
 
     def exec_in_held(self, spec: ExecSpec, limit_s: int, detach: bool,
-                     slot: str = SLOT_USER) -> tuple[int, str, str, bool]:
+                     slot: str) -> tuple[int, str, str, bool]:
         # Both forms come from the spec, which carries the liveness check a detached
         # start needs.
         if detach:
@@ -253,12 +254,12 @@ class KubeExecRunner:
             argv = spec.foreground_argv()
         return self.exec_in((_pod_name(slot), HELD_CONTAINER), argv, limit_s)
 
-    def stop_held(self, slot: str = SLOT_USER) -> bool:
+    def stop_held(self, slot: str) -> bool:
         """Delete the pod, **wait until it is gone**, and drop the staged tree.
 
         The wait is the whole point: a Kubernetes delete returns while the pod is still
         ``Terminating``, so a caller that immediately started another one got
-        ``AlreadyExists``. "Stopped" has to mean stopped, or the single-container rule
+        ``AlreadyExists``. "Stopped" has to mean stopped, or the one-container-per-slot rule
         cannot be relied on.
         """
         from kubernetes.client.rest import ApiException
@@ -309,7 +310,7 @@ class KubeExecRunner:
             logger.warning("could not discard staged exec trees: %s", e)
         return deleted
 
-    def held_container_alive(self, slot: str = SLOT_USER) -> bool:
+    def held_container_alive(self, slot: str) -> bool:
         """True while *slot*'s pod is running -- read rather than exec'd into.
 
         A read, because this is the question asked *before* the pod is trusted enough to
@@ -333,7 +334,7 @@ class KubeExecRunner:
                 return bool(getattr(status.state, "running", None))
         return False
 
-    def held_workload_running(self, slot: str = SLOT_USER) -> bool:
+    def held_workload_running(self, slot: str) -> bool:
         """True if anything besides the idle PID 1 runs in the pod.
 
         Asked through ``pods/exec``, since there is no ``docker top`` here. A pod or container
@@ -413,8 +414,8 @@ def _fetch_command(spec: ExecSpec, namespace: str, slot: str) -> str:
 
 
 def _pod_manifest(spec: ExecSpec, deadline_s: int, namespace: str,
-                  owner_ref: dict | None, token: str, pull_secret: str = "",
-                  slot: str = SLOT_USER) -> dict:
+                  owner_ref: dict | None, token: str, *, slot: str,
+                  pull_secret: str = "") -> dict:
     """A single kept-alive container with ``/config`` fetched by an init container.
 
     ``activeDeadlineSeconds`` is the manager's own deadline, so the pod cannot outlive

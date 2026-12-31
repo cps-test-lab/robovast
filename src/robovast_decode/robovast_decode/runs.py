@@ -54,7 +54,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
-from .layout import INTERVENTIONS, STORE, job_links, run_dirs
+from .layout import INTERVENTIONS, STORE, job_links, read_store_once, run_dirs
 from .live import VERDICT
 from .quantity import to_bytes
 from .types import INTEGER, REAL, TEXT, UNKNOWN, json_text, stored_value, widen
@@ -119,7 +119,14 @@ def _json(text, default):
 
 
 def read_store(campaign_dir: str) -> dict:
-    """The units and runs of ``campaign.db``: what the ``runs`` table is built from."""
+    """The units and runs of ``campaign.db``: what the ``runs`` table is built from.
+
+    Read once per version of the store and shared: a caller that changes a part copies it.
+    """
+    return read_store_once(campaign_dir, "runs", lambda: _read_store(campaign_dir))
+
+
+def _read_store(campaign_dir: str) -> dict:
     path = os.path.join(campaign_dir, STORE)
     if not os.path.isfile(path):
         raise StoreError(f"{campaign_dir} has no {STORE}: not a campaign directory")
@@ -282,12 +289,20 @@ def _end_time(start, duration) -> Optional[str]:
         return None
 
 
-def build_runs(campaign_dir: str) -> pa.Table:
-    """The ``runs`` table of *campaign_dir*, with ``campaign_id`` in every row."""
+def build_runs(campaign_dir: str, config_name: Optional[str] = None,
+               run_id: Optional[int] = None) -> pa.Table:
+    """The ``runs`` table of *campaign_dir*, with ``campaign_id`` in every row; only the rows
+    of configuration *config_name*, and of its run *run_id*, when they are given.
+
+    The columns are the whole campaign's either way, so a scope's rows stack with any other's.
+    Only the selected runs' directories are looked at.
+    """
+    if run_id is not None and config_name is None:
+        raise ValueError("a run is named by its configuration and its id")
     campaign_dir = os.path.abspath(campaign_dir)
     campaign_id = os.path.basename(campaign_dir)
     store = read_store(campaign_dir)
-    params = store["params"]
+    params = dict(store["params"])
 
     # A factor is a column whichever channel it was written on; a scenario parameter wins a
     # name clash, being the one an analysis already reads, and the loser is named.
@@ -312,29 +327,33 @@ def build_runs(campaign_dir: str) -> pa.Table:
 
     probed = probed_runs(campaign_dir)
     finished = campaign_finished(campaign_dir)
-    walk = sorted(set(run_dirs(campaign_dir)) | set(store["outcomes"]))
+    walk = sorted(pair for pair in set(run_dirs(campaign_dir, config_name)) | set(store["outcomes"])
+                  if (config_name is None or pair[0] == config_name)
+                  and (run_id is None or pair[1] == run_id))
     rows = []
-    for config_name, run_id in walk:
-        outcome = store["outcomes"].get((config_name, run_id), {})
+    for config, run in walk:
+        outcome = store["outcomes"].get((config, run), {})
         info = outcome.get("sysinfo") or {}
         start, duration = outcome.get("start_time"), outcome.get("duration_s")
-        row = {"config_name": config_name, "run_id": run_id,
-               "live": not finished and is_live(campaign_dir, config_name, run_id),
+        row = {"config_name": config, "run_id": run,
+               "live": not finished and is_live(campaign_dir, config, run),
                "status": outcome.get("status"), "passed": outcome.get("passed"),
                "duration_s": duration, "errors": outcome.get("errors"),
                "failures": outcome.get("failures"),
-               "objective": store["objective"].get(config_name),
+               "objective": store["objective"].get(config),
                "start_time": start, "end_time": _end_time(start, duration),
                "instance_type": info.get("instance_type"),
                # Absent for a local run: NULL, so "which machine" is never a machine "".
                "node_label": info.get("node_label") or None,
                "cpu_name": info.get("cpu_name"), "available_cpus": info.get("available_cpus"),
                "available_mem_bytes": to_bytes(info.get("available_mem")),
-               "probed": int(f"{config_name}/{run_id}" in probed)}
-        unit = params.get(config_name) or {}
+               "probed": int(f"{config}/{run}" in probed)}
+        unit = params.get(config) or {}
         row.update({f"param_{k}": unit.get(k) for k in keys})
         rows.append(row)
     for identity, status, unit in store["runless"]:
+        if run_id is not None or (config_name is not None and identity != config_name):
+            continue
         row = {c: None for c in types}
         row.update({"config_name": identity, "run_id": None, "status": status, "passed": 0,
                     "probed": 0, "live": False})

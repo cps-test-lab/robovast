@@ -47,6 +47,17 @@ from robovast.execution.wait_exit import ImageWaitExit, documents_exit_codes
 logger = get_logger(__name__)
 
 
+def _in_jobs(trials: int, jobs: int) -> str:
+    """`` in N job(s)`` when the trials dispatch as fewer jobs than trials, else nothing."""
+    return f" in {jobs} job(s)" if jobs and jobs != trials else ""
+
+
+def _echo_pods(pods) -> None:
+    """The per-group statements, one indented line each, as the report carries them."""
+    for line in pods or ():
+        click.echo(f"  {line}")
+
+
 def configure_logging(ctx, param, value):
     """Callback to configure logging based on --log-level option."""
     if value is not None:
@@ -601,7 +612,9 @@ def workspace_validate(workspace, vast_path, no_world_check,  # pylint: disable=
                     "--no-world-check / --no-scenario-check.")
             click.echo(
                 f"✓ valid: {report.configs} configuration(s) × "
-                f"{report.runs_per_config} run(s) = {report.total_trials} trial(s)")
+                f"{report.runs_per_config} run(s) = {report.total_trials} trial(s)"
+                + _in_jobs(report.total_trials, report.jobs))
+            _echo_pods(report.pods)
     # pylint: disable-next=try-except-raise
     except (click.UsageError, click.ClickException):
         raise
@@ -619,23 +632,33 @@ def workspace_preview(workspace, vast_path, max_configs):  # pylint: disable=red
 
     The answer to "how many configurations will this be" — asked before a launch rather
     than discovered from a campaign that turned out to be ten times the intended size.
+    When the campaign's simulator runs in the image it builds and that is not built yet,
+    the preview builds it first, and says so while it waits.
     """
     try:
+        from robovast.client.preview import \
+            await_preview  # pylint: disable=import-outside-toplevel
         from robovast.service.project_push import \
             _resolve_workspace_id  # pylint: disable=import-outside-toplevel
 
         with service_client() as (client, target):
             _echo_target(target)
             workspace_id = _resolve_workspace_id(client, workspace)
-            preview = client.preview_configurations(
-                workspace_id, max_configs=max_configs, path=vast_path)
+            preview = await_preview(
+                client, workspace_id, max_configs=max_configs, path=vast_path,
+                on_stage=lambda stage: click.echo(stage, err=True))
             for configuration in preview.configurations:
                 click.echo(f"  {configuration.name}")
             if preview.truncated:
                 click.echo(f"  … (--max-configs {max_configs} reached)")
             click.echo(f"{preview.configs} configuration(s) × "
                        f"{preview.runs_per_config} run(s) = "
-                       f"{preview.total_trials} trial(s)")
+                       f"{preview.total_trials} trial(s)"
+                       + _in_jobs(preview.total_trials, preview.jobs))
+            _echo_pods(preview.pods)
+            if preview.search:
+                click.echo("A search draws its configurations while it runs: these are one "
+                           "sample, and --filter does not apply to it.")
     # pylint: disable-next=try-except-raise
     except (click.UsageError, click.ClickException):
         raise

@@ -19,7 +19,7 @@ import logging
 import math
 import re
 from functools import lru_cache
-from typing import Annotated, Any, ClassVar, Literal, Optional, Union
+from typing import Annotated, Any, ClassVar, Literal, Optional, Union, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -660,9 +660,9 @@ class ContainerConfig(BaseModel):
     #: resolves against the sibling being built beside it, rather than against a released Debian
     #: that for a source-only package does not exist.
     ros_packages: Optional[list[RosPackageConfig]] = None
-    #: What the container runs. Omitted for the roles RoboVAST drives itself (the
-    #: scenario runner, a sidecar's scenario-execution server); required for an ad-hoc
-    #: container, which nothing else knows how to start.
+    #: What the container runs. Refused on ``scenario``, which always runs scenario-execution;
+    #: omitted for a sidecar RoboVAST drives itself (a scenario-execution server); required for
+    #: an ad-hoc container, which nothing else knows how to start.
     command: Optional[list[str]] = None
     #: What this container may have: its request under ``sizing: fixed``, and under
     #: ``calibrated`` both what it starts at and the ceiling a measured figure may not
@@ -782,11 +782,6 @@ DEFAULT_SHM_SIZE = "512Mi"
 #: backend arranges -- ``DISPLAY``, ``LIBGL_ALWAYS_SOFTWARE``, ``NVIDIA_*``, ``QT_X11_NO_MITSHM``.
 #: Those steer how a container renders, not whether its results mean what they say, and a
 #: campaign has legitimate reasons to set them.
-#:
-#: **Module level, not inline in the validator below**, because ``execution.env`` is no
-#: longer the only way into a run's environment: the ``sut:`` channel's ``env`` carrier
-#: reaches the same place by a different route, and a guard living inside one field's
-#: validator would protect that field and silently not the other.
 #:
 #: This list is checked against the emitters by ``tests/common/test_reserved_env.py``, which
 #: fails when the backend starts injecting a name that is not registered here. A hand-maintained
@@ -1129,11 +1124,20 @@ class ExecutionConfig(BaseModel):
     #: bind-mounted into the run exactly like a hand-written input. See
     #: :mod:`robovast.common.input_generation`.
     generate: Optional[list[Union[dict[str, Any], str]]] = None
-    # Maximum wall-clock time in seconds for one run. A run is one job, the granularity the
-    # cluster can enforce at (a Job's activeDeadlineSeconds).
+    # Maximum wall-clock time in seconds for one run. The cluster enforces it on the job
+    # (a Job's activeDeadlineSeconds), as this many times the runs the job holds.
     timeout: Optional[int] = None
-    # Simulation backend passed to scenario_execution as ``--simulation <module:Class>``.
-    # Required by scenarios using wait_for_simulation_end() (e.g. MagBotSim).
+    # How many runs one job holds, executed one after another in one simulator process that
+    # is reset between them. 1, the default, is the right value for nearly every campaign: a
+    # job is one run, with its own pod, process and bring-up. Raise it only for a stepped
+    # in-process simulator (`mode: base`) whose run is cheap beside a job's bring-up -- MuJoCo
+    # trials of a few seconds. Refused with any other mode: under `ros2` the simulator is
+    # another container, which cannot be reset per run or told where each run writes, and
+    # `auto` becomes `ros2` inside any image that has ros2. A job holds runs of configurations
+    # whose pod would be the same; one that stages a file of its own keeps jobs of its own.
+    runs_per_job: int = 1
+    # Simulation backend passed to scenario_execution as ``--simulation``: ``module:Class``, or
+    # ``path/file.py`` with or without ``:Class``. Set when scenario-execution steps the simulation.
     simulation: Optional[str] = None
     # Runner selection for scenario-execution inside the container, threaded to the entrypoint as
     # SCENARIO_MODE. ``auto`` (default) keeps the entrypoint's detection: use the ROS runner
@@ -1352,6 +1356,59 @@ class ExecutionConfig(BaseModel):
     # image for the thing under test would run something nobody named -- and is checked
     # above.
 
+    @field_validator('runs_per_job')
+    @classmethod
+    def validate_runs_per_job(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"execution.runs_per_job must be at least 1, got {v}")
+        return v
+
+    @model_validator(mode='after')
+    def _packing_needs_the_stepped_shape(self):
+        """A job of several runs resets one in-process simulator between them.
+
+        In the ROS shape the simulator is another container, started once with one world and
+        told nothing per run, so a second run in the same pod would run against the first's
+        state and write into the first's directory. ``auto`` is refused too: it is resolved
+        inside the container, to the ROS runner wherever ros2 is installed, so only ``base``
+        is known to be stepped when the campaign is composed. Refused here rather than after
+        the pod is scheduled.
+        """
+        if self.runs_per_job > 1 and self.mode != "base":
+            raise ValueError(
+                f"execution.runs_per_job is {self.runs_per_job}, which needs the stepped shape, "
+                f"execution.mode: base; mode {self.mode!r} "
+                + ("runs the simulator in its own container, which cannot be reset per run"
+                   if self.mode == "ros2" else
+                   "is resolved inside the container, to the ROS shape wherever ros2 is "
+                   "installed"))
+        return self
+
+    @model_validator(mode='after')
+    def _the_scenario_container_runs_no_command(self):
+        """The ``scenario`` container always runs scenario-execution on ``scenario_file``.
+
+        A ``command`` there would be carried and never run, and so would one on a
+        ``simulation`` block that a backend steps in-process (``mode: base``), which is
+        the scenario container too. Refused by name instead.
+        """
+        scenario = self.containers.get(SCENARIO_CONTAINER)
+        if scenario is not None and scenario.command:
+            raise ValueError(
+                f"execution.containers.{SCENARIO_CONTAINER} sets 'command', which is never "
+                "run: that container always runs scenario-execution on scenario_file. Start "
+                "a program from the scenario (run_process), or give it a container of its "
+                "own with an image and a command.")
+        simulation = self.containers.get(SIMULATION_CONTAINER)
+        if (simulation is not None and simulation.backend and simulation.command
+                and self.mode == "base"):
+            raise ValueError(
+                f"execution.containers.{SIMULATION_CONTAINER} sets 'command' with "
+                "mode: base, where the backend steps the simulator inside the "
+                f"{SCENARIO_CONTAINER} container and the command is never run. Drop it: "
+                "the backend starts the simulator.")
+        return self
+
     @model_validator(mode='after')
     def _mode_auto_is_ambiguous_with_a_backend(self):
         """``auto`` resolves inside the container, too late for a backend to plan.
@@ -1393,19 +1450,20 @@ def declared_job_seconds(execution_params: dict) -> Optional[int]:
     return int(timeout) if timeout else None
 
 
-def job_deadline_seconds(execution_params: dict) -> int:
-    """How long one job may take before it is force-killed, in seconds.
+def job_deadline_seconds(execution_params: dict, runs: int = 1) -> int:
+    """How long a job of *runs* runs may take before it is force-killed, in seconds.
 
     The **enforcement** figure: the cluster backend sets it as a Job
     ``activeDeadlineSeconds`` so a scenario that never shuts itself down cannot hang
-    the campaign forever. Falls back to :data:`DEFAULT_RUN_DEADLINE_SECONDS`, which is why
-    it must not be used to *report* health -- see :func:`declared_job_seconds`.
+    the campaign forever. The budget is one run's, declared or the backstop
+    :data:`DEFAULT_RUN_DEADLINE_SECONDS`, times the runs the job holds -- which is why the
+    backstop must not be used to *report* health; see :func:`declared_job_seconds`.
 
     The backstop is the backend's: enforcing a value the author set is a different decision
     from supplying one they did not, and only the backend knows what an unbounded run costs.
     """
     declared = declared_job_seconds(execution_params)
-    return declared if declared is not None else DEFAULT_RUN_DEADLINE_SECONDS
+    return (declared if declared is not None else DEFAULT_RUN_DEADLINE_SECONDS) * max(1, int(runs))
 
 
 class ResultsConfig(BaseModel):
@@ -2131,6 +2189,8 @@ class FloatDim(BaseModel):
     low: float
     high: float
     log: bool = False
+    #: The value the dimension stands at before a stage searches it (``search.stages``).
+    initial: Optional[Any] = None
 
     @model_validator(mode='after')
     def _check_bounds(self):
@@ -2149,6 +2209,8 @@ class IntDim(BaseModel):
     high: int
     log: bool = False
     step: Optional[int] = None
+    #: The value the dimension stands at before a stage searches it (``search.stages``).
+    initial: Optional[Any] = None
 
     @model_validator(mode='after')
     def _check_bounds(self):
@@ -2166,6 +2228,8 @@ class ChoiceDim(BaseModel):
     model_config = ConfigDict(extra='forbid')
     type: Literal['choice']
     values: list[Any]
+    #: The value the dimension stands at before a stage searches it (``search.stages``).
+    initial: Optional[Any] = None
 
     @field_validator('values')
     @classmethod
@@ -2179,6 +2243,31 @@ class BoolDim(BaseModel):
     """A boolean search dimension — sugar for a two-value categorical."""
     model_config = ConfigDict(extra='forbid')
     type: Literal['bool']
+    #: The value the dimension stands at before a stage searches it (``search.stages``).
+    initial: Optional[Any] = None
+
+
+def _initial_problem(dim) -> Optional[str]:
+    """Why *dim*'s ``initial`` is not a value of its type, or ``None`` when it is one.
+
+    An initial may lie outside the declared domain -- a count searched in 1..3 can stand at 0
+    before its stage -- so only the type is checked.
+    """
+    value, kind = dim.initial, dim.type
+    if value is None:
+        return None
+    if kind == 'bool':
+        ok = isinstance(value, bool)
+    elif kind == 'int':
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif kind == 'float':
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    else:
+        ok = not isinstance(value, (dict, list))
+    if ok:
+        return None
+    what = {'int': 'an int', 'float': 'a float', 'bool': 'a bool', 'choice': 'a scalar'}[kind]
+    return f"initial {value!r} is not {what}"
 
 
 # Typed search-space dimension; discriminated on the ``type`` tag so that a
@@ -2269,9 +2358,9 @@ class RepetitionsConfig(BaseModel):
             #   - a simulator override document is written per CONFIG, so every repetition of a
             #     cell would read one seed and stop varying -- worse than an unseeded run,
             #     which draws its own;
-            #   - the simulator's own episode counter cannot stand in for it: every run is its
-            #     own job and its own simulator process, so each one counts from the first
-            #     episode and "episode i" is not "repetition i".
+            #   - the simulator's own run counter cannot stand in for it: a job's runs
+            #     share one simulator process and the next job starts a new one, so the
+            #     counter counts within a job and "the job's run i" is not "repetition i".
             #
             # What it needs is a per-run seed on the execution backend. Without one, saying
             # 'paired' would claim a comparison the data cannot support.
@@ -2410,6 +2499,233 @@ class ObjectiveSpec(BaseModel):
     direction: Literal['maximize', 'minimize'] = 'maximize'
 
 
+#: What ``answer.select`` may name; the rules :mod:`robovast.search.chain` applies.
+SelectRule = Literal['worst', 'nearest-level', 'feasible-min']
+SELECT_RULES = get_args(SelectRule)
+
+
+class AnswerRule(BaseModel):
+    """The rule that selects a stage's one cell (``search.stages[].answer``).
+
+    Applied to the stage's own evaluated cells by :func:`robovast.search.chain.select_cell`:
+    ``select`` is the rule (``worst`` when not given), ``feasible`` restricts it to cells whose
+    named measure is true, ``level`` is what ``nearest-level`` reads (the stage's
+    ``strategy_parameters.level`` when not given).
+    """
+    model_config = ConfigDict(extra='forbid')
+    select: Optional[SelectRule] = None
+    feasible: Optional[str] = None
+    level: Optional[float] = None
+
+
+class RegionRule(BaseModel):
+    """The region a stage leaves (``search.stages[].region``): the box around its cells near a level.
+
+    Built by :func:`robovast.search.chain.region_box`: the cells whose objective lies within
+    ``band`` of ``level`` (the stage's ``strategy_parameters.level`` when not given), each
+    float or int dimension widened by ``pad`` of its declared range (0.1 when not given), a
+    choice or bool held to the values those cells hold; fewer than ``min_cells`` (3 when not
+    given) ends the campaign.
+    """
+    model_config = ConfigDict(extra='forbid')
+    band: float
+    pad: Optional[float] = None
+    min_cells: Optional[int] = None
+    level: Optional[float] = None
+
+    @field_validator('band', 'pad')
+    @classmethod
+    def _not_negative(cls, v, info):
+        if v is not None and v < 0:
+            raise ValueError(f"region {info.field_name} must be >= 0, got {v}")
+        return v
+
+    @field_validator('min_cells')
+    @classmethod
+    def _a_box_needs_a_cell(cls, v):
+        if v is not None and v < 1:
+            raise ValueError(f"region min_cells must be >= 1, got {v}: a box needs a cell")
+        return v
+
+
+_STAGE_NAME = re.compile(r'^[a-z][a-z0-9_-]*$')
+#: The name of the one stage a search without ``stages:`` runs; no declared stage takes it.
+IMPLICIT_STAGE = "search"
+
+
+class StageConfig(BaseModel):
+    """One stage of a search (``search.stages[]``): the dimensions it searches and how.
+
+    A dimension the stage does not search stands at the answer of the last stage that searched
+    it, and before any did, at its ``initial``. ``objectives``, ``per_batch`` and
+    ``repetitions`` default to the search's; ``strategy``, its parameters and the way the stage
+    ends are its own. See ``docs/search.rst``, "A search in stages".
+    """
+    model_config = ConfigDict(extra='forbid')
+    name: str
+    over: list[str]
+    strategy: str
+    strategy_parameters: dict[str, Any] = {}
+    objectives: Optional[list[ObjectiveSpec]] = None
+    per_batch: Optional[int] = None
+    repetitions: Optional[RepetitionsConfig] = None
+    budget: Optional[list[BudgetCriterion]] = None
+    stopping: Optional[list[StopCriterion]] = None
+    within: Optional[str] = None
+    answer: Optional[AnswerRule] = None
+    region: Optional[RegionRule] = None
+
+    @field_validator('name')
+    @classmethod
+    def _name(cls, v: str) -> str:
+        if not _STAGE_NAME.match(v):
+            raise ValueError(f"stage name {v!r} must match [a-z][a-z0-9_-]*")
+        if v == IMPLICIT_STAGE:
+            raise ValueError(f"stage name {v!r} is taken: it names the one stage of a search "
+                             "without stages")
+        return v
+
+    @field_validator('budget', mode='before')
+    @classmethod
+    def _norm_budget(cls, v):
+        if v is None:
+            return v
+        if not isinstance(v, list):
+            raise ValueError("a stage's budget must be a list of single-key mappings")
+        return [_normalize_criterion(e, _BUDGET_SCALAR, 'budget') for e in v]
+
+    @field_validator('stopping', mode='before')
+    @classmethod
+    def _norm_stopping(cls, v):
+        if v is None:
+            return v
+        if not isinstance(v, list):
+            raise ValueError("a stage's stopping must be a list of single-key mappings")
+        return [_normalize_criterion(e, _STOPPING_SCALAR, 'stopping') for e in v]
+
+    @field_validator('per_batch')
+    @classmethod
+    def _positive_per_batch(cls, v):
+        if v is not None and v < 1:
+            raise ValueError(f"a stage's per_batch must be >= 1, got {v}")
+        return v
+
+    @field_validator('objectives')
+    @classmethod
+    def _non_empty_objectives(cls, v):
+        if v is not None and not v:
+            raise ValueError("a stage's objectives, when given, declare at least one")
+        return v
+
+    def level(self, rule) -> Optional[float]:
+        """The level *rule* (an answer or a region) reads: its own, else the strategy's."""
+        if rule is not None and rule.level is not None:
+            return rule.level
+        level = (self.strategy_parameters or {}).get('level')
+        return None if level is None else float(level)
+
+
+def _stage_problems(search) -> list[str]:
+    """Every sentence refusing *search*'s ``stages``, in the order a reader would fix them.
+
+    *search* is a :class:`SearchConfig` whose own fields have validated. A pure walk over the
+    file's stages: what a stage stands on is decided here, by the rule that a dimension it does
+    not search stands at the answer of the last stage that searched it, and before any did, at
+    its initial.
+    """
+    space, stages = search.search_space, search.stages
+    if not stages:
+        return ["search.stages is empty: leave it out for a search in one stage"]
+    problems = []
+    verbs = {'strategy': 'choose for', 'strategy_parameters': 'tune',
+             'budget': 'bound', 'stopping': 'end'}
+    for key, verb in verbs.items():
+        if getattr(search, key):
+            problems.append(f"search.{key} is refused with search.stages: each stage states "
+                            f"its own, so one here would {verb} none of them")
+    names = [st.name for st in stages]
+    for name in dict.fromkeys(n for n in names if names.count(n) > 1):
+        problems.append(f"search.stages: stage {name!r} is named twice; within: and the record "
+                        "address a stage by its name")
+    by_name = {}
+    last_searcher: dict = {}
+    initial_read: set = set()
+    for k, st in enumerate(stages):
+        label = f"stage {st.name!r}"
+        if not st.over:
+            problems.append(f"{label} searches nothing: over: names at least one dimension")
+        for dim in dict.fromkeys(d for d in st.over if st.over.count(d) > 1):
+            problems.append(f"{label} names {dim!r} twice in over:")
+        unknown = [d for d in st.over if d not in space]
+        for dim in unknown:
+            problems.append(f"{label} searches {dim!r}, which search_space does not declare; "
+                            f"declared: [{', '.join(sorted(space))}]")
+        if st.within is not None:
+            earlier = names[:k]
+            source = by_name.get(st.within)
+            if source is None:
+                problems.append(f"{label} searches within {st.within!r}, which is no earlier "
+                                f"stage; earlier: [{', '.join(earlier)}]")
+            elif source.region is None:
+                problems.append(f"{label} searches within {st.within!r}, which leaves no "
+                                f"region: give {st.within!r} a region")
+            elif set(source.over) != set(st.over):
+                problems.append(
+                    f"{label} searches [{', '.join(st.over)}] within {st.within!r}, whose region "
+                    f"is over [{', '.join(source.over)}]; a stage within a region searches that "
+                    "region's dimensions")
+        objectives = st.objectives or search.objectives
+        if (st.answer or st.region) and len(objectives) != 1:
+            problems.append(f"{label} has {len(objectives)} objectives; an answer and a region "
+                            "read one: give the stage one objective")
+        single_only = {'target_objective', 'no_improvement'}
+        for crit in (st.stopping or []):
+            if crit.type in single_only and len(objectives) != 1:
+                problems.append(f"{label}: stopping '{crit.type}' requires a single objective, "
+                                f"but {len(objectives)} are configured")
+        if st.answer is not None:
+            select = st.answer.select or 'worst'
+            if st.answer.level is not None and select != 'nearest-level':
+                problems.append(f"{label}: answer.level would change nothing: only select "
+                                "nearest-level reads it")
+            if select == 'nearest-level' and st.level(st.answer) is None:
+                problems.append(f"{label}: answer select nearest-level needs a level: give "
+                                "answer.level, or a strategy_parameters.level")
+        if st.region is not None:
+            if st.level(st.region) is None:
+                problems.append(f"{label}: a region is the cells near a level, and it has none: "
+                                "give region.level, or a strategy_parameters.level")
+            ranged = [d for d in st.over if d in space and space[d].type in ('float', 'int')]
+            if st.region.pad is not None and not ranged and not unknown:
+                problems.append(f"{label}: region.pad would change nothing: "
+                                f"[{', '.join(st.over)}] are choices or booleans, which have no "
+                                "range to widen")
+        for dim in space:
+            if dim in st.over:
+                continue
+            if dim not in last_searcher:
+                if space[dim].initial is None:
+                    problems.append(f"{label} stands on {dim!r} before any stage searches it, "
+                                    f"and search_space.{dim} has no initial: give it one")
+                else:
+                    initial_read.add(dim)
+                continue
+            source = stages[last_searcher[dim]]
+            if source.answer is None:
+                problems.append(f"{label} stands on {dim!r} at the answer of {source.name!r}, "
+                                f"the last stage to search it, and {source.name!r} has no "
+                                "answer: give it one")
+        for dim in st.over:
+            last_searcher[dim] = k
+        by_name.setdefault(st.name, st)
+    for dim, spec in space.items():
+        if spec.initial is not None and dim not in initial_read:
+            first = next((st.name for st in stages if dim in st.over), None)
+            problems.append(f"search_space.{dim}: initial would change nothing: {first!r}, "
+                            "the first stage, searches it")
+    return problems
+
+
 class SearchConfig(BaseModel):
     """Closed-loop search over a typed parameter space.
 
@@ -2426,7 +2742,8 @@ class SearchConfig(BaseModel):
     entry-point names or local files relative to the ``.vast``.
     """
     model_config = ConfigDict(extra='forbid')
-    strategy: str
+    #: Required without ``stages``; with them, each stage names its own and this is refused.
+    strategy: Optional[str] = None
     search_space: dict[str, SearchDim]
     extract: ExtractConfig
     objectives: list[ObjectiveSpec]
@@ -2455,12 +2772,16 @@ class SearchConfig(BaseModel):
     #: Raw rather than :class:`ParametersConfig` for the reason the note above gives: a model
     #: that drops unknown keys would take the ``$name`` markers with them.
     parameters: Optional[dict[str, Any]] = None
-    # Postprocessing run over each batch's results before extract (e.g. to write
-    # metrics.csv). Same format/loader as results_processing.postprocessing:
-    # entry-point name, ``./path.py:Class`` file ref, or ``{name: {params}}``.
+    # Steps run over each batch's runs before extract, each handing its rows over (e.g. a
+    # metrics row per run), kept as the search's trace. Same format/loader as
+    # results_processing.postprocessing: entry-point name, ``./path.py:Class`` file ref, or
+    # ``{name: {params}}``.
     postprocessing: Optional[list[Union[str, dict[str, Any]]]] = None
     # Free-form; validated by the strategy plugin's own params model at load.
     strategy_parameters: dict[str, Any] = {}
+    #: The search as a line of stages, run in this order; absent, the search is one stage over
+    #: the whole ``search_space``. See :class:`StageConfig`.
+    stages: Optional[list[StageConfig]] = None
 
     @field_validator('budget', mode='before')
     @classmethod
@@ -2520,13 +2841,28 @@ class SearchConfig(BaseModel):
         return v
 
     @model_validator(mode='after')
+    def _validate_stages(self):
+        problems = [f"search_space.{name}: {why}" for name, dim in self.search_space.items()
+                    for why in [_initial_problem(dim)] if why]
+        if self.stages is None:
+            if self.strategy is None:
+                problems.append("search.strategy is required: a search without stages names "
+                                "its strategy")
+            problems += [f"search_space.{name}: initial would change nothing without stages: "
+                         "every dimension is searched from the first batch"
+                         for name, dim in self.search_space.items()
+                         if dim.initial is not None and not _initial_problem(dim)]
+        else:
+            problems += _stage_problems(self)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @model_validator(mode='after')
     def _validate_stopping(self):
-        # A search needs at least one way to end: a budget cap or a stopping
-        # criterion. Without either it would run forever.
-        if not self.budget and not self.stopping:
-            raise ValueError(
-                "a search must define at least one 'budget' or 'stopping' "
-                "criterion (e.g. budget: [{type: batches, value: 20}])")
+        # Whether a search has a way to end depends on its strategy as well -- one that
+        # runs out of cells ends by itself -- so it is checked where the strategy class is
+        # resolved: robovast.search.strategy.needs_an_end.
         # target_objective / no_improvement compare the single objective, so they
         # require a single-objective search (matches SearchStrategy.single_objective).
         single_only = {'target_objective', 'no_improvement'}
@@ -2753,6 +3089,7 @@ def validate_config(config: dict, strict: bool = True):
         config = _drop_unknown_execution_keys(config)
         config = _drop_archived_kubernetes_keys(config)
         config = _drop_archived_local(config)
+        config = _drop_archived_unrun_commands(config)
     return get_validated_config(config, ConfigV1)
 
 
@@ -2763,6 +3100,51 @@ def _drop_archived_local(config: dict) -> dict:
     config = copy.deepcopy(config)
     del config["execution"]["local"]
     logger.warning("execution.local applies to no run; it is dropped")
+    return config
+
+
+def archived_unrun_command_drops(config: dict) -> list[tuple[str, ...]]:
+    """Key paths of the commands an *archived* campaign ran with and never started.
+
+    The ones :meth:`ExecutionConfig._the_scenario_container_runs_no_command` refuses: the
+    scenario container ran scenario-execution whatever its ``command`` said, and so did a
+    simulation a backend stepped inside it. Serves :func:`validate_config`'s lenient mode and
+    the staged copy of a re-run, through :func:`archived_drops`.
+    """
+    execution = config.get("execution") if isinstance(config, dict) else None
+    containers = execution.get("containers") if isinstance(execution, dict) else None
+    if not isinstance(containers, dict):
+        return []
+    drops = []
+    scenario = containers.get(SCENARIO_CONTAINER)
+    if isinstance(scenario, dict) and scenario.get("command"):
+        drops.append(("execution", "containers", SCENARIO_CONTAINER, "command"))
+    simulation = containers.get(SIMULATION_CONTAINER)
+    if (isinstance(simulation, dict) and simulation.get("backend") and simulation.get("command")
+            and execution.get("mode", "auto") == "base"):
+        drops.append(("execution", "containers", SIMULATION_CONTAINER, "command"))
+    return drops
+
+
+def archived_drops(config: dict) -> list[tuple[str, ...]]:
+    """Every key path an *archived* config loses before the strict path reads it again.
+
+    :func:`archived_kubernetes_drops` and :func:`archived_unrun_command_drops`: keys the
+    campaign ran with and that changed nothing, which a re-run's staged copy and a workspace
+    seeded from the campaign must not carry, or their launch is refused.
+    """
+    return archived_kubernetes_drops(config) + archived_unrun_command_drops(config)
+
+
+def _drop_archived_unrun_commands(config: dict) -> dict:
+    """A copy of *config* without :func:`archived_unrun_command_drops`, each logged."""
+    drops = archived_unrun_command_drops(config)
+    if not drops:
+        return config
+    config = copy.deepcopy(config)
+    for path in drops:
+        del config["execution"]["containers"][path[2]]["command"]
+        logger.warning("%s was never run; it is dropped", ".".join(path))
     return config
 
 

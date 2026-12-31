@@ -289,15 +289,17 @@ a ``v*`` tag → PyPI
    runs carry the same number.
 
 **What the workflow does, and why in that order.** One ``build`` job makes and checks all
-five wheels before anything is uploaded: it verifies the lock against the manifest, builds
+seven wheels before anything is uploaded: it verifies the lock against the manifest, builds
 both frontend bundles (``make frontend``) and stages them (``make ui-stage``), stamps the
 version, rewrites the root's path dependencies to ``==<version>``
 (``tools/pin_released_siblings.py`` — a path dependency reaches the metadata as a direct
-reference, which the index refuses), and then opens every wheel to confirm it carries no
-such reference and does carry its package data (``robovast/_ui/index.html``,
-``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
+reference, which the index refuses) and ``robovast-sim-roqsim``'s constraint on
+``robovast-decode`` likewise (``--constraints``: it needs what that release carries), and
+then opens every wheel to confirm it carries no such reference and does carry its package
+data (``robovast/_ui/index.html``, ``robovast_nav/web/dist/remoteEntry.js``). Everything that can fail for a reason inside
 this repository fails there, at no cost. The publish jobs then upload the artifacts in
-dependency order — client and sim-roqsim, then robovast, then nav and cluster — with
+dependency order — client and decode, then sim-roqsim and data, then robovast, then nav
+and cluster — with
 ``skip-existing`` so that a re-run of the same tag after a transient failure continues past
 the wheels already on the index. A last job installs the set from the index it went to and
 checks the same things in what was installed, so a break that reached the index is named
@@ -1181,42 +1183,54 @@ relative to the directory holding the campaign), ``plugin`` and optional ``param
 written to ``_transient/postprocessing.yaml``, the campaign's provenance record, and into the
 campaign-level ``postprocessing_steps`` table beside one row per decoded table.
 
-**What a step reads and writes.** A step reads tables through ``robovast-data``, which builds
-what it names, and writes its result as a file in a run directory: a run's ``*.csv`` or
-``*.jsonl`` *is* a table, named after the file's stem, with no registration
-(:mod:`robovast_decode.authored`). ``robovast_nav``'s ``nav2_bt_tree`` is the reference: it
-reads ``nav2_behavior_tree`` and writes each run's ``nav2_behaviors.csv``.
+**What a step reads and hands over.** A step that measures names the tables it produces
+(``outputs``) and returns their rows from
+:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.derive`,
+a row per run naming it in ``config_name`` and ``run_id``. It is handed ``data`` -- the runs'
+tables through ``robovast-data``, with what an earlier step of the same pass handed over
+under its table's name, ``data.of_run(run)`` for one run, and ``data.report(line)`` to say
+what it found into the batch's or the campaign's log -- the runs (each with ``config_name``,
+``run_id`` and ``path``) and the ``.vast``'s directory, and reads nothing else and writes
+nothing. A row names its run by text and an integer, and carries no ``batch``, ``batch_id`` or
+``step``: a search's trace names its batch and step in them. The driver keeps the rows: a
+search's batch as its trace, the campaign's end as each run's ``<table>.csv``, which *is* that
+run's table (a run's ``*.csv`` or ``*.jsonl`` is a table named after the file's stem,
+:mod:`robovast_decode.authored`), and is recorded as postprocessing's output. Only
+postprocessing's own files are written over or removed: a run that recorded a file of that name
+refuses the step, naming the file. A search's ``postprocessing:`` takes only such steps; ``vast
+config validate`` refuses another. ``robovast_nav``'s ``nav2_bt_tree`` is the reference: it
+reads ``nav2_behavior_tree`` and hands over ``nav2_behaviors``. A step that does other work --
+calling an external tool, archiving -- implements ``__call__`` and runs at the campaign's end.
+
+**Say which tables a step reads.** The class attribute ``tables`` names them -- or
+:meth:`~robovast.results_processing.postprocessing_plugins.BasePostprocessingPlugin.tables_for`
+when they depend on the entry's parameters. A search builds them for each batch's runs before
+its ``search.postprocessing`` steps run, where the runs ran (Jobs on a cluster) or in worker
+processes, so a step reads tables already built and what it costs per run does not grow with
+the campaign. A step that leaves ``tables`` at ``None`` has every table the batch's runs'
+records give built for it, and the batch's log names it.
 
 **Creating a Postprocessing Plugin:**
 
 .. code-block:: python
 
-    import os
-    from typing import Tuple
-
     from robovast.results_processing.postprocessing_plugins import BasePostprocessingPlugin
-    from robovast_data import Campaign
 
 
     class GoalDistance(BasePostprocessingPlugin):
-        """Write each run's final distance to the goal as ``goal_distance.csv``."""
+        """Hand over each run's final position as its ``goal_distance`` row."""
 
-        def __call__(self, results_dir: str, config_dir: str,
-                     frame: str = "base_link", **kwargs) -> Tuple[bool, str]:
-            poses = Campaign(results_dir).table(
-                "poses", columns=["config_name", "run_id", "timestamp", "frame",
-                                  "position.x", "position.y"])
-            poses = poses[poses["frame"] == frame]
-            written = 0
-            for (config_name, run_id), track in poses.groupby(["config_name", "run_id"]):
-                last = track.sort_values("timestamp").iloc[-1]
-                out = os.path.join(results_dir, str(config_name), str(int(run_id)),
-                                   "goal_distance.csv")
-                with open(out, "w", encoding="utf-8") as f:
-                    f.write("x,y\n")
-                    f.write(f"{last['position.x']},{last['position.y']}\n")
-                written += 1
-            return True, f"wrote goal_distance.csv for {written} run(s)"
+        tables = ("poses",)
+        outputs = ("goal_distance",)
+
+        def derive(self, data, runs, config_dir: str, frame: str = "base_link") -> dict:
+            poses = data.table("poses", columns=["config_name", "run_id", "timestamp",
+                                                 "frame", "position.x", "position.y"])
+            poses = poses[poses["frame"] == frame].sort_values("timestamp")
+            last = poses.groupby(["config_name", "run_id"], as_index=False).last()
+            return {"goal_distance": last.rename(columns={"position.x": "x",
+                                                          "position.y": "y"})[
+                ["config_name", "run_id", "x", "y"]]}
 
 **Register in pyproject.toml:**
 
@@ -1540,7 +1554,7 @@ parameter sets, is told their evaluations, and produces a final report. Strategi
 are algorithm-agnostic and share one config schema; only the per-strategy
 ``strategy_parameters`` block differs.
 
-Subclass ``robovast.search.strategy.SearchStrategy`` and implement the four
+Subclass ``robovast.search.strategy.SearchStrategy`` and implement the three
 abstract methods. Optionally set ``PARAMS_MODEL`` to a Pydantic model — the
 framework validates ``search.strategy_parameters`` against it and passes the
 parsed object as ``params``:
@@ -1565,10 +1579,6 @@ parsed object as ``params``:
            """Ingest the evaluations of the batch just run."""
            ...
 
-       def is_done(self) -> bool:
-           """True when the budget is exhausted / converged."""
-           ...
-
        def report(self) -> SearchReport:
            """Return the deliverable (ranked best, archive, Pareto front)."""
            ...
@@ -1576,6 +1586,17 @@ parsed object as ``params``:
 ``self.search_space``, ``self.objectives`` and the validated ``self.params`` are
 available on the instance. For single-objective strategies, ``self.objective_value(ev)``
 returns the sole objective sign-oriented so that **higher is always better**.
+
+``DIMENSION_TYPES`` names the ``search_space`` types the strategy can search; it is every type
+(``float``, ``int``, ``choice``, ``bool``) unless a strategy declares fewer. A dimension of any
+other type is refused by name -- by ``vast configuration validate`` and again when the strategy is
+built -- rather than met by the strategy mid-campaign.
+
+A strategy that runs out of proposals by itself sets ``ENDS_ITSELF = True`` and answers its
+``exhausted`` property True once it has proposed everything; the loop reads it after each batch is
+told and ends the search with stop kind ``exhausted``. Such a search needs no ``budget`` or
+``stopping``; any other is refused without one. When to stop otherwise is the controller's, not
+the strategy's: ``budget`` and ``stopping`` are evaluated centrally for every strategy.
 
 Register the class under ``robovast.search_strategies``; the key is the
 ``search.strategy`` name:
@@ -1595,8 +1616,9 @@ packaging, using ``strategy: ./search/my_strategy.py:MyStrategy`` (the same
 Add Extractor Plugin
 ^^^^^^^^^^^^^^^^^^^^^
 
-The *extractor* is the single, SUT-specific scoring step: it reads a parameter
-set's per-config result directory and returns named **objectives** (optimized)
+The *extractor* is the single, SUT-specific scoring step: it reads the rows the batch's
+``search.postprocessing`` steps handed over for a parameter set's runs, beside its per-config
+result directory, and returns named **objectives** (optimized)
 and **measures** (quality-diversity behavior axes; ignored by non-QD strategies).
 This is the one place system-under-test logic lives.
 
@@ -1613,13 +1635,16 @@ responsibility:
 
    class MyExtract(Extractor):
        # __init__(self, **params) is inherited; params land on self.params
+       requires_tables = ("metrics",)                   # no row for any run: NoSampleError
 
-       def extract(self, config_dir: Path) -> ExtractResult:
+       def extract(self, config_dir: Path, rows) -> ExtractResult:
            runs = completed_run_dirs(config_dir)        # helper: finished runs
+           metrics = rows["metrics"]                    # a row per run, named by run_id
+           worst = metrics["max_tilt"].max()
            failures = sum(1 for r in runs if _failed(r))
            return ExtractResult(
                objectives={"failure_rate": failures / max(len(runs), 1)},
-               measures={},                              # {} when unused
+               measures={"max_tilt": worst},            # {} when unused
            )
 
 ``objectives`` and ``measures`` are named dicts, so single- and multi-objective
@@ -1628,21 +1653,24 @@ declared objective must be a finite number: a NaN, an infinity or a non-number i
 when the result is read, naming the extractor and the configuration, because no strategy
 can compare it.
 
-Register under ``robovast.extractors`` (referenced by ``search.extract.plugin``),
-or load from a local file with ``extract.plugin: ./search/extract.py:MyExtract``:
+``vast config validate`` refuses an extractor whose ``extract`` takes no ``rows``, or that
+declares ``requires_run_files``, naming it. Register under ``robovast.extractors`` (referenced
+by ``search.extract.plugin``), or load from a local file with
+``extract.plugin: ./search/extract.py:MyExtract``:
 
 .. code-block:: toml
 
    [tool.poetry.plugins."robovast.extractors"]
    my_extract = "your_package.extractors:MyExtract"
 
-The extractor **reads** what a postprocessing plugin produced (e.g. per-run
-``metrics.csv``) — it does not compute raw metrics itself. Pair it with a
-postprocessing plugin (below) that writes ``metrics.csv`` from raw artifacts:
-list that plugin in ``search.postprocessing`` (run before extract) and/or in
-``results_processing.postprocessing`` (analysis), so search and the analysis
-notebooks read the same metrics. Postprocessing plugins load identically in both
-lists — by entry-point name or a local ``./path.py:Class`` file reference.
+The extractor **reads** what a postprocessing step handed over (e.g. the ``metrics`` rows)
+— it does not compute raw metrics itself. Pair it with a step (below) that hands those rows
+over from raw artifacts: list it in ``search.postprocessing`` (run before extract) and/or in
+``results_processing.postprocessing`` (analysis), so search and the analysis notebooks read
+the same metrics. What a batch's steps handed over is kept as the search's trace
+(``_search/``, read as ``search.<table>``); at the campaign's end the same step leaves each
+run its own ``<table>.csv``. Postprocessing plugins load identically in both lists — by
+entry-point name or a local ``./path.py:Class`` file reference.
 
 
 .. _campaign-store:
@@ -1662,11 +1690,11 @@ batch per ask/tell round.
 Schema
 ^^^^^^
 
-``robovast.common.store.CampaignStore`` is a thin wrapper over seven tables: the five below, plus ``node`` (one row per
+``robovast.common.store.CampaignStore`` is a thin wrapper over eight tables: the six below, plus ``node`` (one row per
 cluster node a job ran on, keyed by a hash of its name) and ``container_failure`` (one row per
 container restart the runner saw under a job)::
 
-    campaign (1) --< batch (1) --< unit (one per param set / config) (1) --< run (one per repetition)
+    campaign (1) --< stage (search only) (1) --< batch (1) --< unit (one per param set / config) (1) --< run (one per repetition)
     campaign (1) --< job  (one per execution job)  ...............<  run (via run.job_id)
 
 * **campaign** — ``mode`` (``batch``/``search``), ``config_dir`` (base directory
@@ -1690,8 +1718,20 @@ container restart the runner saw under a job)::
   because sysinfo is written by the *job*, the unit that ran on a host, and its run
   reaches it through the run dir's ``job`` symlink. ``job_dir`` is campaign-relative (``_jobs/batch-0/job-3``), or the
   run's own directory for an older layout that wrote sysinfo beside the run.
+* **stage** — one stage of a search (:doc:`search`, "A search in stages"); a search without
+  ``stages:`` has one, named ``search``. Every stage of the file has its row from launch, with
+  ``outcome`` ``not_run`` until it starts, so a campaign that ends early records the stages that
+  never ran. ``over_json`` and ``space_json`` are the dimensions it searched and their domains as
+  searched, ``point_json`` the values it stood on for every other dimension, ``within`` and
+  ``region_from_json`` the region it read. ``answer_json`` and ``region_json`` are what it
+  selected and the region it left, with the rule that produced them -- or, on a stage whose
+  condition failed, the rule and what it saw. ``stop_kind``/``stop_reason`` are what ended the
+  stage, ``batches``/``evaluations``/``runs`` what it spent, ``definition_digest`` a hash of its
+  resolved definition and of the point it stood on. A store from before schema 17 has its search
+  campaigns migrated to one ``search`` stage holding every batch.
 * **batch** — one ask/tell round (search), or the single batch (``idx=0``) of a
-  batch-mode campaign. ``asked`` is how many parameter sets the strategy proposed, and
+  batch-mode campaign. ``stage_id`` is the stage that proposed it (NULL in batch mode); ``idx``
+  counts across the whole campaign, not per stage. ``asked`` is how many parameter sets the strategy proposed, and
   ``recalls_recorded`` is 1 on every batch whose recalled cells have rows (NULL on one
   written before schema 14). ``complete`` is 1 once every unit of the batch is recorded;
   NULL on a batch still running or interrupted, whose units are not what it ended with.
@@ -1710,6 +1750,18 @@ container restart the runner saw under a job)::
   within the config dir — so it is **not unique on its own**; ``config_name`` lives
   on ``unit``. ``job_id`` points at the job it ran in. A run whose ``test.xml`` is
   missing or unparseable is still recorded, as ``unknown`` — never dropped.
+
+A search runs as a line of stages (:mod:`robovast.search.stages`; a search without
+``stages:`` is one). ``CampaignController._run_search`` declares every stage's row, then for each
+stage builds its strategy, stop conditions and repetition policy from the stage's
+``SearchConfig`` -- its own dimensions, over their declared domains or the region it searches
+within -- runs the ask/evaluate/tell loop, and applies its ``answer`` and ``region`` through
+:mod:`robovast.search.chain` to its own cells. Each cell has two forms: the strategy proposes and
+is told it over the stage's dimensions only, because strategies key their bookkeeping on
+``ParamSet.id``, which is a hash of the values; composition, the ``unit`` row, the result
+directory and recall use it over every dimension, completed with the point the stage stands on.
+The evaluator scores every objective any stage reads, so a cell recalled by a later stage carries
+that stage's objective, and ``unit.objective`` is the proposing stage's.
 
 These rows are also a search's checkpoint: ``search.history.recorded_batches`` reads the
 complete batches back into the ``ask``/``tell`` sequence a resumed strategy is re-driven
@@ -2262,6 +2314,47 @@ service pod"), which passes an already-encoded response through.
 prefixes to a running ``vast serve`` (``ROBOVAST_SERVICE_URL`` to retarget), keeping the
 browser same-origin for hot-reload development.
 
+**Phones: two questions, one hook.** ``lib/compact.ts``'s ``useCompact()`` answers whether the
+screen is *compact* (below 600 px wide, or 500 high) and whether the pointer is *coarse*, and the
+two are kept apart on purpose: compactness decides layout (the overlay sidebar behind the app
+bar in ``App.tsx``, wrapping rows, stacked columns), coarseness decides touch (sizes and taps).
+Touch sizes are the theme's (``theme.ts``): under ``@media (pointer: coarse)`` buttons, tabs, list
+entries and text fields are at least 44 px, and chips, checkboxes, switches and radios grow an
+invisible 44 px hit area instead of their drawing; tooltips open on a tap. A component whose own
+``sx`` sets a smaller ``minHeight`` would override that, so it uses ``denseHeight(px)``. A page
+that fills the screen reads its height from ``--page-height``, which ``App`` sets for the shell it
+draws. The run view on a compact screen is ``PanelHost``'s ``StackedPanels``: the pure
+``lib/panels/stackedLayout.ts`` reads the declared specs as a stage, edge bars and tabs, and the
+``.vast`` keeps one layout.
+
+**The installable app.** ``frontend/ui/pwa.ts`` is a build-only Vite plugin that emits the web app
+manifest (colours from ``colors.ts``), the icons, and ``sw.js``, built from ``src/sw/worker.ts``
+with esbuild and the precache list and build id written in. The icons are the one part the build
+cannot draw itself, having no SVG renderer: ``npm run icons`` (``icons/render.ts``) renders them
+from ``public/favicon.svg`` with Playwright's Chromium into ``frontend/ui/icons/``, beside a
+fingerprint of the mark, ground and sizes they were drawn from, and they are committed. The build
+recomputes the fingerprint and refuses to run when it differs (``readIcons``), so a changed mark
+cannot ship stale icons. The plugin also adds the page's manifest link (with credentials, so the
+sign-in gate needs no exception) and the iOS tags. The precache list is the entry chunk, its static
+imports and their CSS, from the bundle itself (``shellFiles``). The worker's policy is
+``src/sw/shell.ts``, pure and tested: only a listed GET is served from the cache, page loads go to
+the network with an offline page as the fallback, nothing else reaches ``respondWith``, and a new
+build's worker deletes every cache that is not its own. The build id the plugin writes in is a
+hash of the worker's code and of every cached URL with its bytes (``buildWorker``): the manifest and
+the icons keep their names from build to build, so a build that changes only them is a new worker too. ``worker.ts`` needs a worker's globals, so
+``tsconfig.json`` leaves it out and ``tsconfig.sw.json`` checks it (``npm run lint`` and
+``build`` run both). ``lib/appInstall.ts`` registers it in a secure context in a production build
+and keeps the state Admin reports; ``lib/browserNotify.ts`` posts through its registration when
+there is one. The file names both sides use are ``lib/pwaFiles.ts``.
+
+**The phone rig.** ``npm run e2e`` (``frontend/ui/e2e/``) is not a test suite and is not part of
+``npm test``: it serves a built ``dist/``, answers the API from fixtures, and drives Playwright's
+Chromium through every page with phone profiles and a desktop, reporting pages wider than their
+viewport and targets a finger cannot hit in a 44 px square. ``--touch``/``--mouse`` script the 3D
+scene, ``--pwa`` checks the app against a stand-in service with the sign-in gate (and
+``--pwa-next`` a second build taking over), and ``--strict`` fails on any of it. Run it before and
+after a layout change with ``--dist`` pointing at each build.
+
 .. _web-ui-hash-grammar:
 
 **Navigation is the URL hash, and nothing else holds it.** ``frontend/ui/src/lib/hashNav.ts``
@@ -2311,7 +2404,10 @@ Turning a selection into the tree's node id, and back, is ``resultsTree.ts``'s
 ``selectionNodeId`` / ``selectionOf``, beside the id builders themselves — the URL is a *third*
 builder of node ids, so it must not spell one itself. ``resolveSelection`` answers "does this
 campaign have this node, and which round is it in" from the rows the tree already loaded; because
-a finished campaign's runs are fixed, it is a ``useMemo`` and not a watcher.
+a finished campaign's runs are fixed, it is a ``useMemo`` and not a watcher. The Explorer resolves
+through ``resolveLoadedSelection``, which takes the address as given until the rows have arrived:
+resolved against no rows, every config and run of a link would be the campaign node, and the view
+writes its selection back.
 
 .. _frontend-tests:
 
@@ -2488,8 +2584,22 @@ a structured problem so the editor's live validation never 500s on in-progress Y
 **Config names for the launcher.** ``preview_configurations(wait=False)`` is the same
 preview without the wait: ``ServiceBase`` composes the ``.vast`` on a thread of its own, keyed
 by workspace, path and ``max_configs``, and each call answers ``composing`` (with a
-``StepProgress``), ``ready`` (the preview) or ``failed`` at once; a landed result is served
-until the ``.vast``'s mtime moves. Both it and a campaign's ``variation`` phase read their step
+``StepProgress``, or the image build it waits on in ``stage``), ``ready`` (the preview) or
+``failed`` at once. Either way the preview first runs
+``config_validation.check_before_composing`` -- the checks ``validate_project_file`` runs before
+its ``before_composing`` hook -- so a file with a problem of its own fails with
+``ProjectFileInvalid``, one validation-worded line per problem, before any image build starts
+or is waited on; the MCP tool runs it too for an address on its own host. A landed result is
+given once, unless the ``.vast``'s mtime has moved since, and the next call composes again:
+what it was composed from reaches past the ``.vast``, and the composition cache, which keys on
+all of it, decides what to recompute. The launcher therefore asks only when the file's content changes, not on every window focus. A
+search ``.vast`` previews one sample in it, marked ``search``. The config editor's Generate
+polls it through ``frontend/ui/src/lib/awaitPreview.ts`` and shows the stage while it runs.
+``robovast.client.preview.await_preview`` polls it for ``vast workspace preview`` and the MCP
+``preview_configurations`` tool, so both say what a preview waits on; the tool stops after
+``_PREVIEW_WAIT_S`` and answers ``composing`` with the call to repeat, and the repeated call
+takes the preview that landed in between. Both it and
+a campaign's ``variation`` phase read their step
 counter from the composition progress line through ``config_generation.parse_composition_step``,
 which a campaign publishes as ``Status.variation``. The launcher checks its filter against the names with
 ``frontend/ui/src/lib/configFilter.ts``, which matches as ``filter_configs_by_name`` does.
@@ -2513,8 +2623,9 @@ The two data-query ops — ``describe_campaign_data`` / ``query_campaign_data_sq
 ``RobovastInterface`` operations; the SQL goes through one shared, directory-based helper,
 :mod:`robovast.results_processing.data_query`, which hands it to the DuckDB engine of
 ``robovast-data`` (:mod:`robovast_data.engine`): a single ``SELECT``, the campaign's record as
-schema ``campaign``, file access confined to the campaign's ``.cache/tables/``, and the tables
-the statement names built first for the runs it narrows to. Every caller reuses it: the service
+schema ``campaign``, a search's trace as schema ``search``, file access confined to the
+campaign's ``.cache/tables/`` and ``_search/``, and the tables the statement names built
+first for the runs it narrows to. Every caller reuses it: the service
 methods resolve the campaign dir the same way (``campaign_dir`` under the results root), and
 the MCP tools reach it through the service — so CLI, MCP, and the web UI query results
 identically, and while a campaign is still running. User-declared plots (``visualization.results.data_browser.plots`` in the ``.vast``
@@ -2639,8 +2750,8 @@ splits across the two extension seams the same way costmap's does: the decoder's
 is fixed by :mod:`robovast_decode.registry`, not a plugin group) builds the raw
 ``nav2_behavior_tree`` transitions table from the recording, and ``robovast_nav``'s
 ``nav2_bt_tree`` postprocessing plugin (a ``robovast.postprocessing_commands`` entry point)
-reads that table, reconstructs structure from the BT **XML** nav2 ran and writes each run's
-``nav2_behaviors.csv`` — the ``nav2_behaviors`` table.
+reads that table, reconstructs structure from the BT **XML** nav2 ran and hands over the
+``nav2_behaviors`` rows — each run's ``nav2_behaviors.csv`` when the campaign ends.
 
 That table uses the **same schema as scenario_execution's** ``behaviors`` table, and that is the
 whole point: the built-in ``scenario_tree`` panel renders *any* tree expressible in it. So
@@ -2704,11 +2815,16 @@ never be passed through — flying the eye *and* the pivot along the cursor ray 
 with it the step size, constant. The same change makes a fixed far plane visible, so ``viewport.ts``
 sizes the frustum each frame to enclose the world's bounding sphere — measured from the *scene*, not
 from the pivot, which the wheel carries along and which is therefore constant by design.
+Fingers are ``touch.ts`` (a recogniser: tap, double tap, drag, and a pinch, pan and twist past dead
+zones) and ``touchNavigation.ts`` (what each moves: a pinch is the wheel's flight toward the
+fingers' midpoint, two fingers pan by ``panOffset`` and twist turn in place, one finger stays the
+orbit controls' rotate), both tested over synthetic pointer events.
 **Extractability rule: files in this directory import only
-``three`` — never ``@/…``** (see its README) — it is shared-candidate code, so all
-robovast-specific wiring lives in the two consumers, ``frontend/ui/src/panels/run_view/Scene3DPanel.tsx``
-and ``frontend/ui/src/panels/config/Scene3DPanel.tsx``. Both resolve the scene through
-``useSceneGeometry.ts``: the service compiles it on demand in the campaign's image and caches it
+``three`` — never ``@/…``** (see its README; ``imports.test.ts`` holds it) — it is shared-candidate
+code, so all robovast-specific wiring, the palette included, lives in the two consumers,
+``frontend/ui/src/panels/run_view/Scene3DPanel.tsx`` and
+``frontend/ui/src/panels/config/Scene3DPanel.tsx``. Both resolve the scene through
+``frontend/ui/src/lib/useSceneGeometry.ts``: the service compiles it on demand in the campaign's image and caches it
 per world (``GET /campaigns/{id}/scene`` asks, one ``POST .../scene/run`` builds; the config view
 uses the workspace's ``/workspaces/{id}/scene``). The run view's panel drives ``jointMap`` and
 ``basePose`` from the run's ``sim_poses`` and ``joint_states`` rows on the clock; the config
@@ -2778,7 +2894,11 @@ into rows; what is recorded and not tabulated is said per topic, with the reason
 WebM file with ``ffmpeg``, which must be installed where the table is built). A handler names
 the topics it reads; :func:`robovast_decode.decode.decode_bag` reads every mcap segment of a
 recording once, in order, and deserializes only a message some handler reads — once, however
-many read it. A segment still being written, or one a killed recorder left without its summary,
+many read it. Before a topic's messages, its readers are handed the topic's channel record
+(``Handler.channel``: the message encoding and the channel's metadata), so a handler whose
+messages carry values without their names (roqsim's ``cbor`` tracks) takes the names and the
+layout from there; a live session following a growing recording calls it the same way. A
+segment still being written, or one a killed recorder left without its summary,
 is read up to its last complete record (:mod:`robovast_decode.framing`). Every table is joinable
 on ``timestamp``, the bag's receive time, and carries ``campaign_id``, ``config_name`` and
 ``run_id`` in its own rows.
@@ -2792,11 +2912,11 @@ not skipped quietly: it is a row in the run's ``_recording`` table naming the to
 and the reason, beside every recorded topic's message count and bytes.
 
 **Derived tables** (:mod:`robovast_decode.derived`) come from a job's records rather than a
-single recording. A job runs one run, so :func:`~robovast_decode.derived.derive_job` builds them
-for that run, on its clock and marked against its trial window
-(:mod:`robovast_decode.run_slices`). A campaign whose job-link manifest points several runs at
-one job is refused (:class:`~robovast_decode.build.SharedJobError`): its job's records cannot be
-divided between them:
+single recording. :func:`~robovast_decode.derived.derive_job` builds them per run, on its clock
+and marked against its trial window (:mod:`robovast_decode.run_slices`). A job of one run gives
+that run all of its records; a job whose job-link manifest points several runs at it
+(``execution.runs_per_job``) gives each run its share, from its window's start up to the next
+run's start, and its infrastructure recording to none of them:
 
 * ``run_log`` — every container's stdout joined with ``/rosout``, one row per event, on the run's
   clock, with ``sim_time`` and ``in_window`` (:mod:`robovast_decode.run_log`);
@@ -2833,19 +2953,26 @@ JSONL carries: ``child_index``, ``type``, ``additional_detail``, ``feedback_mess
 numeric ``status`` column is derived in the reader from the status name, because those 1–4
 codes come from ``py_trees_ros_interfaces`` — plain py_trees ``Status`` values are strings.
 
-**The manifest is the catalogue** (:mod:`robovast_decode.tables`). A table is accumulated
-column-wise and written as ``.cache/tables/<table>/<config>/<run>.parquet``; ``.cache/MANIFEST.json``
-names, per table and run, exactly the files that make up that table, their schema, the source
-they were built from, the decoder version that wrote them, and — for a run with no rows, or
-only part of them — the reason. Files are written first and the manifest is replaced in one
-``rename`` under a lock, so a reader that arrives mid-rebuild sees the old set or the new one,
-never a mixture. A table already built for a run from the same source bytes by the same decoder
-version is left alone; a run that has grown since, a table not yet asked for, or anything another
-decoder version wrote is built again. A recording's source bytes include its definitions
-sidecar, and a query checks a final entry that carries a reason, and the recording report,
-against them once more (:func:`~robovast_decode.build.settled`): the sidecar is written after the
-run's verdict. ``robovast-decode build <campaign_dir>`` and
-``robovast-decode tables <campaign_dir>`` do the same from a shell, offline.
+**The catalog is segments, written once** (:mod:`robovast_decode.tables`). A table is accumulated
+column-wise and written as ``.cache/tables/<table>/<config>/<run>-<id>.parquet``; the catalog
+names, per table and run, exactly the files that make up that table, their schema, the source they
+were built from, the decoder version that wrote them, and — for a run with no rows, or only part of
+them — the reason. A build commits what it recorded for a run as a new segment under
+``.cache/segments/`` (the newest entry for a table and run wins), marks the run with it under
+``.cache/runs/``, and stores each schema once under ``.cache/schemas/``; a live session keeps its
+run's entries in ``.cache/live/``. Files are written first and the segment is renamed into place
+after them, so a reader that arrives mid-rebuild sees the old set or the new one, never a mixture,
+and no segment that exists is written again: a run's build and a read of one run cost what that
+run's entries cost, whatever the campaign holds, before compaction and after it
+(``tests/robovast_decode/test_catalog_cost.py``). Each build writes its run's file under a name of
+its own, so nothing that removes an earlier build's file removes a later one's. A table already
+built for a run from the same source bytes by the same decoder version is left alone; a run that
+has grown since, a table not yet asked for, or anything another decoder version wrote is built
+again. A recording's source bytes include its definitions sidecar, and a query checks a final entry
+that carries a reason, and the recording report, against them once more
+(:func:`~robovast_decode.build.settled`): the sidecar is written after the run's verdict.
+``robovast-decode build <campaign_dir>`` and ``robovast-decode tables <campaign_dir>`` do the same
+from a shell, offline.
 
 **The decoder's configuration** is the campaign's ``rosbags_*`` postprocessing entries (frames
 to resolve, topics to tabulate, ``require``, cameras to encode) and the containers it runs,
@@ -2869,7 +2996,7 @@ is built — the answer is the same, only the work differs. Before the query run
 finished run's entry is final, a run still going is looked at again, and what could not be built
 is reported with the answer by table and run, never dropped.
 
-The connection then sees every table as a view over the parquet files the manifest names for
+The connection then sees every table as a view over the parquet files the catalog names for
 the runs in scope — never a directory listing — plus ``runs`` (computed from ``campaign.db``,
 :mod:`robovast_decode.runs`), the ``campaign`` schema (:mod:`robovast_data.record`) and the views
 over them (``run_view``, ``config_view``, ``container_failure_view``, ``run_validity_view``,

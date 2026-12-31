@@ -17,6 +17,7 @@ matters is the argv the recorder receives, and no assertion on the script's text
 import os
 import shutil
 import subprocess
+import sys
 import textwrap
 from importlib.resources import files
 
@@ -137,13 +138,26 @@ def _fake_ros2(tmp_path, body: str) -> None:
     (bindir / "ros2").chmod(0o755)
 
 
-def _start(tmp_path, env: dict) -> subprocess.CompletedProcess:
-    """Run the shipped start function with the pidfile under *tmp_path*."""
+# Runs argv as a child subreaper that waits for that child only: an orphaned daemon is
+# reparented here and stays a zombie, as under a container's PID 1 that reaps nothing.
+_NON_REAPING_PARENT = (
+    "import ctypes, subprocess, sys\n"
+    "if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:\n"
+    "    sys.exit('PR_SET_CHILD_SUBREAPER refused')\n"
+    "sys.exit(subprocess.Popen(sys.argv[1:]).wait())\n")
+
+
+def _start(tmp_path, env: dict, *, reaped: bool = True) -> subprocess.CompletedProcess:
+    """Run the shipped start function with the pidfile under *tmp_path*; with ``reaped``
+    false, under a parent that leaves an exited daemon a zombie."""
     pidfile = tmp_path / "scenario_bag.pid"
     block = _recording_block().replace("/tmp/scenario_bag.pid", str(pidfile))
     script = "\n".join(["set -e", 'log() { echo "$*"; }', block, "start_scenario_recorder"])
+    argv = ["bash", "-c", script]
+    if not reaped:
+        argv = [sys.executable, "-c", _NON_REAPING_PARENT] + argv
     return subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, check=False, timeout=60,
+        argv, capture_output=True, text=True, check=False, timeout=60,
         env={"PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
              "RUN_OUTPUT_DIR": str(tmp_path / "out" / "cell" / "0"), **env})
 
@@ -183,11 +197,17 @@ def test_the_recorder_is_started_with_the_line_built_from_the_environment(tmp_pa
 
 
 @needs_ssd
-def test_a_recorder_that_exits_before_opening_its_bag_fails_the_run(tmp_path):
+@pytest.mark.parametrize("reaped", [
+    pytest.param(True, id="reaped"),
+    pytest.param(False, id="left-a-zombie", marks=pytest.mark.skipif(
+        not sys.platform.startswith("linux"), reason="a child subreaper is Linux's")),
+])
+def test_a_recorder_that_exits_before_opening_its_bag_fails_the_run(tmp_path, reaped):
     """A daemon that refused its arguments would otherwise leave a run that looks fine and has
-    no bag. Its complaint reaches the log (the daemon keeps the entrypoint's stdio)."""
+    no bag, whether its exit is reaped or it stays a zombie. Its complaint reaches the log (the
+    daemon keeps the entrypoint's stdio)."""
     _fake_ros2(tmp_path, 'echo "ros2 bag record: error: unrecognized arguments" >&2\nexit 2\n')
-    out = _start(tmp_path, {})
+    out = _start(tmp_path, {}, reaped=reaped)
     assert out.returncode == 1
     assert "ERROR: The scenario recorder (PID=" in out.stdout
     assert "exited before it opened" in out.stdout
@@ -203,6 +223,26 @@ def test_a_container_with_no_run_directory_starts_no_scenario_recorder_and_says_
     assert "start_scenario_recorder" in block
     assert rendered.index("start_scenario_recorder\n") < rendered.index("run_scenario ${RUNNER_CMD}"), \
         "the recorder is started before the runner"
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"OUTPUT_RESULT_PER_SCENARIO": "true"}, "this job holds several runs (execution.runs_per_job)"),
+    ({}, "no run directory (RUN_OUTPUT_DIR) outside a campaign job"),
+    ({"OUTPUT_RESULT_PER_SCENARIO": "true", "RUN_OUTPUT_DIR": "/out/cell/0"}, "STARTED"),
+])
+def test_a_job_of_several_runs_records_no_scenario_bag_and_says_why(env, said):
+    """A campaign job that names no run directory holds several runs; it is not told it ran
+    outside a campaign, and no recorder is started for it."""
+    rendered = render_entrypoint(cluster=True)
+    block = rendered[rendered.index('    if [ -z "${RUN_OUTPUT_DIR:-}" ]'):]
+    block = block[:block.index("    fi\n") + len("    fi\n")]
+    script = "\n".join(['log() { echo "$*"; }', "start_scenario_recorder() { echo STARTED; }",
+                        "ros2() { :; }", textwrap.dedent(block)])
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True,
+                         env={"PATH": os.environ["PATH"], **env})
+    assert said in out.stdout
+    if said != "STARTED":
+        assert "STARTED" not in out.stdout
 
 
 # -- stopping it: the cleanup scripts, in a pod and outside one ------------------------------------
@@ -260,3 +300,110 @@ def test_a_campaign_stages_the_preset_into_its_transient_dir(tmp_path, cluster):
     staged = out / "_transient" / MCAP_STORAGE_CONFIG
     assert staged.read_bytes() == \
         files("robovast.execution.data").joinpath(MCAP_STORAGE_CONFIG).read_bytes()
+
+
+# -- a job of several runs needs an image that gives each run its directory ----------------------
+
+# A stand-in for scenario-execution's resolve_simulation_class: the check's own handling of what
+# it returns and raises is under test here, the forms of a reference are scenario-execution's.
+_FAKE_RESOLVER = """
+import importlib
+
+
+class SimulationSpecError(ValueError):
+    pass
+
+
+def resolve_simulation_class(spec):
+    module, _, name = spec.partition(":")
+    try:
+        return getattr(importlib.import_module(module), name)
+    except Exception as error:
+        raise SimulationSpecError(f"cannot load {spec}: {error}") from error
+"""
+
+
+def _packing_check(tmp_path, env, *, marker, reset_args, simulation="fakesim:Sim",
+                   runner_base=None, resolver=True):
+    """The shipped check, against a fake scenario-execution and simulation on PYTHONPATH."""
+    pkg = tmp_path / "scenario_execution"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(_FAKE_RESOLVER if resolver else "")
+    if runner_base is None:
+        runner_base = "RUNNER_RESET_ARGS = ('output_dir',)\n" if marker else ""
+    (pkg / "scenario_execution_base.py").write_text(runner_base)
+    (tmp_path / "fakesim.py").write_text(
+        f"class Sim:\n    def reset(self, {reset_args}):\n        pass\n")
+    rendered = render_entrypoint(cluster=True)
+    start = rendered.index('    SIMULATION="${SIMULATION:-}"')
+    end = rendered.index("    # Behaviour tree status log", start)
+    script = "\n".join(['log() { echo "$*"; }', textwrap.dedent(rendered[start:end]),
+                        "echo PASSED"])
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
+                          env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path),
+                               "SIMULATION": simulation, **env})
+
+
+_PACKED = {"OUTPUT_RESULT_PER_SCENARIO": "true"}
+
+
+def test_a_job_of_several_runs_starts_on_an_image_that_gives_each_run_its_directory(tmp_path):
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None")
+    assert out.returncode == 0 and "PASSED" in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("marker, reset_args", [(False, "output_dir=None"), (True, "world=None")])
+def test_a_job_of_several_runs_fails_on_an_image_that_cannot(tmp_path, marker, reset_args):
+    """Without scenario-execution handing reset() an output_dir, or a simulation taking it,
+    every run's recording would land in the job's directory: the job fails, and says why."""
+    out = _packing_check(tmp_path, _PACKED, marker=marker, reset_args=reset_args)
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "cannot give each run its own directory" in out.stdout
+
+
+def test_a_scenario_execution_that_does_not_import_is_named_as_such(tmp_path):
+    """A scenario-execution that fails to import is not one lacking output_dir: the job
+    names the import error."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         runner_base="import a_dependency_that_is_missing\n")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "does not import here" in out.stdout, out.stdout
+    assert "a_dependency_that_is_missing" in out.stdout, out.stdout
+
+
+def test_a_scenario_execution_without_the_resolver_is_named_by_its_version(tmp_path):
+    """The simulation is resolved as the runner resolves it, by scenario-execution itself: one
+    older than the resolver fails the job saying so, not with an import error of its own."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         resolver=False)
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "older than 1.10.0" in out.stdout, out.stdout
+
+
+@pytest.mark.parametrize("simulation", ["missing_module:Sim", "fakesim:Missing"])
+def test_a_simulation_that_does_not_resolve_is_named_as_such(tmp_path, simulation):
+    """A reference that does not resolve is a wrong reference, not an image lacking the
+    capability: the job fails naming the reference and scenario-execution's reason."""
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation=simulation)
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert f"its simulation {simulation} does not resolve here (cannot load" in out.stdout, \
+        out.stdout
+
+
+@pytest.mark.parametrize("body", ["pass", "reset = 3"])
+def test_a_simulation_without_a_reset_is_named_as_such(tmp_path, body):
+    """A class with no reset() to inspect fails the job in one line naming the simulation,
+    not with a traceback."""
+    (tmp_path / "nosim.py").write_text(f"class Sim:\n    {body}\n")
+    out = _packing_check(tmp_path, _PACKED, marker=True, reset_args="output_dir=None",
+                         simulation="nosim:Sim")
+    assert out.returncode == 1 and "PASSED" not in out.stdout
+    assert "has no reset() to inspect" in out.stdout, out.stdout
+    assert "Traceback" not in out.stdout, out.stdout
+
+
+def test_a_job_of_one_run_is_not_checked(tmp_path):
+    out = _packing_check(tmp_path, {**_PACKED, "RUN_OUTPUT_DIR": "/out/cell/0"},
+                         marker=False, reset_args="world=None")
+    assert out.returncode == 0 and "PASSED" in out.stdout

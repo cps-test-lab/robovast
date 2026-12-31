@@ -113,7 +113,7 @@ def test_parts_built_apart_and_merged_answer_as_the_whole(campaign, tmp_path):
     assert report.compacted["poses"] == len(RUNS)
     manifest = read_manifest(str(campaign))
     assert compacted_runs(manifest, "poses") == {f"{c}/{r}" for c, r in RUNS}
-    assert not (campaign / ".cache" / "parts" / "0").exists()
+    assert not list((campaign / ".cache" / "parts" / "0").glob("*"))
     assert _answers(campaign) == _answers(whole)
 
 
@@ -121,3 +121,47 @@ def test_a_merge_with_a_part_missing_refuses(campaign):
     parts = plan_parts(str(campaign), runs_per_part=2)
     with pytest.raises(FileNotFoundError, match="part-1"):
         merge_parts(str(campaign), [(0, p.name) for p in parts])
+
+
+def test_clearing_the_tables_sweeps_what_a_build_that_died_left(campaign):
+    from robovast.results_processing.campaign_tables import clear_tables
+
+    planned = campaign / "_execution" / "table_parts" / "abcdef-g0-p0.json"
+    planned.parent.mkdir(parents=True, exist_ok=True)
+    planned.write_text('{"runs": [], "jobs": []}')
+    delivered = campaign / ".cache" / "parts" / "0" / "abcdef-g0-p0" / "segments"
+    delivered.mkdir(parents=True)
+    (delivered / "x.json").write_text("{}")
+    clear_tables(str(campaign))
+    assert not (campaign / "_execution" / "table_parts").exists()
+    assert not (campaign / ".cache" / "parts").exists()
+
+
+def test_a_run_planned_alone_takes_the_runs_that_shared_its_job_into_its_part(tmp_path):
+    """A run of a job several runs held is planned with its job-mates, so the pod building its
+    part takes its own share of the job's records, as the campaign built whole does."""
+    from robovast.results_processing.table_parts import adopt_parts, plan_units
+    from robovast_decode.build import build
+    from tests.robovast_data.conftest import write_store
+    from tests.robovast_decode.conftest import make_campaign
+
+    campaign = make_campaign(tmp_path / "camp" / "nav-2026-01-01-00000000",
+                             runs=(("cfg", 0), ("cfg", 1)), shared_job=True)
+    write_store(campaign, {"cfg": {"params": {}, "runs": {0: "passed", 1: "passed"}}})
+    whole = tmp_path / "reference" / campaign.name
+    shutil.copytree(campaign, whole, symlinks=True)
+    build(str(whole), tables=["run_log"])
+
+    units = plan_units(str(campaign), keys=["cfg/0"])
+    assert [u.runs for u in units] == [["cfg/0", "cfg/1"]]
+    part = units[0]
+    part.name = "part-1"
+    write_part(str(campaign), part)
+    staged = _stage(campaign, part.name, tmp_path / "stage")
+    out = build_part(str(staged), ["run_log"], workers=1, generation=0, name=part.name,
+                     out=str(tmp_path / "out"), compact=False)
+    _deliver(out, campaign)
+    assert adopt_parts(str(campaign), [(0, part.name)], only=["cfg/0"]) == ["cfg/0"]
+    query = "SELECT count(*) n FROM run_log WHERE run_id = 0"
+    assert (Campaign(str(campaign), workers=1).sql(query).to_dict("records")
+            == Campaign(str(whole), workers=1).sql(query).to_dict("records"))
