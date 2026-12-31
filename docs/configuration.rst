@@ -27,7 +27,7 @@ A ``.vast`` configuration file has the following top-level structure:
        ...
    execution:
      ...
-   search:                       # optional; see Search
+   search:                       # optional; see Search Section
      ...
    results_processing:
      ...
@@ -75,10 +75,11 @@ act on. The step, applied the same way to ``search.postprocessing``:
 * ``execution.local`` is removed. It held the overrides of a run on a developer's Docker, and a
   campaign runs on a cluster, where the block applied to nothing.
 
-**Version 5 → 6.** A job is one run, so ``execution.runs_per_job`` is gone and
-``execution.timeout`` is the budget of one run. A file that packed ``k`` runs behind
-``timeout: T`` gets ``ceil(T / k)`` per run, the share it allotted each; at ``runs_per_job: 1``
-the key is dropped and ``timeout`` is left as written.
+**Version 5 → 6.** ``execution.timeout`` is the budget of one run, not of a job. A file that
+packed ``k`` runs behind ``timeout: T`` gets ``ceil(T / k)`` per run, the share it allotted
+each; at ``runs_per_job: 1`` the timeout is left as written. ``runs_per_job`` is kept under
+``mode: base``, which still packs runs (:ref:`runs_per_job <config-runs-per-job>`), and dropped
+under every other mode, where the current schema refuses packing: there each run is a job.
 
 **Version 6 → 7.** The top-level ``general:`` section is removed: nothing in robovast read it,
 and a variation plugin is constructed without it. The step drops the section, and a current
@@ -716,10 +717,9 @@ Two things are refused rather than left to go wrong quietly:
 * a source declared on the ``simulation`` or ``scenario`` container — their configuration is
   addressed by ``sim:`` and ``scenario:``, and two channels addressing one surface is how
   they come to disagree;
-* a destination on the ``env`` carrier naming a variable RoboVAST sets for itself
-  (``CAMPAIGN_ID`` and its siblings). ``execution.env`` refuses these already; this carrier
-  reaches the same environment by a different route, so it is guarded against the same set
-  rather than becoming a way around the rule.
+* a destination on ``env``, a source name reserved for the environment: no execution backend
+  delivers an environment per configuration, so a factor written there would not vary. It is
+  refused before any variation runs; a campaign-wide value goes in ``execution.env``.
 
 A source whose path would land on a file the run itself owns at ``/config`` — the
 entrypoint, the scenario, a parameter document — is refused at composition, naming the set.
@@ -742,7 +742,8 @@ What is checked before anything runs
 
 Every destination is resolved against the declared source and checked against the file
 itself, at composition — the component that owns the schema is the one that says what is
-addressable. A configuration's fixed ``sut:`` block is checked exactly as a factor is: a
+addressable. A configuration's fixed ``sut:`` block is checked exactly as a factor is, with
+the factors and before any variation runs, whether or not the campaign declares a source: a
 mapping format's assignment *creates* the path it is given, so an unchecked misspelling
 would write a key the stack never reads, in a cell that runs and reports normally.
 
@@ -966,9 +967,12 @@ Every block takes the same keys:
    included. Declaring this key alone is enough to make RoboVAST build the image. Full story:
    :ref:`ROS packages built from source <ros-packages>`.
 ``command``
-   What the container runs. Omitted for the roles RoboVAST drives itself — the scenario
-   runner, and a sidecar's scenario-execution server (which is what makes it drivable
-   from a scenario with ``remote()``). Required for an ad-hoc container.
+   What the container runs. Omitted for a sidecar RoboVAST drives itself, which then runs a
+   scenario-execution server (what makes it drivable from a scenario with ``remote()``).
+   Required for an ad-hoc container. **Refused on** ``scenario``, which always runs
+   scenario-execution on ``scenario_file``, and on a ``simulation`` stepped inside it
+   (a backend with ``mode: base``): a program a run needs is started from the scenario
+   (``run_process``) or given a container of its own.
 ``resources``
    ``cpu`` / ``memory``, per container. See :ref:`resources <config-resources>`.
 ``backend``
@@ -1139,21 +1143,29 @@ runs_per_job
 
 **Required:** No (default: ``1``)
 
-How many of a configuration's runs one job holds. A **run** is one configuration executed at
-one run number (one scenario execution); a **job** is one unit of dispatch -- one Kubernetes
-Job, with its own pod, its own simulator process and its own ``/config``.
+How many runs one job holds. A **run** is one configuration executed at one run number (one
+scenario execution); a **job** is one unit of dispatch -- one Kubernetes Job, with its own pod,
+its own simulator process and its own ``/config``.
 
 **Leave it at 1.** That is the right value for nearly every campaign: each run is a job of
 its own, and a job's bring-up is a small part of a run that drives a robot stack for minutes.
 The exception is narrow: a stepped in-process simulator (``mode: base``) whose runs are
 cheap beside the job's bring-up -- physics trials of a few seconds, hundreds of them -- where
 a job per run would spend most of the campaign scheduling pods. There, ``runs_per_job: N``
-runs up to ``N`` of a configuration's runs one after another in one simulator process,
-reset between them, so the simulator is built once per job rather than once per run.
+runs up to ``N`` runs one after another in one simulator process, reset between them, so the
+simulator is built once per job rather than once per run.
 
-- A job never holds more than one configuration: it holds one world and one configuration's
-  files. ``N`` is an upper bound on a configuration's runs per job, so a campaign of ``runs: 50``
-  and ``runs_per_job: 20`` dispatches three jobs per configuration.
+- A job holds runs of configurations **whose pod would be the same**: the same resolved
+  simulator block (world, command, environment, overrides document), the same image, the same
+  recorder settings, and no file staged by the configuration itself. Configurations that
+  differ only in their scenario parameters therefore share. A group's runs are laid out
+  configuration after configuration and cut into jobs of ``N``, so a job changes configuration
+  as rarely as the cut allows: two such configurations at ``runs: 50`` and ``runs_per_job: 20``
+  dispatch five jobs, the third holding the last ten runs of the first configuration and the
+  first ten of the second.
+- A configuration that **stages a file of its own** -- a variation writing a per-cell file to
+  ``/config/<deploy path>`` -- keeps jobs of its own, since no run may see another cell's file.
+  So does a configuration whose world or overrides differ from every other's.
 - **Refused with any mode but** ``base`` when the configuration is validated: under ``ros2``
   the simulator is another container, started once with one world and told nothing per run, so
   it cannot be reset per run or told where each run writes; ``auto``, the default, is resolved
@@ -1167,7 +1179,10 @@ reset between them, so the simulator is built once per job rather than once per 
 - **It needs an image that gives each run its own directory:** a scenario-execution that
   hands the simulation's ``reset()`` each scenario's ``output_dir``, and a simulation whose
   ``reset()`` takes it. A job of several runs on any other image fails at its start, saying
-  so, rather than putting every run's recording into the job's directory.
+  so, rather than putting every run's recording into the job's directory. The check resolves
+  ``simulation`` with the image's scenario-execution, as its runner does, without instantiating
+  it, which takes scenario-execution 1.10.0 or later; a reference that does not resolve fails
+  the job naming the reference.
 
 Every other per-run artifact is written per run by the process that owns it -- ``test.xml``,
 the behaviour log, the simulator's recording -- so results are keyed by configuration name and
@@ -1177,30 +1192,37 @@ the derived tables give each run its own share, from the start of its trial wind
 start of the run after it (:ref:`results-derived-tables`), and the ``job`` table has one row
 the runs point at.
 
-**Packing changes what the runs are.** The runs of one job are successive episodes of one
-simulator process, not independent starts:
+**Packing changes what the runs are.** The runs of one job run one after another in one
+simulator process, not as independent starts:
 
 - A simulator that draws its seed per process draws it once per job. The job's runs report the
   same seed, a run's noise depends on its position in the job, and the same campaign with
   another ``runs_per_job`` draws other samples.
 - A simulator given a fixed seed gives identical runs at ``runs_per_job: 1``, and runs that
-  differ by episode when packed.
-- A run cannot be replayed from its seed alone; the simulator's own recording says which
-  episode it was.
+  differ by their position in the job when packed.
+- A run cannot be replayed from its seed alone; the simulator's own recording says where in its
+  job it ran.
 
 A run that crashes the job's simulator process ends the job: the runs after it in that job do
 not run. A packed job that is interrupted after some of its runs landed is created again whole
 when the campaign is re-entered; the runs it had produced are produced again.
 
-``validate_project``, ``preview_configurations``, ``vast workspace validate`` and
-``vast workspace preview`` report the job count beside the trial count (``jobs``), so what a
+**A scenario must not reset the simulation once it records.** A scenario that needs several
+trials gets several runs (``runs``, and ``runs_per_job`` for a stepped one). A run whose simulator
+recording was reset has no simulator tables, and the build says why
+(:ref:`a reset fails the simulator tables <results-simulator-reset>`).
+
+``validate_project``, ``preview_configurations``, ``vast config info``, ``vast config
+validate``, ``vast workspace validate`` and ``vast workspace preview`` report the job count
+beside the trial count (``jobs``) and, when runs are packed, one line per pod group
+(``pods``): which configurations share a pod, and for one that keeps its own, why. What a
 campaign dispatches as is known before it starts.
 
 .. code-block:: yaml
 
    execution:
      mode: base
-     runs_per_job: 50   # fifty short trials of one configuration per job, one simulator build
+     runs_per_job: 50   # fifty short trials per job, one simulator build
 
 scenario_file
 ^^^^^^^^^^^^^
@@ -1219,11 +1241,16 @@ Path to the OpenSCENARIO 2 scenario file (``.osc``), relative to the ``.vast`` c
 simulation
 ^^^^^^^^^^
 
-**Type:** String (``module:Class``)
+**Type:** String (``module:Class``, or ``path/to/file.py`` with or without ``:Class``)
 
 **Required:** No
 
-Simulation backend passed to scenario-execution as ``--simulation <module:Class>``. Required by scenarios that use ``wait_for_simulation_end()`` (e.g. MagBotSim); omit it for ROS/Gazebo scenarios that bring their own simulation.
+Simulation backend passed to scenario-execution as ``--simulation``, in either form it accepts: an
+importable ``module:Class``, or a Python file in the container (``/config/<path>`` for a file
+staged with ``run_files``), whose single class is taken when no ``:Class`` names one. Set it
+when scenario-execution is to step the simulation itself; a simulator backend supplies its own
+where it is stepped, and a scenario whose simulator runs on its own (a ROS stack with Gazebo)
+omits it.
 
 .. code-block:: yaml
 
@@ -1334,23 +1361,40 @@ seconds wants (see :ref:`one clock per run <run-clock>`); the default is rosbag2
 hidden, rosbag2 drops a hidden topic even when ``topics`` names it, and the
 ``action_<name>_feedback``/``_status`` tables are read from exactly those.
 
-``topics: all`` -- the default -- leaves out the simulator's **on-demand streams**: what the
-simulator renders only while something subscribes, such as a camera image, a depth image and
-their compressed forms. A recorder of every topic is such a
-subscriber, so recording them would make the simulator render each one every frame whether or not
-the stack under test reads it. Which streams those are is the simulator's to say
-(:ref:`on_demand_streams <simulators>`), for each configuration's world and overrides, and it is
-asked when the campaign is composed, in the campaign's own image; a campaign that cannot get the
-answer does not start. Every run of a configuration therefore records the same topic set, and
-``<config>/_config/recording.config`` lists what was left out and why. Sensor streams the
-simulator does not render, such as ``/scan``, ``/odom`` or ``/imu``, stay in the bag, as does
-everything that exists only in ROS: the stack's commands, plans, transforms and ``/clock``.
+``topics: all`` -- the default -- leaves out what the simulator gives otherwise. Its
+**on-demand streams**: what it renders only while something subscribes, such as a camera
+image, a depth image and their compressed forms; a recorder of every topic is such a
+subscriber, so recording them would make the simulator render each one every frame whether or
+not the stack under test reads it. And, for a simulator that records what it published (roqsim),
+every topic its **own recording gives**: kept as published (``stored``: ``/odom``, ``/scan``,
+``/imu``) or drawn again from the recorded state (``rebuilt``). Their tables are read from that
+recording under the names they have from a bag (``rosbag2_odom``), cut to the span the live bag
+covers, once that bag is closed; their ``timestamp`` is the simulator's stamp on the live bag's
+clock -- its wall time, mapped through the recording's clock, when the bag logs wall time --
+where a bag logs the recorder's receipt. A run stopped while the simulator recorded leaves its
+recording open: the tables of the topics its live bag left out to it fail, naming why.
+The run's **whole bag** is written on request (:ref:`results-export`). Which streams those are
+is the simulator's to say (:ref:`on_demand_streams <simulators>`), for each configuration's
+world and overrides, and it is
+asked when the campaign is composed, in the campaign's own image -- the one it builds, when its
+simulator container adds packages; a campaign that cannot get the answer does not start. A
+preview through the service builds that image first when it is not built yet, a validation
+starts that build and reports the question unchecked until it is done, and composing without a
+service refuses such a campaign rather than asking another image. Every
+run of a configuration therefore records the same topic set, and
+``<config>/_config/recording.config`` lists what was left out, how each is given
+(``given_as``: ``stored``, ``rebuilt`` or ``on_demand``) and why. What the simulator publishes
+and does not give otherwise stays in the bag, as does everything that exists only in ROS: the
+stack's commands, plans and ``/clock``, and ``/tf`` and ``/tf_static``, which the stack's own
+publishers share. A frame, a point cloud or a notebook's ``frames()`` of a topic left out answers
+by saying so and naming the export that writes the run's whole bag.
 
-A stream the campaign names is recorded: listed or matched under ``topics``, or named by a
-``rosbags_*`` entry or a camera panel. ``validate_project`` with its world check names the
-streams a configuration leaves out, and each one the campaign records anyway. To record
-everything, on-demand streams included, list a regex matching every topic
-(``topics: ['^/']``). ``exclude`` and ``exclude_types`` apply either way.
+A drawn stream the campaign names is recorded: listed or matched under ``topics``, or named by
+a ``rosbags_*`` entry or a camera panel. A stored one a ``rosbags_*`` entry names is left out
+all the same: its table is read from the recording. ``validate_project`` with its world check
+names what a configuration leaves out, and each drawn stream the campaign records anyway. To
+record everything, list a regex matching every topic (``topics: ['^/']``). ``exclude`` and
+``exclude_types`` apply either way.
 
 ``roqsim`` is the simulator's own recording (``<run>/roqsim_bag``): the capture rate, and which
 tracks it holds as patterns over ``<entity>/<body-or-joint>`` — ``robot/**`` is all of an entity,
@@ -1917,6 +1961,39 @@ An archived campaign carrying either key still reads, retriggers and seeds a wor
 keys never affected its run, so they are dropped from the copy with a log line.
 
 
+Search Section
+--------------
+
+**Type:** Mapping
+
+**Required:** No
+
+A ``search:`` block makes the campaign an iterative search instead of a batch, and is mutually
+exclusive with ``configuration:``. Everything it holds is described in :doc:`search`; this is
+the list of its keys.
+
+``strategy``, ``strategy_parameters``
+   How the next cells are chosen. Required without ``stages``.
+``search_space``
+   Every dimension of the search: ``{type: float|int|choice|bool, ...}``. With ``stages``, a
+   dimension may carry ``initial``, the value it stands at before a stage searches it: a value
+   of its type, which may lie outside its domain. ``initial`` is refused where nothing reads it.
+``variations``, ``parameters``
+   The variation template; a ``$name`` marker is the dimension's value in each run.
+``postprocessing``, ``extract``, ``objectives``
+   How a cell is measured and what is optimized.
+``per_batch``, ``repetitions``, ``seed``
+   Cells per batch, runs per cell, the seed every strategy is built with.
+``budget``, ``stopping``
+   When the search ends. Required unless the strategy ends by itself (``grid``).
+``stages``
+   The search as a line of stages, run in the file's order, each naming the dimensions it
+   searches (``over``), its ``strategy`` and how it ends, and optionally its own
+   ``objectives``, ``per_batch`` and ``repetitions``, the region it searches (``within``), the
+   one cell it selects (``answer``) and the region it leaves (``region``). With ``stages``,
+   ``strategy``, ``strategy_parameters``, ``budget`` and ``stopping`` belong to the stages and
+   are refused here.
+
 Results Processing Section
 --------------------------
 
@@ -1967,7 +2044,8 @@ every run, and a table per recorded topic.
 the run's own, ``logs/rosout_bag`` for the job's infrastructure recording):
 
 - ``rosbags_tf_to_csv``: the ``poses`` table — TF resolved against ``map``, one row per frame
-  per sample. ``frames`` is a list of child frame names, or ``all`` for every child frame that
+  per sample, at the sample's own stamp: one that cannot be placed when it arrives waits for the
+  transforms that bracket it, so the rows do not depend on how publishers were interleaved. ``frames`` is a list of child frame names, or ``all`` for every child frame that
   resolves against ``map`` (default ``[base_link]``; with no entry at all, every frame is
   resolved). ``all`` is for the web :ref:`Run view <run-view>`'s 3D panel, which animates one
   scene body per frame: a world with people or movable props has a frame per skeleton bone and
@@ -2061,12 +2139,16 @@ the run's own, ``logs/rosout_bag`` for the job's infrastructure recording):
 - ``command``: run a script. Required ``script`` (a path relative to the ``.vast``, copied into
   the campaign's ``_config/`` so a re-run finds it); optional ``args`` (list).
 - ``nav2_bt_tree`` (requires the ``robovast_nav`` package): reconstruct nav2's behavior tree by
-  parsing the BT XML nav2 ran and joining it with the ``nav2_behavior_tree`` table, writing each
-  run's ``nav2_behaviors.csv`` — the ``nav2_behaviors`` table — in the same schema as the
-  ``behaviors`` table, so the Run view's tree panel renders it. Required ``bt_xml`` (path,
-  relative to the config dir, to the BT XML — must match ``bt_navigator``'s
-  ``default_nav_to_pose_bt_xml``). A run whose file is newer than ``bt_xml`` is left as it is
-  unless postprocessing runs with ``--force``.
+  parsing the BT XML nav2 ran and joining it with the ``nav2_behavior_tree`` table, handing over
+  the ``nav2_behaviors`` rows — each run's ``nav2_behaviors.csv`` when the campaign ends, the
+  search's trace during a search — in the same schema as the ``behaviors`` table, so the Run
+  view's tree panel renders it. Required ``bt_xml`` (path, relative to the config dir, to the BT
+  XML — must match ``bt_navigator``'s ``default_nav_to_pose_bt_xml``).
+
+A step listed in ``search.postprocessing`` must hand its rows over (it names the tables it
+produces and returns their rows, :ref:`extending-postprocessing`); ``vast config validate``
+refuses one that does not, naming it, and names a parameter a step that hands rows over does
+not take -- ``nav2_bt_tree`` takes ``bt_xml`` and nothing else.
 
 To list the installed steps and their parameters:
 

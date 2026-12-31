@@ -39,7 +39,7 @@ results_processing:
   # local-file postprocessing plugin (the same one the search uses), so the
   # analysis notebooks have per-run metrics.
   postprocessing:
-  - search/metrics.py:QuadMetrics       # per-run metrics.csv (analysis + extract)
+  - search/metrics.py:QuadMetrics       # per-run metrics.csv (analysis)
   - analysis/render.py:DescentVideo     # per-run descent.gif for the run notebook
 visualization:
   results:

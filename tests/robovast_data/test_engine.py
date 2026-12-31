@@ -2,20 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """SQL over campaign directories: tables built when named, answered by a locked connection."""
 
-import json
-
 import pytest
 import yaml
 
 import robovast_decode
 from robovast_data import Engine, QueryError, Scope
 from robovast_decode import build as decode_build
+from robovast_decode.tables import clear_catalog, live_update, manifest_lock, read_manifest
+from tests.robovast_decode.conftest import is_run_file, run_table_file
 
 from .conftest import nav_campaign, write_store
 
 
 def _manifest(campaign):
-    return json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    return read_manifest(str(campaign))
 
 
 def _built(campaign, table):
@@ -56,6 +56,14 @@ def test_a_run_scope_sees_and_builds_its_run_only(campaign):
     assert engine.arrow("SELECT config_name FROM runs").to_pylist() == [
         {"config_name": "cfg-b"}]
     assert engine.arrow("SELECT count(*) AS n FROM run_view").column("n")[0].as_py() == 1
+
+
+def test_a_narrow_scope_on_a_campaign_with_no_runs_answers_empty(tmp_path):
+    root = tmp_path / "c"
+    root.mkdir()
+    write_store(root, {})
+    engine = Engine([Scope(str(root), "cfg", 0)], workers=1)
+    assert engine.arrow("SELECT config_name FROM runs").to_pylist() == []
 
 
 def test_several_campaigns_are_one_query_with_their_ids(tmp_path):
@@ -208,10 +216,9 @@ def _two_parts(campaign, key="cfg-a/0"):
     from robovast_decode.live import Batch, PartWriter
 
     decode_build.build(str(campaign), tables=["poses"], runs=[key])
-    rows = pq.read_table(campaign / ".cache" / "tables" / "poses" / "cfg-a" / "0.parquet")
-    manifest = _manifest(campaign)
-    del manifest["tables"]["poses"]["runs"][key]
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    rows = pq.read_table(run_table_file(campaign, "poses", "cfg-a", 0))
+    with manifest_lock(str(campaign)):
+        clear_catalog(str(campaign))                # the run as a live session finds it
     (run,) = [r for r in find_runs(str(campaign)) if r.key == key]
     writer = PartWriter(str(campaign), run)
     half = rows.num_rows // 2
@@ -239,13 +246,13 @@ def test_a_live_entry_is_read_from_its_parts_and_not_rebuilt(campaign, monkeypat
 
 def test_a_stale_live_entry_is_rebuilt_whole_and_its_parts_removed(campaign):
     total = _two_parts(campaign)
-    manifest = _manifest(campaign)
-    manifest["tables"]["poses"]["runs"]["cfg-a/0"]["live"] -= 1000
-    (campaign / ".cache" / "MANIFEST.json").write_text(json.dumps(manifest))
+    with live_update(str(campaign), "cfg-a/0") as live:
+        live["tables"]["poses"]["runs"]["cfg-a/0"]["live"] -= 1000
     engine = Engine([Scope(str(campaign), "cfg-a", 0)], workers=1)
     assert engine.arrow("SELECT count(*) AS n FROM poses").column("n")[0].as_py() == total
     entry = _manifest(campaign)["tables"]["poses"]["runs"]["cfg-a/0"]
-    assert entry["files"] == ["tables/poses/cfg-a/0.parquet"] and "live" not in entry
+    assert len(entry["files"]) == 1 and is_run_file(entry["files"][0], "poses", "cfg-a", 0)
+    assert "live" not in entry
     assert entry["complete"] is True
     assert not (campaign / ".cache" / "tables" / "poses" / "cfg-a" / "0").exists()
 
@@ -300,15 +307,33 @@ def test_threads_and_memory_limit_bound_the_connection(campaign):
 
 def test_a_table_laid_out_under_another_contract_is_built_again_not_described(campaign):
     from robovast_decode import DATA_CONTRACT
-    from robovast_decode.tables import read_manifest, write_manifest
+    from robovast_decode.tables import commit_segment, generation
     engine = Engine([Scope(str(campaign))], workers=1)
     assert engine.ensure(["poses"]) == []
     manifest = read_manifest(str(campaign))
-    for entry in manifest["tables"]["poses"]["runs"].values():
-        entry["contract"] = DATA_CONTRACT - 1
-    write_manifest(str(campaign), manifest)
+    commit_segment(str(campaign), {"schemas": manifest["schemas"], "tables": {"poses": {"runs": {
+        key: {**entry, "contract": DATA_CONTRACT - 1}
+        for key, entry in manifest["tables"]["poses"]["runs"].items()}}}},
+        generation(str(campaign)))
     catalog = engine.catalog()["poses"]
     assert (catalog["built"], catalog["rows"], catalog["columns"]) == (0, 0, None)
     engine.ensure(["poses"])
     assert all(e["contract"] == DATA_CONTRACT
                for e in read_manifest(str(campaign))["tables"]["poses"]["runs"].values())
+
+
+def test_a_query_for_one_run_looks_at_no_other_configuration(tmp_path, monkeypatch):
+    """Reading one run's tables costs the same in a campaign of any size: neither the engine
+    nor the decoder lists another configuration's runs to find it."""
+    campaign = nav_campaign(tmp_path / "nav-2026-01-01-00000000",
+                            runs=(("cfg-a", 0), ("cfg-b", 0), ("cfg-b", 1)))
+    listed = []
+    real = decode_build.os.listdir
+    monkeypatch.setattr(decode_build.os, "listdir",
+                        lambda p=".": listed.append(str(p)) or real(p))
+    engine = Engine([Scope(str(campaign), "cfg-a", 0)])
+    assert engine.catalog()
+    with engine.execute("SELECT count(*) FROM runs") as (con, _problems):
+        assert con.fetchone()[0] == 1
+    assert not [p for p in listed if p.rstrip("/") in (str(campaign), str(campaign / "cfg-b"))], \
+        listed

@@ -63,14 +63,13 @@ from robovast.common.campaign_data import (LaunchImages, campaign_has_runs,
                                            read_campaign_results_bytes)
 from robovast.common.errors import InsufficientStorageError
 from robovast.common.store import read_campaign_created_at, read_campaign_description
-from robovast.execution.jobs import declared_runs_per_job, job_count
 from robovast.execution.control_server import (STOP_RUNS,
                                                ControllerState, Phase, Status, failure_detail,
                                                is_terminal, stop_checker)
 from robovast.service.interface import (ActionResult, BinaryFile, CampaignOrigin, CampaignRef,
                                         CampaignDeletion, CampaignTablesCleared,
                                         DeleteCampaignsRequest, ExportRef, ExportStatus,
-                                        DeleteCampaignsResponse, OutputsIngested,
+                                        DeleteCampaignsResponse, Held, HeldQuery, OutputsIngested,
                                         CampaignSummary, OriginKind, ShareListing,
                                         CreateCampaignRequest, CreateUploadRequest,
                                         CreateWorkspaceRequest, EditFileRequest, FileEntry,
@@ -889,9 +888,9 @@ class ServiceBase(RobovastInterface):
         retrigger.reconstruct_project(
             source_dir, project_dir,
             validate_config(load_config(str(vast_path), upgrade=True), strict=False))
-        for dropped in retrigger.strip_archived_kubernetes_keys(project_dir / vast_path.name):
-            logger.info("workspace %s from campaign %s: removed %s from its config, which is "
-                        "not a campaign setting and did not affect the run",
+        for dropped in retrigger.strip_archived_keys(project_dir / vast_path.name):
+            logger.info("workspace %s from campaign %s: removed %s from its config, which "
+                        "did not affect the run",
                         workspace_id, campaign_id, dropped)
         missing = retrigger.missing_run_files(source_dir, project_dir)
         if missing:
@@ -1354,11 +1353,17 @@ class ServiceBase(RobovastInterface):
     def ingest_campaign_outputs(self, campaign_id: str, stream) -> "OutputsIngested":
         return self._data_plane().ingest_campaign_outputs(campaign_id, stream)
 
+    def campaign_outputs_held(self, campaign_id: str, query: "HeldQuery") -> "Held":
+        return self._data_plane().campaign_outputs_held(campaign_id, query)
+
     def staged_tar_stream(self, slot: str, path: str = ""):
         return self._data_plane().staged_tar_stream(slot, path)
 
     def ingest_staged(self, slot: str, stream) -> "OutputsIngested":
         return self._data_plane().ingest_staged(slot, stream)
+
+    def staged_held(self, slot: str, query: "HeldQuery") -> "Held":
+        return self._data_plane().staged_held(slot, query)
 
     def staged_dir(self, slot: str) -> Path:
         """Where this service stages *slot* for a pod to fetch (see ``DataPlane.staged_dir``)."""
@@ -1928,8 +1933,8 @@ class ServiceBase(RobovastInterface):
         # than the sampling window, and a stale "still holding 6 GB" would be worse than
         # not reporting it at all.
         return usage.model_copy(update={
-            "exec_container": self._exec_container_state(),
-            "query_containers": self._query_container_states()})
+            "exec_containers": self._exec_container_states(user=True),
+            "query_containers": self._exec_container_states(user=False)})
 
     def service_cache(self) -> ServiceCache:
         return self._sweep_caches(clear=False)
@@ -2055,6 +2060,9 @@ class ServiceBase(RobovastInterface):
                 compacted = compact_tables(str(campaign_dir))
                 for table, why in sorted(compacted.skipped.items()):
                     logger.warning("  %s left one file per run: %s", table, why)
+                for table, keys in sorted(compacted.left.items()):
+                    logger.info("  %s: %d run(s) built again meanwhile keep their own files",
+                                table, len(keys))
                 logger.info("%d table(s) of %s compacted into one file each",
                             len(compacted.compacted), campaign_id)
             except Exception:  # pylint: disable=broad-except
@@ -2077,7 +2085,8 @@ class ServiceBase(RobovastInterface):
         nothing), a table the campaign does not have refuses the request, and the reserve
         is checked; only then does the export's directory exist and its thread run.
         """
-        from robovast.service.exports import plan_tables  # pylint: disable=import-outside-toplevel
+        from robovast.service.exports import (  # pylint: disable=import-outside-toplevel
+            plan_run_bags, plan_tables, select_runs)
         from robovast_data import Engine, Scope  # pylint: disable=import-outside-toplevel
 
         campaign_dir = self.campaign_dir(campaign_id)
@@ -2086,12 +2095,28 @@ class ServiceBase(RobovastInterface):
         if self.campaign_is_live(campaign_id):
             raise RuntimeError(f"not exporting {campaign_id} now: it is still running, and "
                                "its records and tables are changing as it goes")
+        if request.runs is not None and not request.runs:
+            raise ValueError("runs names no run: leave it out to ship every run's recordings")
+        if request.runs and request.bags == "none":
+            raise ValueError("runs narrows the recordings that ship, and bags none ships none: "
+                             "ask for bags live, mcap or sqlite3, or leave runs out")
         tables = plan_tables(Engine([Scope(str(campaign_dir))], **query_limits()).catalog(),
                              request.tables)
+        try:
+            select_runs(campaign_dir, request.runs)
+            bag_plans = (plan_run_bags(campaign_dir, request.runs)
+                         if request.bags in ("mcap", "sqlite3") else [])
+        except KeyError as exc:
+            raise ValueError(str(exc).strip("'\"")) from exc
+        # A run planned with a problem ships as recorded and needs no writer.
+        writable = [plan for plan in bag_plans if not plan.problem]
+        bag_writer = self._bag_writer(campaign_id, campaign_dir) if writable else None
         self._admit_storage(f"export {campaign_id}")
-        logger.info("Exporting %s: %d table(s) as %s, bags %s, records %s", campaign_id,
-                    len(tables), request.format, request.bags, request.records)
-        return self._exports.start(campaign_dir, campaign_id, request, tables)
+        logger.info("Exporting %s: %d table(s) as %s, bags %s (%d run(s) written whole), "
+                    "records %s", campaign_id, len(tables), request.format, request.bags,
+                    len(writable), request.records)
+        return self._exports.start(campaign_dir, campaign_id, request, tables,
+                                   bag_plans=bag_plans, bag_writer=bag_writer)
 
     def get_export_status(self, campaign_id: str, export_id: str) -> ExportStatus:
         """Where an export has got to; see the interface."""
@@ -2117,35 +2142,21 @@ class ServiceBase(RobovastInterface):
         return CampaignTablesCleared(campaign_id=campaign_id,
                                      freed_bytes=clear_tables(str(campaign_dir)))
 
-    def _exec_container_state(self):
-        """The held exec container, or ``None`` — without creating a manager.
+    def _exec_container_states(self, *, user: bool) -> dict:
+        """The held exec containers by slot -- the sources' with *user*, else the query
+        pool's -- ``{}`` when there are none, without creating a manager.
 
         Reading capacity must not start a reaper thread or reap a stray container as a
         side effect; a service that never execs should behave exactly as before.
         """
-        if self._exec_mgr is None:
-            return None
-        try:
-            return self._exec_mgr.state()
-        except Exception as e:  # noqa: BLE001 - capacity must still be answerable
-            logger.debug("could not read exec container state: %s", e)
-            return None
-
-    def _query_container_states(self) -> dict:
-        """The held query containers by slot, ``{}`` when there are none.
-
-        Separate from the one above because they are separate occupancy: a service holding
-        three query containers while reporting only the caller's would look like it had
-        capacity it does not have. Same no-side-effects rule.
-        """
-        from robovast.service.container_exec import SLOT_USER
+        from robovast.service.container_exec import is_user_slot
         if self._exec_mgr is None:
             return {}
         try:
             return {slot: state for slot, state in self._exec_mgr.states().items()
-                    if slot != SLOT_USER}
+                    if is_user_slot(slot) == user}
         except Exception as e:  # noqa: BLE001 - capacity must still be answerable
-            logger.debug("could not read query container states: %s", e)
+            logger.debug("could not read exec container states: %s", e)
             return {}
 
     @abstractmethod
@@ -2260,6 +2271,18 @@ class ServiceBase(RobovastInterface):
         """
 
     @abstractmethod
+    def _bag_writer(self, campaign_id: str, campaign_dir: Path):
+        """What writes the whole bag of runs whose live bag left out the simulator's part, for
+        an export: ``(plans, out_dir, report) -> {config/run: result}``
+        (:func:`~robovast.service.exports.write_whole_bags` says the shape).
+
+        The part left out is written from the simulator's recording in the run's own simulator
+        image, which runs where the campaign's runs ran; an implementation that cannot start
+        one refuses with :class:`UnsupportedOperation` naming the export of whole bags, before
+        the export starts.
+        """
+
+    @abstractmethod
     def _admit_scheduling(self, request) -> None:
         """Admit or refuse a rank or a hold at launch, for this implementation.
 
@@ -2275,13 +2298,15 @@ class ServiceBase(RobovastInterface):
         this service.
         """
 
+    @contextlib.contextmanager
     def _campaign_context(self, campaign_id: str, project, should_stop=None, options=None):
         """Per-campaign setup entered *inside* the worker thread.
 
         A context manager, so anything thread-scoped is established where the composition
-        that reads it runs, and torn down when the campaign ends. Today that is only the
-        aux-container runner, which is why this delegates: a campaign is one *span* over
-        which the implementation provides one, not the only span. Anything genuinely per-campaign
+        that reads it runs, and torn down when the campaign ends: the images the campaign
+        built (:meth:`_built_images_context`), so the simulator's queries run in them, and the
+        aux-container runner, which this delegates because a campaign is one *span* over which
+        the implementation provides one, not the only span. Anything genuinely per-campaign
         belongs here rather than in :meth:`_aux_runner_context`, which preview also enters.
 
         *should_stop* is the campaign's own stop flag as a predicate, for the waits inside
@@ -2293,8 +2318,212 @@ class ServiceBase(RobovastInterface):
         its auxiliary containers run are the campaign's, so they are fixed and recorded like
         every other image it runs. A preview has no campaign and passes none.
         """
-        return self._aux_runner_context(campaign_id, project, should_stop=should_stop,
-                                        options=options)
+        # In a campaign the images come from *options*; the project's file is not read.
+        with self._built_images_context(getattr(project, "config_path", ""), options=options), \
+                self._aux_runner_context(campaign_id, project, should_stop=should_stop,
+                                         options=options) as runner:
+            yield runner
+
+    @contextlib.contextmanager
+    def _built_images_context(self, vast_file: str, *, options=None, campaign_id: str = "",
+                              build: str = "", on_stage=None):
+        """Register, for the span, the image each container this campaign builds runs.
+
+        The simulator's composition-time queries -- which streams are on demand, which files a
+        world is made of, what it provides -- are asked of the image the campaign runs, and for
+        a container that adds packages that is the image the campaign builds: a world shipped
+        by the campaign's own package exists there and nowhere else
+        (``config_generation.set_built_images``).
+
+        In a campaign's span (*options* given) every built container maps to the image the
+        campaign pinned, and a container it did not pin is left out, so a query naming it stops
+        the start. A replay asks the simulator in the image its source asked it in
+        (:meth:`_replayed_built_images`). Elsewhere each maps to the image this service's store
+        holds for the project (or *campaign_id*'s, which ran). One that is not built is:
+
+        * with *build* ``"wait"`` (a preview), built and waited for -- the same build
+          ``start_campaign`` runs, which a later campaign of the same inputs then reuses
+          (:meth:`_build_for_composition`; *on_stage* hears that it is building);
+        * with *build* ``"start"`` (a validation), started or joined and not waited for, and
+          mapped to the build, so a query naming it refuses saying it is being built and
+          where its log is -- or, where the build cannot start, mapped to why, so the query
+          refuses with that reason;
+        * otherwise mapped to ``None``, so a query naming it refuses.
+
+        No query is answered from another image.
+        """
+        from robovast.common.config_generation import set_built_images
+        from robovast.common.errors import CampaignConfigError, ImageStoreUnavailable
+        if options is not None:
+            pinned = dict(getattr(options, "images", None) or {})
+            if getattr(options, "images_fixed", False):
+                images = self._replayed_built_images(
+                    pinned, getattr(options, "aux_images", None) or {})
+            else:
+                images = {name: {"ref": ref, "identity": ref} for name, ref in pinned.items()}
+        elif build == "start":
+            try:
+                images = self._start_missing_builds(vast_file, campaign_id)
+            except (CampaignConfigError, InsufficientStorageError, ImageStoreUnavailable) as e:
+                # Bad input or no registry, the storage reserve, an image store that cannot
+                # be asked: the validation reports it as the simulator's unanswered question,
+                # beside the checks that need no image.
+                images = {name: {"refused": str(e),
+                                 "next_step": getattr(e, "next_step", "") or ""}
+                          for name in self._built_container_names(vast_file, campaign_id)}
+        else:
+            images = self._stored_built_images(vast_file, campaign_id)
+            if build == "wait" and None in images.values():
+                try:
+                    self._build_for_composition(vast_file, on_stage=on_stage)
+                except CampaignConfigError as e:
+                    # Bad input or an unconfigured registry, answered to this request as such.
+                    raise ValueError(str(e)) from e
+                images = self._stored_built_images(vast_file, campaign_id, required=True)
+        token = set_built_images(images)
+        try:
+            yield images
+        finally:
+            token.var.reset(token)
+
+    def _start_missing_builds(self, vast_file: str, campaign_id: str = "") -> dict:
+        """The stored images of *vast_file*'s campaign, with the build of each one not built
+        started or joined and registered as ``{"building": build_id}``.
+
+        Raises what refuses the build here -- ``CampaignConfigError``,
+        ``InsufficientStorageError`` -- and ``ImageStoreUnavailable`` when the store cannot say
+        what it holds.
+        """
+        images = self._stored_built_images(vast_file, campaign_id)
+        missing = [name for name, found in images.items() if found is None]
+        if not missing:
+            return images
+        started = {b.tag: b.build_id for b in self._start_composition_builds(vast_file)}
+        # Read again: a build that was a cache hit, or just finished, is there now.
+        images = self._stored_built_images(vast_file, campaign_id)
+        for name in missing:
+            if images.get(name) is None and started.get(name):
+                images[name] = {"building": started[name]}
+        return images
+
+    def _stored_built_images(self, vast_file: str, campaign_id: str = "", *,
+                             required: bool = False) -> dict:
+        """``{container: {"ref", "identity"} or None}`` for every container *vast_file*'s
+        campaign builds, as this service's store (or *campaign_id*'s record) holds it.
+
+        ``None`` is an image that is not built; *required* raises
+        :class:`~robovast.common.errors.ImageNotBuilt` for one instead. A campaign whose
+        record does not resolve the image maps it to ``{"unresolved": reason}``: an exec into
+        another of its containers asks nothing of it, and a query that does is refused with
+        the reason.
+        """
+        from robovast.common.errors import ImageNotBuilt
+        images = {}
+        for name in self._built_container_names(vast_file, campaign_id):
+            try:
+                found = self._resolve_exec_image(vast_file, name, campaign_id)
+            except ImageNotBuilt:
+                if required:
+                    raise
+                images[name] = None
+                continue
+            except (ValueError, FileNotFoundError) as e:
+                if not campaign_id:
+                    raise
+                images[name] = {"unresolved": str(e)}
+                continue
+            images[name] = {"ref": found.ref, "identity": found.identity}
+        return images
+
+    @staticmethod
+    def _replayed_built_images(pinned: dict, recorded_aux: dict) -> dict:
+        """What a replay registers for each container it pinned: the image its source asked the
+        simulator in.
+
+        A replay runs only recorded digests, and the source recorded the image every query ran
+        in among its auxiliary containers. A source that asked the simulator in the built image
+        recorded that image's container with the pinned digest, and the replay asks it there; any other asked it in
+        the base image the build starts from, and the replay asks that one
+        (``config_generation.REPLAYED_BASE``). Where the source recorded neither, the replay's
+        own pins refuse the query, naming it.
+        """
+        from robovast.common.config_generation import REPLAYED_BASE
+        from robovast.common.variation.container_runner import ContainerSpec
+        images = {}
+        for name, ref in pinned.items():
+            recorded = recorded_aux.get(ContainerSpec(image=ref).container_name()) or ""
+            if recorded and recorded.rsplit("@", 1)[-1] == ref.rsplit("@", 1)[-1]:
+                images[name] = {"ref": ref, "identity": ref}
+            else:
+                images[name] = dict(REPLAYED_BASE)
+        return images
+
+    def _build_for_composition(self, vast_file: str, *, on_stage=None) -> None:
+        """Build the images *vast_file*'s campaign runs, as ``start_campaign`` builds them.
+
+        The same hooks and the same inputs as the campaign's own build
+        (:meth:`_start_build_images`), so the image is the content-addressed one a later
+        ``start_campaign`` of the same project finds built and reuses, and a build already
+        running for it is joined rather than started twice. *on_stage* hears one sentence per
+        build that is not a cache hit, for the caller's status.
+
+        Raises:
+            ImageBuildFailed: a build failed, naming the build whose log says why.
+        """
+        from robovast.common.errors import ImageBuildFailed
+        for build in self._start_composition_builds(vast_file):
+            if not build.cached and on_stage is not None:
+                on_stage(f"building the campaign's image for container {build.tag!r} "
+                         f"(build {build.build_id}); the simulator is asked in it once it "
+                         "is built")
+            logger.info("Building image %s (build %s) to compose %s", build.tag,
+                        build.build_id, vast_file)
+            status = self._wait_for_build(build.build_id)
+            if status.phase not in IMAGE_BUILT_PHASES:
+                err = status.error
+                detail = f" ({err.message})" if err and err.message else ""
+                raise ImageBuildFailed(
+                    f"the campaign's image for container {build.tag!r} did not build"
+                    f"{detail}; its log: get_image_build_log(build_id={build.build_id!r}), "
+                    f"or `vast image log {build.build_id}`")
+
+    def _start_composition_builds(self, vast_file: str) -> list:
+        """Start or join the builds of *vast_file*'s campaign images, as ``start_campaign``
+        does (:meth:`_start_build_images`), and return their refs without waiting.
+
+        Raises:
+            CampaignConfigError: bad input, or no registry to build into.
+            InsufficientStorageError: free space is below the reserve.
+        """
+        from robovast.common.common import load_config
+        from robovast.common.config import validate_config
+        self._admit_storage("build an image")
+        target = WorkspaceTarget(config_path=vast_file)
+        return self._start_build_images(target, validate_config(load_config(vast_file)))
+
+    def _built_container_names(self, vast_file: str, campaign_id: str = "") -> list:
+        """The container whose built image *vast_file*'s simulator is asked in, if any.
+
+        Only the simulator's: that is the one a composition-time query names
+        (:func:`~robovast.common.simulators.simulator_image`), and resolving another
+        container's image -- an archived campaign's may not be resolvable at all -- would fail
+        an exec or a preview over a container nothing asks.
+        """
+        from robovast.common.common import load_config
+        from robovast.common.config import validate_config
+        from robovast.common.execution import build_image_tag, is_build_image_ref
+        from robovast.common.simulators import simulator_image
+        # Lenient for an archived campaign, strict for a workspace, as _resolve_exec_image is.
+        # A file that does not validate builds nothing yet: validation reports it in its own
+        # terms, and nothing composes far enough to ask its simulator.
+        try:
+            campaign_config = (validate_config(load_config(vast_file, upgrade=True),
+                                               strict=False)
+                               if campaign_id else validate_config(load_config(vast_file)))
+        except Exception:  # noqa: BLE001 - reported by the check that reads the file
+            return []
+        image = simulator_image(campaign_config.execution.model_dump())
+        return [build_image_tag(image)] if is_build_image_ref(image) else []
 
     @abstractmethod
     def _aux_runner_context(self, tag: str, project, *, hold: bool = False,
@@ -2936,11 +3165,10 @@ class ServiceBase(RobovastInterface):
         from robovast.execution.backends import CampaignStopped
         log_path = Path(campaign_root) / "_execution" / "build.log"
         offset = 0
-        first = True
-        while True:
-            status = self.get_image_build_status(build_id)
+
+        def on_poll(status, first):
+            nonlocal offset
             if first:
-                first = False
                 # The context size and cache ref go in the header because they are the
                 # two costs BuildKit's own output never names: a build whose every vertex
                 # says CACHED can still spend minutes on them.
@@ -2953,12 +3181,11 @@ class ServiceBase(RobovastInterface):
                     log_path,
                     f"waiting for image {status.tag or '?'} (build {build_id}){detail}\n")
             offset = self._tee_build_log(build_id, log_path, offset)
-            if status.done:
-                break
-            if state.stop_requested:
+            if not status.done and state.stop_requested:
                 raise CampaignStopped(
                     f"campaign stopped while waiting for image build {build_id}")
-            time.sleep(self._BUILD_POLL_SECONDS)
+
+        status = self._wait_for_build(build_id, on_poll=on_poll)
         if status.phase not in IMAGE_BUILT_PHASES:
             from robovast.common.errors import ImageBuildFailed
             err = status.error
@@ -2967,6 +3194,23 @@ class ServiceBase(RobovastInterface):
                 f"experiment image build '{status.tag or build_id}' failed{detail}; "
                 f"see the BUILD section of the campaign log "
                 f"(get_campaign_log with phase='build')")
+
+    def _wait_for_build(self, build_id: str, *, on_poll=None):
+        """Poll *build_id* until it is done and return its last status.
+
+        The one wait loop over ``get_image_build_status``, an interface operation, so the
+        in-cluster BuildKit Job is waited on the same way by every caller. *on_poll* is called
+        with ``(status, first)`` on every read, before the wait; it may raise to stop waiting.
+        """
+        first = True
+        while True:
+            status = self.get_image_build_status(build_id)
+            if on_poll is not None:
+                on_poll(status, first)
+            first = False
+            if status.done:
+                return status
+            time.sleep(self._BUILD_POLL_SECONDS)
 
     def _tee_build_log(self, build_id: str, log_path: Path, offset: int) -> int:
         """Append the build log's delta from *offset* into *log_path*; return the new
@@ -2994,7 +3238,7 @@ class ServiceBase(RobovastInterface):
 
     @property
     def _exec_manager(self):
-        """The single-container manager, created on first use.
+        """The exec container manager, created on first use.
 
         Lazily built so a service that never execs starts no reaper thread, and so a
         stray container from a previous process is reaped exactly once, when the
@@ -3019,9 +3263,9 @@ class ServiceBase(RobovastInterface):
     def _reap_stray_exec_container(self) -> None:
         """Remove every exec workload left behind by a previous service process.
 
-        Through the runner's own sweep (:meth:`_exec_runner`) rather than removing one fixed
-        name: the user slot has a fixed name, but a query workload's carries a hash of the
-        identity it was started for, and nothing persists those across a restart.
+        Through the runner's own sweep (:meth:`_exec_runner`) rather than by name: a
+        workload's name carries a hash of the source or identity it was started for, and
+        nothing persists those across a restart.
         """
         try:
             removed = self._exec_runner().sweep_held()
@@ -3051,8 +3295,7 @@ class ServiceBase(RobovastInterface):
 
     def exec_in_container(self, request) -> "ExecResult":  # noqa: F821
         from robovast.common.execution import is_build_image_ref
-        from robovast.service.container_exec import (SLOT_USER, query_slot, result_from,
-                                                     stage, validate)
+        from robovast.service.container_exec import query_slot, result_from, stage, validate
         validate(request)
         vast_file = self._exec_vast_file(request)
         # Staging a configuration composes the file, and composition reaches whatever it asks
@@ -3061,7 +3304,9 @@ class ServiceBase(RobovastInterface):
         # keyed on the source as preview is: the same file previewed and then exec'd reuses
         # one warm container. A bare-image exec composes nothing, and so starts nothing.
         # The hook is given no project: a campaign source has none, only its ``_config/``.
-        with self._aux_runner_context(
+        built = (self._built_images_context(vast_file, campaign_id=request.campaign_id or "")
+                 if vast_file else contextlib.nullcontext())
+        with built, self._aux_runner_context(
                 _preview_tag(request.workspace_id or request.campaign_id,
                              request.config_path),
                 None, hold=True):
@@ -3092,6 +3337,11 @@ class ServiceBase(RobovastInterface):
                     request.workspace_id)["workspace_id"]
                 spec.workspace_dir = str(
                     self.store.registry.project_dir(spec.workspace_id))
+            # Keyed once the source is resolved, so a workspace's name and its id hold one
+            # container.
+            slot = self._exec_user_slot(spec.workspace_id if request.workspace_id else "",
+                                        request.campaign_id,
+                                        getattr(request, "image_family", ""))
         except Exception:
             spec.close()
             raise
@@ -3103,7 +3353,9 @@ class ServiceBase(RobovastInterface):
         # it was staged from, and an edited workspace is answered for by the bytes it no
         # longer holds -- a validate that keeps reporting the problem its own fix already
         # removed.
-        identity = (request.workspace_id, request.campaign_id,
+        # The resolved id, not the name the caller wrote: a workspace's name and its id reach
+        # one slot, and must match the container held there too.
+        identity = (spec.workspace_id if request.workspace_id else "", request.campaign_id,
                     getattr(request, "image_family", ""),
                     request.config_path, request.config_name, spec.image,
                     _workspace_sha(spec))
@@ -3111,15 +3363,39 @@ class ServiceBase(RobovastInterface):
         query = bool(getattr(request, "query", False))
         out = self._exec_manager.run(spec, limit_s,
                                     keep_alive=request.keep_alive,
-                                    identity=identity, query=query,
+                                    identity=identity, slot="" if query else slot,
+                                    query=query,
                                     fresh=bool(getattr(request, "fresh", False)))
-        # Report the slot this call actually used. Reporting the user's for a query would
-        # tell a caller their container had been replaced when it had not been touched.
-        slot = query_slot(identity) if query else SLOT_USER
+        # Report the container this call actually used: a query's is in the pool, and a
+        # one-shot's is gone, whatever the source holds.
+        if query:
+            used = self._exec_manager.state(query_slot(identity))
+        elif request.keep_alive:
+            used = self._exec_manager.state(slot)
+        else:
+            used = None
         return result_from(out, spec=spec, limit_s=limit_s,
                            limit_source=limit_source,
                            duration_s=time.monotonic() - started,
-                           container=self._exec_manager.state(slot))
+                           container=used)
+
+    def _exec_user_slot(self, workspace_id: str, campaign_id: str, image_family: str) -> str:
+        """The slot of the container held for the one source named.
+
+        A workspace is resolved to its id, so its name and its id address one container.
+        """
+        from robovast.service.container_exec import user_slot
+        named = [(kind, value) for kind, value in (("workspace", workspace_id),
+                                                   ("campaign", campaign_id),
+                                                   ("image_family", image_family)) if value]
+        if len(named) != 1:
+            raise ValueError(
+                "name the source the container is held for: exactly one of workspace_id, "
+                f"campaign_id or image_family, not {len(named)}")
+        kind, value = named[0]
+        if kind == "workspace":
+            value = self.store.registry.require(value)["workspace_id"]
+        return user_slot((kind, value))
 
     def _exec_image(self, vast_file: str, container: "str | None" = None,
                     campaign_id: str = "") -> str:
@@ -3255,10 +3531,10 @@ class ServiceBase(RobovastInterface):
         message, next_step = not_built_message(container_name, build_id, status)
         raise ImageNotBuilt(message, next_step=next_step)
 
-    def stop_exec_container(self) -> "ExecStopResult":  # noqa: F821
-        # Every test of this verb uses a fake transport, so nothing here is exercised by
-        # them: a stale name in this body raises NameError in production only.
-        return self._exec_manager.stop()
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = "") -> "ExecStopResult":  # noqa: F821
+        return self._exec_manager.stop(
+            self._exec_user_slot(workspace_id, campaign_id, image_family))
 
     def resolve_image(self, request) -> "ImageResolution":  # noqa: F821
         """Same resolution :meth:`exec_in_container` runs internally, without the run.
@@ -4748,18 +5024,39 @@ class ServiceBase(RobovastInterface):
         without one would refuse the campaign for a property of where it ran.
         Held rather than per-call because validating is an authoring loop, and it shares the
         tag with preview so the two reuse one warm container.
+
+        A simulator that runs in the image the campaign builds is asked there. An image not
+        built yet is started building, or its running build joined, once the checks that need
+        no image pass, and not waited for: the simulator's checks are then ``unchecked``,
+        naming the build and its log, and the next validation once it is built answers them.
+        A build that cannot start is the reason they are ``unchecked``.
         """
         from robovast.common.config_validation import validate_project_file
-        try:
-            project = self._resolve_project(workspace_id, path)
-            with self._aux_runner_context(_preview_tag(workspace_id, path), project,
-                                          hold=True):
-                result = validate_project_file(project.config_path)
-        except Exception as e:  # noqa: BLE001 - editor sends in-progress YAML; never 500
-            return ValidationReport(
-                valid=False, world_checked=False if check_world else None,
-                scenario_checked=False if check_scenario else None,
-                problems=[ValidationProblem(stage="error", message=str(e))])
+        with contextlib.ExitStack() as registered:
+            try:
+                project = self._resolve_project(workspace_id, path)
+
+                def start_builds():
+                    # Registered past the composition, so the world check asks the image, or
+                    # names the build, the composition did.
+                    registered.enter_context(
+                        self._built_images_context(project.config_path, build="start"))
+
+                with self._aux_runner_context(_preview_tag(workspace_id, path), project,
+                                              hold=True):
+                    result = validate_project_file(project.config_path,
+                                                   before_composing=start_builds)
+            except Exception as e:  # noqa: BLE001 - editor sends in-progress YAML; never 500
+                return ValidationReport(
+                    valid=False, world_checked=False if check_world else None,
+                    scenario_checked=False if check_scenario else None,
+                    problems=[ValidationProblem(stage="error", message=str(e))])
+            return self._with_container_checks(workspace_id, path, project, result,
+                                               check_world, check_scenario)
+
+    def _with_container_checks(self, workspace_id: str, path: str, project, result: dict,
+                               check_world: bool, check_scenario: bool) -> ValidationReport:
+        """*result* with the world and scenario checks the caller asked for."""
         # Only once the cheap checks pass. Compiling a world for a file with a schema
         # error spends a container to report something already in the reply, and the world
         # a broken file names is not necessarily the one it will name when it is fixed.
@@ -4848,6 +5145,7 @@ class ServiceBase(RobovastInterface):
         from robovast.service.world_query import world_problems
         try:
             parameters = load_config(project.config_path) or {}
+            # Under the built images validate_project registered for the span.
             problems = world_problems(
                 self.exec_in_container,
                 resolve_call=self.resolve_image,
@@ -4883,20 +5181,24 @@ class ServiceBase(RobovastInterface):
         project = self._resolve_project(workspace_id, path)
         if wait:
             return self._compose_preview(workspace_id, path, project, max_configs)
-        from robovast.common.common import load_config
         vast = project.config_path
-        if (load_config(vast) or {}).get("search"):
-            raise ValueError(
-                "a search .vast draws its configurations while it runs, so there are no names "
-                "to list ahead of it, and a config filter does not apply to it")
         mtime = os.stat(vast).st_mtime_ns
         key = (workspace_id, vast, max_configs)
         with self._previews_lock:
             held = self._previews.get(key)
             # A composition in flight is answered as it stands even if the file has moved on:
             # it cannot be stopped, and the first call after it lands composes again.
-            if held is not None and (held[1].state == "composing" or held[0] == mtime):
+            if held is not None and held[1].state == "composing":
                 return held[1]
+            if held is not None:
+                # A landed answer -- ready or failed -- is given once and dropped, so the next
+                # call composes again: what it was composed from reaches past the .vast (the
+                # scenario, run files, a build, a package source), and the composition cache,
+                # which keys on all of it, is what decides whether anything changed. One of a
+                # .vast since edited is not given at all.
+                del self._previews[key]
+                if held[0] == mtime:
+                    return held[1]
             started = PreviewResponse(state="composing")
             self._previews[key] = (mtime, started)
         threading.Thread(
@@ -4922,23 +5224,38 @@ class ServiceBase(RobovastInterface):
                 publish(PreviewResponse(state="composing",
                                         progress=StepProgress(done=step[0], total=step[1])))
 
+        def on_stage(stage):
+            publish(PreviewResponse(state="composing", stage=stage))
+
         try:
-            publish(self._compose_preview(workspace_id, path, project, max_configs, on_line))
+            publish(self._compose_preview(workspace_id, path, project, max_configs, on_line,
+                                          on_stage))
         except Exception as e:  # noqa: BLE001 - the failure is the result the caller polls for
             logger.info("Previewing %s failed: %s", project.config_path, e)
             publish(PreviewResponse(state="failed", error=str(e)))
 
     def _compose_preview(self, workspace_id: str, path: str, project, max_configs: int,
-                         on_line=None) -> PreviewResponse:
+                         on_line=None, on_stage=None) -> PreviewResponse:
         """The preview of *project*'s ``.vast``, composed now; *on_line* hears the composition's
-        progress lines."""
+        progress lines, and *on_stage* that the campaign's image is being built first.
+
+        A simulator that runs in the image the campaign builds is asked there, so an image not
+        built yet is built first, as ``start_campaign`` builds it (:meth:`_built_images_context`)
+        -- once the checks a validation runs before it composes pass. A file with a problem of
+        its own fails at once with that problem (``ProjectFileInvalid``) and starts no build.
+        """
         from robovast.common.common import load_config
         from robovast.common.config_generation import generate_scenario_variations
+        from robovast.common.config_validation import check_before_composing
+        from robovast.common.execution import planned_job_count, planned_pod_statements
+        check_before_composing(project.config_path)
         aux_containers: list = []
+        search = False
         # Both branches compose, so both need whatever the service uses to reach a variation's
         # helper image -- and a search .vast reaches it through the same variation loop.
         # Held rather than span-scoped: this is the authoring loop, previewed repeatedly.
-        with self._aux_runner_context(_preview_tag(workspace_id, path), project, hold=True):
+        with self._built_images_context(project.config_path, build="wait", on_stage=on_stage), \
+                self._aux_runner_context(_preview_tag(workspace_id, path), project, hold=True):
             # A search .vast has no `configuration:` to expand -- its variations live under
             # `search.variations` and are only realized per sampled ParamSet. Composing a
             # sample the way a real batch does is the only preview that means anything;
@@ -4951,6 +5268,8 @@ class ServiceBase(RobovastInterface):
                     raise ValueError(str(e)) from e
                 configs = sample["configs"]
                 runs = sample["runs_per_config"]
+                execution = sample["execution"]
+                search = True
             else:
                 try:
                     campaign_data = generate_scenario_variations(
@@ -4959,7 +5278,8 @@ class ServiceBase(RobovastInterface):
                 except Exception as e:  # noqa: BLE001 - surface resolution errors as 400
                     raise ValueError(str(e)) from e
                 configs = campaign_data["configs"]
-                runs = campaign_data.get("execution", {}).get("runs", 1)
+                execution = campaign_data.get("execution") or {}
+                runs = execution.get("runs", 1)
                 aux_containers = list(campaign_data.get("aux_containers") or [])
         from robovast.common.common import convert_dataclasses_to_dict
         remotes = _variation_remotes()
@@ -4982,10 +5302,10 @@ class ServiceBase(RobovastInterface):
         truncated = bool(max_configs) and len(configs) > max_configs
         return PreviewResponse(configs=len(configs), runs_per_config=runs,
                                total_trials=len(configs) * runs,
-                               jobs=job_count(len(configs), runs, declared_runs_per_job(
-                                   campaign_data.get("execution") or {})),
+                               jobs=planned_job_count(execution, configs, runs, vast_dir),
+                               pods=planned_pod_statements(execution, configs, runs, vast_dir),
                                configurations=items, truncated=truncated,
-                               aux_containers=aux_containers,
+                               aux_containers=aux_containers, search=search,
                                # The config view is declared in the same file this expanded, and
                                # is wanted at exactly the same moment, so it rides along rather
                                # than costing a second round trip.
@@ -5021,9 +5341,10 @@ class ServiceBase(RobovastInterface):
             config_path=path)
         token = set_container_runner_factory(lambda _spec, _r=runner: _r)
         try:
-            payload, image = describe_world_payload(
-                execution, block, str(Path(project.config_path).parent),
-                entities=entities, targets=targets)
+            with self._built_images_context(project.config_path):
+                payload, image = describe_world_payload(
+                    execution, block, str(Path(project.config_path).parent),
+                    entities=entities, targets=targets)
         except ActionableError as exc:
             # Same 400 as the refusal below, and for the same reason -- the caller asked for
             # a description that cannot be given. Its own arm because ActionableError is not
@@ -5849,6 +6170,7 @@ class ServiceBase(RobovastInterface):
             # record predates the field. `read_campaign_mode` is the read-only fallback that
             # exists for exactly this, and "" is recorded when neither knows.
             mode=snap.mode or read_campaign_mode(campaign_dir) or "",
+            ended_at_stage=_stage_end_of(snap),
             num_runs=counts["num_runs"], num_passed=counts["num_passed"],
             num_failed=counts["num_failed"] + counts["num_errors"],
             num_composition_failed=counts.get("num_composition_failed", 0),
@@ -6130,3 +6452,11 @@ def _workspace_sha(spec) -> str:
         logger.debug("could not fingerprint workspace %s: %s", workspace_dir, err)
         return f"unreadable:{workspace_dir}"
     return digest.hexdigest()
+
+
+def _stage_end_of(snap) -> Optional[dict]:
+    """Where *snap*'s search ended, when it ended before its last stage (its ``stop`` says so)."""
+    stop = snap.stop or {}
+    if "stage" not in stop:
+        return None
+    return {k: stop.get(k) for k in ("stage", "idx", "of", "rule", "reason", "not_run")}

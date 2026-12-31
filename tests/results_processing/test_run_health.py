@@ -3,7 +3,6 @@
 """The run-health contract: RoboVAST learns one word, absence is never a pass, and a check
 is called ``check(conn, campaign_id)`` with a connection to that campaign's tables."""
 
-import json
 
 import pyarrow.parquet as pq
 
@@ -11,6 +10,7 @@ from robovast.results_processing import campaign_tables, run_health
 from robovast.results_processing.data_query import open_data_db, query_data_db
 from robovast.results_processing.run_health import (LEVELS, TABLE, HealthRow,
                                                     load_health_checks, run_checks, to_table)
+from robovast_decode.tables import read_manifest
 
 from .conftest import write_campaign_db, write_results_tree
 
@@ -175,7 +175,7 @@ def test_the_table_is_there_for_a_campaign_whose_checks_said_nothing(tmp_path, m
     monkeypatch.setattr(run_health, "load_health_checks",
                         lambda declared=None, config_dir=None: {})
     assert campaign_tables.write_run_health(str(root), vast) == 0
-    manifest = json.loads((root / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(root))
     files = manifest["tables"][TABLE]["campaign"]["files"]
     table = pq.read_table(root / ".cache" / files[0])
     assert table.num_rows == 0 and "level" in table.column_names
@@ -207,3 +207,41 @@ def test_health_never_decides_pass_fail():
                                            "CREATE TABLE", "DROP "))]
     assert not sql, f"run_health must issue no SQL of its own, but has: {sql!r}"
     assert run_health.TABLE == "run_health"
+
+
+def test_a_clear_waits_for_a_campaign_wide_table_between_its_write_and_commit(
+        tmp_path, monkeypatch):
+    """A campaign-wide table is written and committed under the catalog lock, which a clear
+    takes too: the clear goes after the commit, never between."""
+    import os
+    import threading
+    from contextlib import contextmanager
+
+    import pyarrow as pa
+    from robovast_decode import tables
+
+    root, _vast = _campaign(tmp_path)
+    real_write, real_flocked = campaign_tables.write_table, tables._flocked
+    clearer, asked = [], threading.Event()
+
+    @contextmanager
+    def flocked(path, *args, **kwargs):
+        if os.path.basename(path) == ".lock" and threading.current_thread() in clearer:
+            asked.set()
+        with real_flocked(path, *args, **kwargs) as got:
+            yield got
+
+    def write_table(campaign_dir, rel, rows):
+        size = real_write(campaign_dir, rel, rows)
+        thread = threading.Thread(target=tables.clear_catalog, args=(str(root),))
+        clearer.append(thread)
+        thread.start()
+        while not asked.wait(0.05) and thread.is_alive():
+            pass
+        return size
+
+    monkeypatch.setattr(tables, "_flocked", flocked)
+    monkeypatch.setattr(campaign_tables, "write_table", write_table)
+    campaign_tables._write_campaign_table(str(root), TABLE, pa.table({"x": [1]}), {})
+    clearer[0].join(30)
+    assert read_manifest(str(root))["tables"] == {}, "the clear came after the commit"

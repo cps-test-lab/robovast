@@ -37,6 +37,7 @@ Top-Level Layout
        ├── _execution/                       # Execution metadata and phase logs
        ├── _transient/                       # Resolved configurations and generated scripts
        ├── _jobs/                            # Per-job artifacts (sysinfo, resource usage, logs)
+       ├── _search/                          # A search's trace: each batch's handed-over rows
        ├── .cache/                           # Built tables; rebuilt from the records on demand
        └── <config-name-1>/                  # One directory per configuration variant
        └── <config-name-2>/
@@ -209,6 +210,46 @@ is what the decoder resolves a run's job through, including for a run still goin
 **last**, and its presence is what marks a campaign as postprocessed (see
 :ref:`results-postprocessing`).
 
+``_search/`` — A Search's Trace
+"""""""""""""""""""""""""""""""
+
+.. code-block:: text
+
+   _search/
+   └── batch-<n>/                            # One per batch (batch-<n>/reps-<k> per group)
+       └── <table>.parquet                   # The rows a step handed over for the batch's runs
+
+What a search's ``postprocessing:`` steps handed over for each batch, and its extractor scored.
+Each row names its run (``config_name``, ``run_id``), its batch (``batch``, and ``batch_id``,
+the ``campaign.batch`` row) and the ``step`` that handed it over. It is a record, kept with
+the campaign as ``campaign.db`` is -- a download, a share and an export carry it -- and a query
+reads it as the ``search`` schema, one view per table over every batch::
+
+   SELECT batch, config_name, run_id, min_clearance FROM search.nav_metrics ORDER BY batch;
+
+A campaign whose search began with a robovast that wrote each batch's metrics into its runs'
+directories keeps those files there for the batches it ran then; the batches after an upgrade
+are kept in ``_search/``. A search's own steps and extractor move to the forms above: a step
+that hands its rows over (``outputs``, ``derive()``), an extractor that takes the rows
+(``extract(config_dir, rows)``, ``requires_tables`` for ``requires_run_files``), and the
+quadrotor example's ``extract.params.metrics`` names a table rather than a file. ``vast config
+validate`` names a step or an extractor that still has the earlier form; an extractor's own
+``params`` are its own to check, and are not validated.
+
+A search's batches write no run's ``<table>.csv``: a step leaves it only where it is also listed
+under ``results_processing.postprocessing``, at the campaign's end. A run's file of that table
+that postprocessing did not write -- a table is named after a file's stem, so ``my-speeds.csv``
+and ``my_speeds.jsonl`` are both the table ``my_speeds`` -- stops the step with a
+``FileExistsError`` naming it: remove or rename the file, or the step's table, and run the
+postprocessing again. A step with files of its own in the runs' directories names their header in
+``own_headers`` and has them written anew, as ``nav2_bt_tree`` does; another step's
+``<table>.csv`` files need that, or to be removed. The file is read as any CSV of a run: a text
+that spells a number is that number there. Its rows need a column of their own beside the run
+they name. A step's table is named as a run's own table is, and never as one the decoder builds
+itself (``runs``, ``run_health``, ``ground_truth_poses``, the derived tables) or from the runs'
+recordings: validation refuses the first, and the campaign's end refuses either before it writes
+a file.
+
 Configuration Directory
 ^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -318,7 +359,7 @@ Job Directory
 
 ``_jobs/job-N/`` holds the artifacts of one *job* — the unit of dispatch (one
 Kubernetes Job, or one local ``docker compose`` run). A job is one run unless the campaign
-packs a configuration's runs into it (:ref:`config-runs-per-job`), and each run links to its
+packs runs into it (:ref:`config-runs-per-job`), and each run links to its
 job via ``<run>/job`` (e.g. ``<run>/job/sysinfo.yaml``); the runs of a packed job share the
 link's target, having run on one host in one process.
 
@@ -358,8 +399,8 @@ compared with a run that kept one instance throughout.
 Tables
 ------
 
-A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged by
-``.cache/MANIFEST.json``: one file per run as it is built, and one file for the whole table once it
+A table is a set of parquet files under ``<campaign>/.cache/tables/``, cataloged beside them in
+``.cache/``: one file per run as it is built, and one file for the whole table once it
 is compacted (:ref:`compacted tables <results-tables-compacted>`). Every table carries
 ``campaign_id``, ``config_name`` and ``run_id`` in its own rows, so it joins to ``runs`` and to
 every other table on ``(config_name, run_id)``.
@@ -438,9 +479,9 @@ deserialized; custom message types decode from the definitions embedded in the b
 ``message_definitions.json``, so no ROS installation is involved.
 
 **Simulator recording.** roqsim records a run as one mcap, ``<run>/roqsim_bag/roqsim.mcap``,
-whose channels are JSON documents sampled at the capture rate and whose provenance travels as
-mcap metadata. It is decoded like a bag, and is the only recording a **stepped** (ROS-less)
-run has:
+whose channels are JSON or CBOR documents sampled at the capture rate and whose provenance
+travels as mcap metadata. It is decoded like a bag, and is the only recording a **stepped**
+(ROS-less) run has:
 
 * ``poses`` → ``sim_poses``, one row per named body per sample, in the :ref:`pose contract
   <pose-contract>`'s simulator shape: ``timestamp`` (exact sim seconds), ``wall_time``,
@@ -460,6 +501,19 @@ run has:
 The ``state`` channel, the raw simulator state roqsim itself reads back, is not a table and says
 so in ``_recording``. The recording is closed once its writer wrote the footer -- a killed run's
 file ends where its last chunk did, and is decoded to there.
+
+.. _results-simulator-reset:
+
+**A run's simulator is not reset once it records**, because every lookup by sim time assumes its
+time runs one way. A scenario that needs several trials gets several runs. A simulator recording
+that was reset -- several files (``roqsim.mcap`` beside ``roqsim-2.mcap``), or a file whose sim
+time goes back -- gives none of the tables above for that run. Each is listed under
+``failed`` with a reason that names what was found, like any table a build could not make
+truthfully (:ref:`results-table-cache`); a build and a session following the run record the same,
+a session keeping the rows from before the reset until the run ends. The run's scene, screenshots
+and ``_recording`` rows stay, and so do the campaign's other runs. A reset before the first sample
+writes no second file and fails nothing, and the runs of one packed job each have their own
+directory and recording.
 
 **Authored files.** A run's own data file is a table with no registration: a scenario's metrics
 file, a simulator's pose stream, a postprocessing step's output, scenario-execution's
@@ -498,7 +552,7 @@ The build is done by ``robovast-decode``, a pure-Python distribution (mcap, rosb
 no ROS install, no execution image, no container. The service, a notebook on a laptop and the
 ``robovast-decode`` command line build the same rows from the same records.
 
-``.cache/MANIFEST.json`` records, per table and run, the files that make it up, their schema,
+The catalog records, per table and run, the files that make it up, their schema,
 the source bytes they were built from, the decoder version that built them — and, for a run that
 has no rows for a table or only part of them, the reason. A compacted run's entry keeps all of
 that and names no file of its own: its rows are in the table's compacted file.
@@ -535,7 +589,7 @@ is running** and follows it as it goes.
 
 A run being followed *as it records* (:mod:`robovast_decode.live`) is the exception: a session
 reads each new record of the growing bag, flushes the handlers' rows in batches, and writes them
-as parquet **parts** the manifest names under the run's entry with a ``live`` stamp. A query reads
+as parquet **parts** the run's own live entry names, with a ``live`` stamp. A query reads
 every part written so far and leaves the entry to the session while the stamp is fresh; once the
 run has its verdict and the recorder closed the bag, the parts are merged into the run's one
 file and the entry is complete. A stamp that has gone stale belongs to a session that died, and
@@ -1265,9 +1319,10 @@ no Kubernetes Job, no container, no execution image — in four parts:
 1. **The campaign's own steps**: the non-``rosbags_*`` entries of
    ``results_processing.postprocessing``, in order — plugins named by entry point
    (``robovast.postprocessing_commands``) or by ``./path.py:Class`` beside the config (see
-   :ref:`extending-postprocessing`). A step's output files are tables like any other run file.
-   Built in: ``command`` (run a script); ``robovast-nav`` adds ``nav2_bt_tree``, which reads
-   the ``nav2_behavior_tree`` table and writes each run's ``nav2_behaviors.csv``. List them
+   :ref:`extending-postprocessing`). A step that hands rows over leaves each run its
+   ``<table>.csv``, which is a table like any other run file, recorded as postprocessing's
+   output. Built in: ``command`` (run a script); ``robovast-nav`` adds ``nav2_bt_tree``, which
+   reads the ``nav2_behavior_tree`` table and hands over the ``nav2_behaviors`` rows. List them
    with ``vast results postprocess-commands``. A tarball of the campaign is not a step: the
    archive and an export (:ref:`results-export`) are built on request.
 2. **The campaign-end pass** (:ref:`results-campaign-end`).
@@ -1333,11 +1388,14 @@ Most tables are built when first asked for. The campaign-end pass builds the one
 .. _results-tables-in-parts:
 
 **On a cluster, the runs' tables are built where the runs ran**, in parts, one Job each
-(``cluster_execution.table_jobs``). The runs are split into parts of whole scenario jobs, 100 runs
-each unless ``ROBOVAST_TABLE_PART_RUNS`` says otherwise in the service's environment; each part's
-Job stages only its runs' records from the data plane, builds and compacts its tables, and delivers
-them into the campaign's ``.cache/parts/``, and the service merges the parts into one compacted
-file per table. A part is sized like the campaign's system under test on the node it lands on --
+(``cluster_execution.table_jobs``) -- for the runs some declared table is still missing for: a
+search's batches built theirs as each batch ended, so its end builds what they did not. The runs
+are split into parts of whole scenario jobs, 100 runs each unless ``ROBOVAST_TABLE_PART_RUNS``
+says otherwise in the service's environment; each part's Job stages only its runs' records from
+the data plane, builds its tables and delivers them into the campaign's cache, and the service
+enters each part as it is; compacting then makes one file per table. A replay builds every run's
+tables in parts that compact, and the service merges them into one compacted file per table. A
+part is sized like the campaign's system under test on the node it lands on --
 what the campaign recorded it was given there (``node.calibration_json`` in ``campaign.db``), its
 declaration where the campaign did not calibrate, a campaign's main container where it has no
 system under test -- with as many build workers as it has cores. Read from the record, so a
@@ -1345,9 +1403,10 @@ postprocessing started later, or after a restart, builds its parts as the campai
 have. A part that runs out of memory takes every part of its size back with it, and what was not
 delivered is built again in parts of half the runs with half the workers, asking for no more CPU
 than those use; memory never grows past the SUT's, and a part of one job's runs with one worker
-that still runs out names that job and ends the attempt. Whatever the Jobs did not build -- a
-failed attempt, or a record that says nothing about how large a part may be -- is built by this
-pass in the service's own process, and the pass says so.
+that still runs out names that job and ends the attempt, and the pass fails, naming why: it does
+not decode those runs in the service's own process instead. A stop that ends the Jobs is a stop,
+not a failure. A campaign whose record says nothing about how large a part may be has no Jobs,
+and this pass builds its tables in the service's own process.
 
 Then it writes two campaign-level tables:
 
@@ -1437,7 +1496,7 @@ re-trigger is refused while one is already running.
 Because it re-enters that phase as a tracked campaign, a re-trigger can also be **stopped**
 like one: ``stop`` cancels it, the campaign returns to ``finished``, and
 ``postprocessing_error`` says it was cancelled rather than that it failed. Nothing already built
-is lost and nothing claims to be built that is not: a table is recorded in the manifest only once
+is lost and nothing claims to be built that is not: a table is recorded in the catalog only once
 its files are written, and the provenance record that says a campaign is postprocessed is written
 last, so a cancelled campaign simply reads as not postprocessed (see :doc:`architecture`).
 
@@ -1539,17 +1598,45 @@ What it contains is the request's to decide:
   ``runs`` is always written. Naming none writes every table the records can give; a name
   the campaign's catalog does not have (``describe_campaign_data`` lists it) is refused
   before anything is built. Parquet is the tables as they are; CSV the same rows as text.
-* **Bags** -- ``none`` (the default), ``mcap`` (each run's ``rosbag2/`` and ``roqsim_bag/``
-  and each job's ``logs/rosout_bag/``, as recorded), or ``sqlite3``: every rosbag2 bag
-  rewritten in rosbag2's sqlite3 storage from the mcap records -- the raw CDR bytes,
-  message for message, each topic's definition taken from the recording, its sidecar or the
-  distro's types -- for a ROS 2 install without the mcap plugin. A channel whose definition
-  none of the three carry fails the export, naming the topic and the type, rather than
-  being left out. roqsim's recording is not a rosbag2 and is copied as it is.
+* **Bags** -- ``none`` (the default); ``live``, each run's ``rosbag2/`` and ``roqsim_bag/`` and
+  each job's ``logs/rosout_bag/`` as recorded; ``mcap``, the same with each run's **whole bag**
+  in place of its ``rosbag2/``; or ``sqlite3``: the whole bags rewritten in rosbag2's sqlite3
+  storage from the mcap records -- the raw CDR bytes, message for message, each topic's
+  definition taken from the recording, its sidecar or the distro's types -- for a ROS 2
+  install without the mcap plugin. A channel whose definition none of the three carry fails
+  the export, naming the topic and the type, rather than being left out. roqsim's recording
+  is not a rosbag2 and is copied as it is. ``runs`` (``config/run``, repeatable as ``--run``)
+  narrows the recordings to those runs; the tables and records stay the campaign's. It names
+  at least one run, and with ``bags`` ``none``, which ships no recording, it is refused.
 * **Records** (on by default) -- ``campaign.db``, ``_config/``, ``_execution/``,
   ``_transient/``, the metadata documents and every run's own files: everything the
   archive carries except the recordings and ``.cache``. With them, the export's
   ``<campaign_id>/`` directory is a campaign directory ``robovast-data`` opens.
+
+**Whole bags.** A run whose live bag left out topics the simulator's recording gives
+(:ref:`recording-config`) has its whole bag written as the export builds: the simulator writes
+the part left out from its recording, over the span the live bag covers, and the decoder merges
+it with the live bag -- on the live bag's clock (a bag recorded on wall time has the
+simulator's part put on that clock through the recording's own clock), messages in log-time
+order, the simulator's first at an equal time; on the shared ``/tf`` a live message wholly the
+bridge's gives way to the simulator's; the live bag's split files in order and its message
+definitions kept. On a cluster this runs as Jobs of up to ten runs each, written one after
+another, in the simulator image the campaign's launch recorded and on a CPU node like the runs',
+sized for whether a camera is drawn. A run killed for memory fails alone; a Job that fails or
+is killed fails only its own runs, and the other Jobs go on; a Job that cannot start ends the
+writing, and the runs not yet written fail, naming why.
+The export's status says how far it is (``bags``: runs, written, the runs that failed and why,
+those that lack a topic and which). A run that cannot be written ships its live bag and is
+named; a service that cannot run the simulator refuses whole bags by name where a run could
+be written, and ``live`` is what it ships. The bag's ``metadata.yaml`` says what its cameras' frames are
+(``custom_data``: ``robovast.frames.<topic>``): ``run``, drawn on the kind of device the run
+had; ``as_run_would``, the same, of a stream the run drew only while subscribed; ``rerendered``,
+on another kind of device, so the pixels are not the run's; ``unknown``, a recording that does
+not say what it drew on. ``robovast.frames.renderer`` names what the frames were drawn on, as
+the simulator reported it: the backend, the device and, where the simulator reports one, a
+software renderer's thread count. A run that draws a camera is written in one CPU: a software
+renderer does not draw faster in proportion to the CPUs it is given, so one CPU reserves the
+least per run. The export is kept a day, like any.
 
 The tarball holds ``export.json`` -- the request, the decoder version, the data contract
 (:ref:`data-contract`), the row count and file of every table, the campaign id and when it
@@ -1609,8 +1696,8 @@ Querying
 --------
 
 SQL over a campaign is answered by an in-process **DuckDB** engine (the ``robovast-data``
-distribution) over views defined per query from the campaign's manifest — no database server, no
-import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
+distribution) over views defined per query from the campaign's table catalog — no database server,
+no import step. The same engine answers the web UI's Data browser and run-view panels, the MCP
 ``query_campaign_data_sql`` tool, the HTTP ``POST /campaigns/{id}/query`` route (and its CSV twin,
 ``query.csv``), health checks, and a notebook's ``.sql()``.
 
@@ -1624,6 +1711,8 @@ import step. The same engine answers the web UI's Data browser and run-view pane
 * the campaign's record as the ``campaign`` schema: ``campaign.campaign``, ``campaign.unit``,
   ``campaign.run``, ``campaign.job``, ``campaign.batch``, ``campaign.node``,
   ``campaign.container_failure``;
+* a search's trace as the ``search`` schema: ``search.<table>`` for each table its steps
+  handed over, a row per run and batch with ``batch``, ``batch_id`` and ``step``;
 * the views: ``run_view`` (one row per run with its unit's ``params_json`` and
   ``channels_json``, batch and host, plus run-less units), ``config_view`` (the resolved
   configuration as one row per node, ``fullkey`` ``$.a.b``), ``container_failure_view``,

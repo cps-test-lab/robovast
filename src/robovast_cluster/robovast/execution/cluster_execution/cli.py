@@ -486,7 +486,9 @@ def _echo_placement(placement):
     if not data:
         click.echo("  node-local data: nothing pinned (a StorageClass backs it)")
         return
-    click.echo(f"  workspaces, results and registry on {data} "
+    tenants = placement["data_tenants"]
+    listed = (", ".join(tenants[:-1]) + " and " + tenants[-1]) if len(tenants) > 1 else tenants[0]
+    click.echo(f"  {listed} on {data} "
                f"({reason.get(placement.get('data_source'), 'decided')})")
     if build and build != data:
         click.echo(f"  build cache on {build}")
@@ -835,6 +837,7 @@ def setup(list_configs, namespace, options, force, gpu_replicas, no_gpu, kube_co
                                  cpu_governor=performance_governor,
                                  tailnet=tailnet,
                                  job_node_aliases=job_node_aliases,
+                                 data_root=data_root,
                                  **cluster_kwargs)
         click.echo("✓ Cluster setup completed successfully!")
         # Stated rather than only logged. No flag is the normal way to run this, so the
@@ -1184,6 +1187,11 @@ def upgrade(namespace, kube_context, timeout, no_restart, yes, results_storage_s
             # so a script that did not pass --yes fails loudly instead of rolling over a
             # campaign nobody was watching.
             click.confirm("  roll anyway?", abort=True)
+        # The directories the re-rendered pods will mount, as the live ones mount them,
+        # checked on their nodes before anything below changes the deployment.
+        from .storage_checks import \
+            check_found_storage  # pylint: disable=import-outside-toplevel
+        check_found_storage(namespace, kube_context)
         # Recovered (or minted, on a deployment that has none yet) exactly as `cluster setup`
         # does, and for the same reason: the push Secret is rendered from host AND password
         # and replaced on conflict, so upgrading with the host alone rewrites it without the

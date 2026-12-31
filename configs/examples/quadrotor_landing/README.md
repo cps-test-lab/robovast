@@ -1,13 +1,13 @@
-# Quadrotor landing — search example (random / QD / Optuna)
+# Quadrotor landing — search example (random / QD / Optuna / stages)
 
 A toy 2D quadrotor must hover and land on a pad at `x = 0` in wind. It is
 deliberately simple ([files/quadrotor_sim.py](files/quadrotor_sim.py),
 single file, numpy only) but **stochastic** — wind gusts and sensor noise mean a
 given parameter set can land on one run and fail on the next.
 
-All four share one scenario and sim. The three search variants also share the
+All five share one scenario and sim. The four search variants also share the
 wind variation, `QuadMetrics` and the `extract` module; they differ in `strategy`
-(and its `strategy_parameters`) and in their budget:
+(and its `strategy_parameters`) and in their budget — the staged one runs a strategy per stage:
 
 | File | Mode | Run with |
 |---|---|---|
@@ -15,6 +15,7 @@ wind variation, `QuadMetrics` and the `extract` module; they differ in `strategy
 | [quadrotor_landing_search.vast](quadrotor_landing_search.vast) | **random** search — coverage baseline | `vast workspace run` |
 | [quadrotor_landing_qd.vast](quadrotor_landing_qd.vast) | **quality-diversity** (pyribs) — archive of *distinct* failures | `vast workspace run` (`pip install 'robovast[qd]'`) |
 | [quadrotor_landing_optuna.vast](quadrotor_landing_optuna.vast) | **Optuna TPE** — efficient single worst-case | `vast workspace run` (`pip install 'robovast[optuna]'`) |
+| [quadrotor_landing_stages.vast](quadrotor_landing_stages.vast) | **a search in three stages** — the wind's coin-flip contour, the hardest thrust gain on it, every descent rate there | `vast workspace run` (`pip install 'robovast[optuna]'`) |
 
 ## Variation points (search space)
 
@@ -45,16 +46,16 @@ combinations — no single parameter explains a failure:
 ## Scoring: the `extract` module
 
 The sim writes only the **raw** `trajectory.csv` (`t, x, z, vx, vz, tilt`) per
-run. [search/metrics.py](search/metrics.py) (`QuadMetrics`) derives a per-run
-`metrics.csv` from it, and
+run. [search/metrics.py](search/metrics.py) (`QuadMetrics`) derives a `metrics`
+row per run from it, and
 [search/extract.py](search/extract.py) (`QuadExtract`) is the one SUT-specific
 scoring step — referenced from the `.vast` as `search/extract.py:QuadExtract` and
-parameterizable via `extract.params`. It reads those per-run files and derives,
-aggregated over a config's runs:
+parameterizable via `extract.params`. It reads the batch's `metrics` rows and
+derives, aggregated over a config's runs:
 
 - **objective** `failure_rate` (from `test.xml`),
 - **measures** `max_tilt`, `drift_dist`, `landing_speed`, `control_effort`
-  (from `metrics.csv`).
+  (from the `metrics` rows).
 
 Aggregated **worst-case** across a config's runs, not averaged (`extract.params`
 takes `aggregate: worst | quantile | mean`). Every measure is a cost, so the
@@ -71,8 +72,9 @@ The QD archive's `strategy_parameters.archive.measures` select/bound which
 measures form the behavior space. The batch `.vast` lists
 `search/metrics.py:QuadMetrics` under `results_processing.postprocessing`, the
 search files under `search.postprocessing`, so the notebooks and the extractor
-read the same per-run `metrics.csv` — one source of truth, no duplicated metric
-logic.
+read the same metrics — each run's `metrics.csv` at the campaign's end, each batch's
+rows (kept as `search.metrics`) during the search — one source of truth, no
+duplicated metric logic.
 
 ## Visualization
 

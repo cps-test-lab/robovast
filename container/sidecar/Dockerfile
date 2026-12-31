@@ -2,13 +2,16 @@
 #
 # The helper every pod the service launches moves its bytes with: the init container that
 # lands a job's inputs (`curl | tar` from the service's data plane), the container that
-# delivers its outputs (`tar | curl` into it), and the context fetch of an image build.
-# Nothing in a pod reaches storage by any other route, so the image carries exactly the
-# two tools those pipelines are made of (robovast/execution/cluster_execution/pod_access.py):
+# delivers its outputs (the delivery's sender piped into `curl`), the file agent that ships a
+# run's growth while it lasts, and the context fetch of an image build. Nothing in a pod
+# reaches storage by any other route, so the image carries exactly what those pipelines are
+# made of (robovast/execution/cluster_execution/pod_access.py):
 #   curl                        — the HTTP half; `-f` turns a refused response into an
 #                                 exit status the pipeline's caller can read
-#   tar (GNU)                   — the archive half; the pipelines use `--exclude`, which
-#                                 busybox's applet lacks, so GNU tar is installed over it
+#   tar (GNU)                   — the archive half of a fetch, installed over busybox's applet
+#   python3                     — from the base image: the delivery's sender (deliver.py) and
+#                                 the file agent, both standard-library scripts the pod
+#                                 receives as files
 
 # Digest-pinned: an untagged or merely tagged FROM resolves to whatever that tag points at
 # on the day of the build, so two builds of the same commit can start from different bytes.

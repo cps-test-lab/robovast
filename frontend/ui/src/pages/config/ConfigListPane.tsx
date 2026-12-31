@@ -11,10 +11,12 @@ import Paper from '@mui/material/Paper'
 import Stack from '@mui/material/Stack'
 import Typography from '@mui/material/Typography'
 import PlayArrowRoundedIcon from '@mui/icons-material/PlayArrowRounded'
+import { PodLines } from './ConfigEditorPane'
 import { type ConfigEditor } from './useConfigEditor'
 
 export function ConfigListPane({ editor }: { editor: ConfigEditor }) {
-  const { selected, generate, preview, previewErr, selectedCfg, setSelectedCfg } = editor
+  const { selected, generate, preview, previewErr, previewStage, selectedCfg, setSelectedCfg } =
+    editor
 
   return (
     <Stack spacing={1} sx={{ minWidth: 0, height: '100%' }}>
@@ -27,12 +29,18 @@ export function ConfigListPane({ editor }: { editor: ConfigEditor }) {
       >
         Generate
       </Button>
+      {generate.isPending ? (
+        <Typography variant="caption" color="text.secondary">
+          {previewStage || 'composing configurations…'}
+        </Typography>
+      ) : null}
       {preview ? (
         <Typography variant="caption" color="text.secondary">
           {preview.configs} configs · {preview.total_trials} trials
           {preview.jobs !== preview.total_trials ? ` · ${preview.jobs} jobs` : ''}
         </Typography>
       ) : null}
+      {preview && preview.pods.length > 0 ? <PodLines pods={preview.pods} /> : null}
       {previewErr ? (
         // pre-wrap: a plugin that broke reports the frames it broke in, one per line.
         <Alert severity="error" sx={{ whiteSpace: 'pre-wrap' }}>

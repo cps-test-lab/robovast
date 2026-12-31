@@ -16,7 +16,6 @@ import os
 import pytest
 import yaml
 
-from robovast.common.config import RESERVED_ENV_NAMES
 from robovast.common.config_generation import _resolve_config_sut_blocks
 from robovast.common.sut_channel import (ABSENT, SutChannelError, check_destinations,
                                          declared_sources, is_absent, materialize,
@@ -80,31 +79,18 @@ def test_a_destination_naming_no_declared_source_is_refused_listing_the_real_one
         resolve_sut_path(sources, "nav3.a.b")
 
 
-def test_env_resolves_without_being_declared(campaign):
-    """The environment is the channel's second carrier, not another kind of document."""
+@pytest.mark.parametrize("name", ["NAV2_PROFILE", "CAMPAIGN_ID"])
+def test_a_destination_on_the_environment_is_refused(campaign, name):
+    """No execution backend delivers an environment per configuration, so a factor written
+    there would not vary. Refused where every destination is resolved, before composition."""
     execution, vast_dir = campaign
-    source, path = resolve_sut_path(declared_sources(execution, vast_dir), "env.NAV2_PROFILE")
-    assert source is None and path == "NAV2_PROFILE"
+    with pytest.raises(SutChannelError, match="does not deliver per configuration"):
+        resolve_sut_path(declared_sources(execution, vast_dir), f"env.{name}")
+    with pytest.raises(SutChannelError, match="does not deliver per configuration"):
+        check_destinations(execution, vast_dir, [f"env.{name}"])
 
 
 # --- who may declare a source -----------------------------------------------------------
-
-@pytest.mark.parametrize("reserved", sorted(RESERVED_ENV_NAMES))
-def test_the_env_carrier_cannot_overwrite_what_robovast_sets(reserved):
-    """``execution.env`` refuses these, and this carrier reaches the same environment by a
-    different route -- so without the guard here the channel would be a way around a rule
-    the other route enforces."""
-    with pytest.raises(SutChannelError, match="may not override"):
-        resolve_sut_path({}, f"env.{reserved}")
-
-
-def test_the_two_routes_into_the_environment_share_one_reserved_set():
-    """Two lists would drift, and the drift is silent: a name guarded on one route and not
-    the other reads as guarded everywhere."""
-    from robovast.common.config import ExecutionConfig
-    with pytest.raises(ValueError, match="reserved"):
-        ExecutionConfig(containers={}, runs=1, env=[{"CAMPAIGN_ID": "x"}])
-
 
 @pytest.mark.parametrize("container,owner", [("simulation", "sim:"), ("scenario", "scenario:")])
 def test_a_source_on_a_container_another_channel_owns_is_refused(tmp_path, container, owner):
@@ -203,10 +189,8 @@ def test_materialize_writes_one_rewritten_copy_per_configuration(campaign, tmp_p
         f"{base}.inflation_layer.inflation_radius": 0.30,
         f"{base}.plugins": ["obstacle_layer"],
         "bt.//RecoveryNode[@name='NavigateRecovery']/@number_of_retries": 2,
-        "env.NAV2_PROFILE": "aggressive",
     }, out, "config1")
 
-    assert contribution.env == {"NAV2_PROFILE": "aggressive"}
     assert {rel for rel, _ in contribution.files} == {"files/nav2_params.yaml",
                                                       "files/nav2_bt.xml"}
     written = dict(contribution.files)
@@ -296,6 +280,18 @@ def test_a_campaign_declaring_no_source_stages_nothing(campaign, tmp_path):
     assert not configs[0].get("_config_files")
 
 
+@pytest.mark.parametrize("destination", ["env.NAV2_PROFILE", "nav2.a.b"])
+def test_with_no_source_declared_a_destination_is_refused_not_dropped(
+        campaign, tmp_path, destination):
+    """A plugin may write a destination without declaring it. With no source declared there is
+    nothing to write it into, and dropping it would be a factor that did not vary."""
+    _, vast_dir = campaign
+    configs = [{"name": "plain", "_config_name": "plain", "sut": {destination: 1}}]
+    with pytest.raises(SutChannelError):
+        _resolve_config_sut_blocks(configs, {"execution": {}, "configuration": [{"name": "plain"}]},
+                                   vast_dir, str(tmp_path / "out"))
+
+
 def test_absence_removes_the_node_rather_than_emptying_it(campaign, tmp_path):
     """A block that is present and empty is not one that is absent, and a stack tells them
     apart -- which is why this is a value and not an assignment of null."""
@@ -307,13 +303,6 @@ def test_absence_removes_the_node_rather_than_emptying_it(campaign, tmp_path):
     written = dict(contribution.files)["files/nav2_params.yaml"]
     params = yaml.safe_load(open(written, encoding="utf-8"))
     assert "voxel_layer" not in params["local_costmap"]["local_costmap"]["ros__parameters"]
-
-
-def test_absence_on_the_environment_means_unset(campaign, tmp_path):
-    execution, vast_dir = campaign
-    contribution = materialize(execution, vast_dir, {"env.NAV2_PROFILE": {ABSENT: True}},
-                               str(tmp_path / "out"), "config1")
-    assert contribution.env == {"NAV2_PROFILE": None}
 
 
 def test_the_absence_marker_is_recognised_narrowly():

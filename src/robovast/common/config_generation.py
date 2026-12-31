@@ -171,6 +171,103 @@ def aux_images_fixed() -> bool:
     return _aux_image_fixer.get() is not None
 
 
+# Which image each container a campaign builds runs here. A simulator query names a container
+# that adds packages as a symbolic ``build:<container>`` ref (:func:`~robovast.common.simulators.
+# simulator_image`), because a world shipped by the campaign's own package exists in that image
+# and nowhere else; the service that composes knows the concrete image and sets it here, scoped
+# like the factory above. ``None`` -- nothing registered -- is a composition no service arranged,
+# which has no built image to ask.
+_built_images: "contextvars.ContextVar" = contextvars.ContextVar(
+    "robovast_built_images", default=None)
+
+#: A registered entry saying the simulator is asked in the image the replayed campaign's source
+#: asked it in, the base its build starts from, rather than in the built one
+#: (:func:`replays_base_image`).
+REPLAYED_BASE = {"replayed_base": True}
+
+
+def set_built_images(images):
+    """Register ``{container name: {"ref", "identity"} or None}`` for this context.
+
+    ``ref`` is the concrete image a container is started from; ``identity`` the name a message
+    carries: the store's registry-free identity outside a campaign, and in a campaign the ref
+    it pinned, which its records already name. ``None`` for a container means
+    its image is not built, ``{"building": build_id}`` that it is being built, and
+    ``{"unresolved": reason}`` that a campaign's record does not resolve it, and
+    ``{"refused": reason, "next_step": step}`` that it cannot be looked up or built here.
+    :data:`REPLAYED_BASE` is a replay whose source asked the simulator
+    in the base image. Returns the ``Token`` like :func:`set_container_runner_factory`.
+    """
+    return _built_images.set(None if images is None else dict(images))
+
+
+def built_images():
+    """The mapping :func:`set_built_images` registered here, or ``None``."""
+    return _built_images.get()
+
+
+def replays_base_image(container: str) -> bool:
+    """Whether this context replays a campaign whose source asked *container*'s simulator in
+    the base image its build starts from, rather than in the built image.
+
+    A replay runs the images its source recorded, and a source composed before the simulator was
+    asked in the built image recorded the base image for its queries.
+    """
+    return (_built_images.get() or {}).get(container) == REPLAYED_BASE
+
+
+def _resolve_built_spec(spec):
+    """``(spec to run, image to name)``: a ``build:<container>`` image swapped for the built one.
+
+    Any other image is returned as it is. A ``build:`` ref with no built image registered here
+    raises :class:`~robovast.common.errors.ImageNotBuilt` rather than running the question in
+    some other image: the base image has neither the campaign's packages nor its worlds, so its
+    answer would be about a different campaign.
+    """
+    from dataclasses import replace  # pylint: disable=import-outside-toplevel
+
+    from robovast.common.errors import ImageNotBuilt  # pylint: disable=import-outside-toplevel
+    from robovast.common.execution import (  # pylint: disable=import-outside-toplevel
+        build_image_tag, is_build_image_ref)
+    image = getattr(spec, "image", "") or ""
+    if not is_build_image_ref(image):
+        return spec, image
+    name = build_image_tag(image)
+    registered = _built_images.get()
+    if registered is None:
+        raise ImageNotBuilt(
+            f"this campaign's simulator checks run in the image it builds for container "
+            f"{name!r}, and only a RoboVAST service builds it; composing here has no such "
+            "image to ask",
+            next_step="preview the campaign through a service -- `vast workspace preview "
+                      "<workspace>`, or the MCP tool preview_configurations -- which builds "
+                      "the image and asks the simulator in it")
+    found = registered.get(name)
+    if found and found.get("building"):
+        build_id = found["building"]
+        raise ImageNotBuilt(
+            f"the campaign's image for container {name!r} is being built (build {build_id}), "
+            "and the simulator is asked in the image the campaign runs",
+            next_step=f"follow it with get_image_build_log(build_id={build_id!r}) or `vast "
+                      f"image log {build_id}`, and validate again once it is built")
+    if found and found.get("refused"):
+        raise ImageNotBuilt(
+            f"the campaign's image for container {name!r}, which the simulator is asked in, "
+            f"cannot be looked up or built here: {found['refused']}",
+            next_step=found.get("next_step") or "")
+    if found and found.get("unresolved"):
+        raise ValueError(
+            f"the image this campaign ran container {name!r} in cannot be resolved from its "
+            f"record, and the simulator is asked in that image: {found['unresolved']}")
+    if not found or not found.get("ref"):
+        raise ImageNotBuilt(
+            f"the campaign's image for container {name!r} is not built, and the simulator "
+            "is asked in the image the campaign runs",
+            next_step="preview_configurations builds it and asks again; validate_project "
+                      "starts the build")
+    return replace(spec, image=found["ref"]), found["identity"]
+
+
 def aux_image_digest(spec, runner=None, *, image_project=None, image_project_tag=None,
                      purpose="") -> str:
     """The ``sha256:…`` digest of the image *spec*'s container runs in here; raise if unreadable.
@@ -467,8 +564,12 @@ def _run_json_query(query, vast_dir, *, what, image_project=None, image_project_
     with the reason it does not.
 
     *digests* collects ``{container name: digest}`` of the image that answered.
+
+    A ``build:`` image runs in the campaign's built image (:func:`_resolve_built_spec`), and is
+    named by its identity, never by the registry ref it is started from.
     """
-    runner = _make_container_runner(_query_spec(query.spec), image_project=image_project,
+    spec, image = _resolve_built_spec(query.spec)
+    runner = _make_container_runner(_query_spec(spec), image_project=image_project,
                                     image_project_tag=image_project_tag,
                                     purpose=what)
     if runner is None:
@@ -484,7 +585,7 @@ def _run_json_query(query, vast_dir, *, what, image_project=None, image_project_
                 _stage_query_documents(runner, query, expose)
         runner.run(query.command, lines.append)
         if digests is not None:
-            digests[query.spec.container_name()] = aux_image_digest(query.spec, runner)
+            digests[spec.container_name()] = aux_image_digest(spec, runner)
     except subprocess.CalledProcessError as exc:
         # The container's own words, not the runner's exit status. ``CalledProcessError``
         # renders as "returned non-zero exit status N" and nothing else, and the failure this
@@ -495,7 +596,7 @@ def _run_json_query(query, vast_dir, *, what, image_project=None, image_project_
                  or _command_failure(str(exc.output or "").splitlines())
                  or _command_failure(lines))
         raise RuntimeError(
-            f"{what} failed in {getattr(query.spec, 'image', '') or 'its image'}: "
+            f"{what} failed in {image or 'its image'}: "
             f"{spoke or exc}") from exc
     finally:
         runner.close()
@@ -508,6 +609,17 @@ def _run_json_query(query, vast_dir, *, what, image_project=None, image_project_
             f"{what} printed no JSON; its output was: "
             + " | ".join(str(line) for line in lines[-3:]))
     return payload
+
+
+def _record_aux_image(aux_images, query) -> None:
+    """Record in *aux_images* the image *query*'s container runs, as the composition result
+    carries it: the built image for a ``build:`` ref (:func:`_resolve_built_spec`), since that
+    is the one a replay has to run again.
+    """
+    if aux_images is None or getattr(query, "spec", None) is None:
+        return
+    spec, _image = _resolve_built_spec(query.spec)
+    aux_images[spec.container_name()] = spec.image
 
 
 def _query_spec(spec):
@@ -679,7 +791,9 @@ def _check_declared_contracts(config, classes_and_parameters, scenario_parameter
     slot_writers: dict = {}
 
     backend = backend_key_checker = None
-    sut_destinations: list = []
+    # The configuration's fixed ``sut:`` block is checked here with the factors' destinations,
+    # so a wrong one is refused before any variation runs, whether or not a source is declared.
+    sut_destinations: list = sorted(channel(config, SUT) or {})
     for variation_class, variation_parameters in classes_and_parameters:
         try:
             # Validated first. `declared_outputs` reads `.outputs()` off the plugin's own
@@ -834,16 +948,17 @@ def describe_world_payload(execution, block, vast_dir, *, entities: bool = False
     the same traps: the override pre-check below, and the ``describe_world`` operation a caller
     uses to *write* an override in the first place. Raises
     :class:`WorldQueryUnavailable` when no answer is possible, naming which of the reasons it
-    is -- no backend, a backend that cannot describe, an image that has to be built first, no
-    container runner here, or a simulator that answered nothing.
+    is -- no backend, a backend that cannot describe, no container runner here, or a simulator
+    that answered nothing -- and :class:`~robovast.common.errors.ImageNotBuilt` when the world
+    is described by the campaign's own built image and that is not built yet
+    (:func:`_resolve_built_spec`). The image returned is the one the answer came from, named
+    by its identity.
 
     A **partial** answer is not one of those reasons: a simulator that exits non-zero having still
     printed a payload answered what it could, and that payload is returned with whatever it says in
     its own ``errors``. Every consumer here already treats an absent half as unverifiable rather
     than as wrong, so half an answer is strictly better than none.
     """
-    from robovast.common.execution import \
-        is_build_image_ref  # pylint: disable=import-outside-toplevel
     from robovast.common.simulators import backend_name  # pylint: disable=import-outside-toplevel
     from robovast.common.simulators import resolve_backend
 
@@ -856,12 +971,8 @@ def describe_world_payload(execution, block, vast_dir, *, entities: bool = False
                                    entities=entities, targets=targets)
     if query is None:
         raise WorldQueryUnavailable(f"the {name!r} backend cannot describe a world")
-    image = getattr(query.spec, "image", "") or ""
-    if is_build_image_ref(image):
-        raise WorldQueryUnavailable(
-            f"this campaign's world is described by its own built image ({image}), which does "
-            "not exist yet -- build the experiment image first")
-    runner = _make_container_runner(_query_spec(query.spec), purpose="the world description")
+    spec, image = _resolve_built_spec(query.spec)
+    runner = _make_container_runner(_query_spec(spec), purpose="the world description")
     if runner is None:
         raise WorldQueryUnavailable("no container runner is available here")
     lines = []
@@ -1106,46 +1217,32 @@ def _resolve_config_sut_blocks(configs, parameters, vast_dir, output_dir):
     half needs nothing from the backend.
     """
     from robovast.common.sut_channel import (  # pylint: disable=import-outside-toplevel
-        ENV_SOURCE, SutChannelError, check_destinations, declared_sources, materialize,
-        merge_sut_block, split_destination)
+        check_destinations, declared_sources, materialize, merge_sut_block)
 
     execution = parameters.get("execution", {}) or {}
     authored = {c.get("name"): channel(c, SUT)
                 for c in (parameters.get("configuration") or [])}
+    blocks = [merge_sut_block(authored.get(config.get("_config_name")) or {},
+                              config.get("sut") or {})
+              for config in configs]
     # A DECLARED SOURCE IS STAGED EVEN WHEN NOTHING ADDRESSES IT. Declaring one drops the original
     # from run_files for the campaign as a whole, so returning early here leaves a campaign that
     # declares a source and varies nothing with no copy of that file anywhere -- and the stack fails
     # on a missing path, a long way from the declaration.
     if not declared_sources(execution, vast_dir):
+        # With nothing declared there is nothing to write into. The fixed block was refused
+        # before the variations ran; a destination a plugin wrote without declaring it is
+        # refused here rather than dropped.
+        written = sorted({destination for block in blocks for destination in block})
+        if written:
+            check_destinations(execution, vast_dir, written)
         return
 
-    # THE FIXED BLOCK IS CHECKED LIKE A FACTOR IS. A variation's destinations are checked with
-    # the rest of its declared outputs; an authored block reaches no plugin, and a mapping
-    # format's assignment creates the path it was given -- so a misspelt destination would
-    # write a key the stack never reads, in a cell that runs and reports normally. Checked
-    # once over the union rather than per configuration: what a source can address depends on
-    # the file, and every configuration reads the same one.
-    fixed = {destination for block in authored.values() for destination in block}
-    if fixed:
-        check_destinations(execution, vast_dir, sorted(fixed))
-
-    for config in configs:
-        block = merge_sut_block(authored.get(config.get("_config_name")) or {},
-                                config.get("sut") or {})
+    for config, block in zip(configs, blocks):
         # No `continue` on an empty block, for the same reason: this configuration still needs its
         # copy of every declared source. `materialize` writes an untouched source out as loaded, so
         # an empty block yields a file equivalent to the campaign's own -- which is exactly what a
         # control cell should run.
-        # The environment is the channel's second carrier and no execution backend
-        # delivers it per configuration yet. Refused rather than dropped: a destination
-        # that quietly does nothing is a campaign whose factor did not vary, reported
-        # nowhere.
-        env_bound = [d for d in block if split_destination(d)[0] == ENV_SOURCE]
-        if env_bound:
-            raise SutChannelError(
-                f"{', '.join(sorted(env_bound))}: the sut: channel's environment carrier "
-                "is not delivered per configuration yet, so these would silently do "
-                "nothing. Address a declared config file instead.")
         contribution = materialize(execution, vast_dir, block, output_dir,
                                    config.get("name", ""))
         config["sut"] = block
@@ -1273,9 +1370,8 @@ def _resolve_config_sim_blocks(configs, parameters, vast_dir, run_files,
         key = _query_key(query)
         if key in answers:
             return answers[key]
-        if aux_images is not None and getattr(query, "spec", None) is not None:
-            aux_images[query.spec.container_name()] = query.spec.image
         try:
+            _record_aux_image(aux_images, query)
             answers[key] = _run_input_files_query(
                 query, vast_dir, image_project=image_project,
                 image_project_tag=image_project_tag, digests=aux_digests)
@@ -1346,8 +1442,7 @@ def query_on_demand_streams(execution, block, vast_dir, *, image_project=None,
         key = _query_key(query)
         if answers is not None and key in answers:
             return answers[key]
-        if aux_images is not None and getattr(query, "spec", None) is not None:
-            aux_images[query.spec.container_name()] = query.spec.image
+        _record_aux_image(aux_images, query)
         reply = _run_json_query(query, vast_dir,
                                 what="the simulator backend's on-demand streams query",
                                 image_project=image_project, image_project_tag=image_project_tag,
@@ -1360,16 +1455,19 @@ def query_on_demand_streams(execution, block, vast_dir, *, image_project=None,
 
 
 def left_out_streams(parameters, streams) -> list:
-    """*streams* less those the campaign itself names for its results side.
+    """*streams* less the drawn ones the campaign itself names for its results side.
 
-    A decoder entry or a camera panel naming a topic is the campaign asking for it, as surely
-    as listing it under ``execution.recording.ros2.topics`` -- and validation already holds
-    every such topic to be recorded -- so it is never left out.
+    A decoder entry or a camera panel naming a camera topic is the campaign asking for it in
+    its bag, as surely as listing it under ``execution.recording.ros2.topics``, and a video
+    of it at the campaign's end would otherwise mean drawing every run again -- so it is
+    never left out. A ``stored`` topic the results side names is left out all the same: its
+    table is read from the simulator's recording.
     """
     from robovast.common.config_validation import \
         named_recorded_topics  # pylint: disable=import-outside-toplevel
     named = {topic for topic, _field in named_recorded_topics(parameters or {})}
-    return [s for s in (streams or []) if s["topic"] not in named]
+    return [s for s in (streams or [])
+            if s["topic"] not in named or s.get("given_as") == "stored"]
 
 
 def _resolve_recording_left_out(configs, parameters, vast_dir, blocks, **query_kwargs):
@@ -1823,7 +1921,10 @@ COMPOSITION_ONLY_EXECUTION_KEYS = frozenset({"scenario_file", "run_files", "gene
 # (``_read_files``), both part of its identity; an entry from 12 carries neither.
 # 14: each configuration carries the simulator streams its recording leaves out
 # (``recording.ros2.left_out``); an entry from 13 has none, and its jobs would be refused.
-_CACHE_FORMAT_VERSION = 14
+# 15: a simulator whose container adds packages is asked in the campaign's built image; an
+# entry from 14 asked it in the base image, and composed without a service it answers a
+# campaign that is otherwise refused.
+_CACHE_FORMAT_VERSION = 15
 
 
 def _build_generate_cache_key(
@@ -1837,6 +1938,7 @@ def _build_generate_cache_key(
     image_project: str | None = None,
     image_project_tag: str | None = None,
     image_pins: dict | None = None,
+    built_images: dict | None = None,
 ) -> CacheKey:
     """Build a FileCache2 CacheKey covering every input that affects generate_scenario_variations.
 
@@ -1909,6 +2011,17 @@ def _build_generate_cache_key(
     # fresh launch's key is what it is without them.
     if image_pins is not None:
         key.add("image_pins", json.dumps(dict(image_pins), sort_keys=True))
+
+    # The simulator's queries run in the campaign's built image (:func:`set_built_images`), so
+    # an entry composed against one build must never answer for another. By the ref a
+    # container starts from, which changes exactly when the image does and is the same in a
+    # preview and in the campaign started after it. Added only where a service registered its
+    # images, so a CLI composition's key is what it is without them.
+    if built_images is not None:
+        key.add("built_images", json.dumps(
+            {name: (found or {}).get("ref") or (found or {}).get("replayed_base")
+             for name, found in built_images.items()},
+            sort_keys=True))
 
     return key
 
@@ -2072,6 +2185,9 @@ def _compose_isolated(variation_file, output_dir, use_cache, progress_update_cal
                 "image_project_tag": image_project_tag,
                 # A replay's recorded digests, for the same reason as the project above.
                 "image_pins": image_pins,
+                # The campaign's built images are a ContextVar like the factory, but plain
+                # data, so they travel in the job rather than over a socket.
+                "built_images": _built_images.get(),
                 "result_path": result_path,
             }, f)
 
@@ -2353,6 +2469,7 @@ def generate_scenario_variations(variation_file, progress_update_callback=None, 
             image_project=image_project,
             image_project_tag=image_project_tag,
             image_pins=image_pins,
+            built_images=_built_images.get(),
         )
         _cached = _cache_meta.get_json(_cache_key)
         # Checking a hit fixes the helper images it names, as a started helper's would be.

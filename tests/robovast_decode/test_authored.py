@@ -17,6 +17,7 @@ from robovast_decode.authored import (JSONL_READERS, META_SUFFIX, read_rows, rea
                                       run_files)
 from robovast_decode.build import build
 from robovast_decode.tables import read_manifest
+from .conftest import run_table_file
 
 META = {"format": "behavior_tree_log", "version": 1, "scenario": "demo",
         "scenario_file": "/config/scenario.osc", "scenario_sha256": None, "tick_period": 0.1,
@@ -133,7 +134,7 @@ def test_a_build_writes_both_tables_from_the_one_file(tmp_path):
 
     assert not report.failed and not report.unknown
     assert report.built == {"behaviors": ["cfg/0"], "behaviors_meta": ["cfg/0"]}
-    meta = pq.read_table(campaign / ".cache" / "tables" / "behaviors_meta" / "cfg" / "0.parquet")
+    meta = pq.read_table(run_table_file(campaign, "behaviors_meta", "cfg", 0))
     row = meta.to_pylist()[0]
     assert meta.num_rows == 1
     assert (row["campaign_id"], row["config_name"], row["run_id"]) == (
@@ -146,3 +147,13 @@ def test_a_build_writes_both_tables_from_the_one_file(tmp_path):
     assert (entries["behaviors"]["runs"]["cfg/0"]["sources"]
             == entries["behaviors_meta"]["runs"]["cfg/0"]["sources"]
             == {"cfg/0/behaviors.jsonl": (run / "behaviors.jsonl").stat().st_size})
+
+
+def test_only_the_lines_before_a_csvs_header_are_its_preamble(tmp_path):
+    from robovast_decode.authored import header
+
+    path = tmp_path / "out.csv"
+    path.write_text('# units: s\n# by hand\na,note,b\n1,"x\n# y",2\n#3,z,4\n')
+    assert header(str(path)) == ["a", "note", "b"]
+    assert read_tables(str(path))["out"] == [
+        {"a": "1", "note": "x\n# y", "b": "2"}, {"a": "#3", "note": "z", "b": "4"}]

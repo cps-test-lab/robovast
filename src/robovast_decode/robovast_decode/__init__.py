@@ -18,7 +18,7 @@
 
 What a reader may rely on -- table names, column names and types, the views -- is the
 **data contract**, numbered by :data:`DATA_CONTRACT`. Where and how the tables are stored
-(``.cache/``, its manifest, the parquet layout) is private to this package and changes
+(``.cache/``, its catalog, the parquet layout) is private to this package and changes
 without notice; the contract number moves only when a name or a type a reader addresses
 does, and the changelog names the tables.
 """
@@ -36,5 +36,6 @@ except PackageNotFoundError:  # a source tree that was never installed
 #: 3: campaign.batch has recalls_recorded and complete; campaign.unit has recalled_from.
 #: 4: campaign.node has calibration_json.
 #: 5: ground_truth_poses.
-#: 6: run_rtf_view, the realtime factor per simulated second.
-DATA_CONTRACT = 6
+#: 6: campaign.stage; campaign.batch has stage_id; run_view has stage.
+#: 7: run_rtf_view, the realtime factor per simulated second.
+DATA_CONTRACT = 7

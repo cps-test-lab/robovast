@@ -73,6 +73,16 @@ here by what they do:
   shows when nothing bounds the search. Hovering gives the
   rounds, the binding criterion with its unit and its **scope**, every other declared criterion
   including the ``stopping`` ones, the best objective, and the **objective-over-rounds chart**.
+  A search in stages names the stage it is in (``stage 2/4 human``); the budget and the best are
+  that stage's, and the chart draws one segment per stage, each on its own scale under its own
+  objective. In the Results Explorer a round is labelled with the stage that proposed it
+  (``human · batch 3``) and its best is taken in that stage's direction.
+
+  A search that **ended before its last stage** -- a stage whose answer or region found nothing,
+  or a stop in the middle of a stage -- never looks like one that ran every stage: its phase
+  indicator carries ``ended at stage 2/4 human (region)`` as it carries a failed step, its ring
+  is amber rather than green, the hover names the stage, the reason and the stages not run, and
+  the chart marks the stages after it ``not run`` and says under the stage that ended it why.
 
   The scope matters on the hover because a ``runs`` budget counts the *campaign's* runs while the
   meter beside the ring counts the *current batch's*: two run figures that otherwise look like they
@@ -297,8 +307,10 @@ here by what they do:
   default; the share destination comes from the service's ``.env``).
   Once a ``.vast`` is selected the service composes it in the background, with a spinner and
   how many variation steps are done, and the config filter then offers its configuration
-  names: pick one or several, or type a glob to narrow the list. A filter that matches none
-  of them keeps *Launch* disabled. While a launched campaign composes, its run bar counts the
+  names: pick one or several, or type a glob to narrow the list. A ``.vast`` with a problem
+  of its own -- one validation finds without a container -- has its first problem named under
+  the filter at once, and no image build starts for it. A filter that matches none of them
+  keeps *Launch* disabled. While a launched campaign composes, its run bar counts the
   variation steps instead.
 * **Config** — a workspace-based ``.vast`` editor with live validation, a
   generated-configuration preview, and a per-configuration view the ``.vast`` declares. It
@@ -988,9 +1000,23 @@ samples: a campaign of sub-second runs yields single digits of in-window ticks a
 run put together, and a p95 over seven points is the maximum wearing a percentile's name.
 
 The advice works on a campaign that declares no ``resources`` block at all — which is the
-campaign that most needs it, since nothing else says what to set. The container *names* are
-read from the config either way, so the measured main container (recorded under the role name
-``robovast``) still resolves to a name that appears in the reader's file.
+campaign that most needs it, since nothing else says what to set. Each measured container is
+compared with the reservation it ran with, which composition decides rather than a match by
+name: the main container, recorded under the role name ``robovast``, runs with the
+``scenario`` block's ``resources`` — or, when the simulator is stepped in-process, with the
+``simulation`` block's where ``scenario`` sets none, because the two blocks fold into that one
+container. It is named by the block the reservation was written on, the line the reader edits.
+
+A container held at its own CPU limit — throttled in at least half of its CFS periods across
+the campaign — was measured using its limit, read back, so ``get_campaign_summary`` does not
+compare it with its reservation: it says the container was held at its declared figure and
+gives the suggestion as a floor (``cpu_limit_bound``), and compares the other containers alone.
+The panel here reads no throttling counters and compares every container.
+
+The advice an agent gets sizes memory on the kernel's own figure where ``system_usage``
+recorded one: ``anon + shmem + slab`` where every sample recorded all three, otherwise the
+cgroup's peak, which includes page cache; summed RSS only where neither was recorded. It says
+which one it used.
 
 **The same advice reaches an agent.** ``get_campaign_summary`` in the MCP server returns an
 ``advice`` list computed by :mod:`robovast.results_processing.advice`, which is the authority
@@ -1163,8 +1189,10 @@ service validates the whole project (schema + scenario references + plugin refs)
 after each edit — problems appear in the panel below the editor, and so does advice on a
 valid project (listed under the pass, since it does not take it away). **Generate** expands
 the config and lists the resolved configurations with their parameters, without
-running anything. Variation plugins declared in the ``.vast`` ``plugins:`` list are
-installed server-side automatically, so validation and preview resolve them.
+running anything. While it composes it says what it is doing: the variations done so far,
+or that the campaign's image is being built first, for a simulator that runs in it. Variation
+plugins declared in the ``.vast`` ``plugins:`` list are installed server-side automatically,
+so validation and preview resolve them.
 
 .. _config-view:
 
@@ -1556,7 +1584,8 @@ incomplete for are listed, each with its reason: a build that failed for the run
 stopped decoding and left only the rows before it (:ref:`results-table-cache`). Hover a name for
 its description; click it to browse it. Among them are the ``runs`` **dimension table**
 (per-run ``status``/``duration_s`` and each varied parameter as a ``param_*`` column) and the
-campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …). Write
+campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …) and, for a
+search, its trace as schema ``search`` (``search.metrics``, …). Write
 **read-only SQL** — DuckDB's dialect (:ref:`results-querying`) — in the editor and **Run** it;
 the result shows as a table and, via the chart builder, as a chart — pick *x* / *y* / *color*
 columns and a mark. A warning above the result names what the answer lacks: the runs a table it
