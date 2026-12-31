@@ -153,3 +153,19 @@ def test_the_unpinned_escape_is_explicit_and_needs_a_mirror():
         "unpinned without a mirror must fail, not fall back to the snapshot service"
     assert 'LABEL org.robovast.ubuntu-snapshot="${UBUNTU_SNAPSHOT}"' in text, \
         "the label must carry `none` too, or an unpinned image reads as a pinned one"
+
+
+CONTROLLER_DOCKERFILE = CONTAINER / "controller" / "Dockerfile"
+_ROQSIM_REF = re.compile(r"^ARG ROQSIM_REF=(?P<sha>[0-9a-f]{40})\s*$", re.MULTILINE)
+
+
+def test_the_controller_reads_recordings_with_the_roqsim_the_simulator_image_runs():
+    """The tables of a roqsim run's simulator topics are built in the controller, through the
+    converter the run's bridge published with. A controller on another roqsim commit than the
+    simulator image would convert with another converter than the one the run used."""
+    controller = CONTROLLER_DOCKERFILE.read_text(encoding="utf-8")
+    simulator = ROQSIM_DOCKERFILE.read_text(encoding="utf-8")
+    assert _ROQSIM_REF.findall(controller) == _ROQSIM_REF.findall(simulator)
+    assert len(_ROQSIM_REF.findall(simulator)) == 1
+    for text in (controller, simulator):
+        assert "/opt/roqsim/roqsim_ros_messages" in text

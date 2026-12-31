@@ -6,11 +6,11 @@
 
 ``NavMetrics`` reads three recorded tables and treats them differently on purpose: the
 collision oracle is refused when absent (a fabricated ``collided = 0`` is the single most
-misleading value this plugin could write), clearance degrades to an empty cell so the
+misleading value this plugin could write), clearance degrades to no value so the
 extractor drops that margin, and the behaviour transitions are optional -- a run that needed
 no recovery records none, and ``recovery_count`` is a QD measure rather than part of the
 verdict. The transitions also mark the navigation's start, so a run without any has no
-duration, in the same way a run without clearance has none: an empty cell, not a number.
+duration, in the same way a run without clearance has none: no value, not a number.
 
 The third was written as a guard inside a generator expression::
 
@@ -33,7 +33,8 @@ import pathlib
 
 import pytest
 
-from tests.examples.nav_search_fixtures import write_scenario_config
+from robovast_data import open_data
+from tests.examples.nav_search_fixtures import derive, write_scenario_config
 from tests.robovast_data.conftest import write_store
 
 EXAMPLE = pathlib.Path(__file__).resolve().parents[2] / "configs" / "examples" / "nav_search"
@@ -47,6 +48,11 @@ def _module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _metrics(module, run):
+    """One run's metrics, read through the run's tables as a batch's step reads them."""
+    return module._metrics_for_run(open_data(str(run)), run, "ground_truth_poses", (2.5, 0.0))
 
 
 def _run_dir(tmp_path, *, clearance=True, collision=True, behaviours=False):
@@ -78,50 +84,36 @@ def test_a_run_without_a_behaviours_table_is_measured_with_no_recoveries(tmp_pat
     module = _module()
     run = _run_dir(tmp_path, behaviours=False)
 
-    metrics = module._metrics_for_run(run, "ground_truth_poses", (2.5, 0.0))
+    metrics = _metrics(module, run)
 
     assert metrics is not None
     assert metrics["recovery_count"] == 0
     assert metrics["min_clearance"] == 0.42
     # The transitions are also where the navigation's start is read from, so without them
     # the run has clearance and arrival but no duration.
-    assert metrics["duration_s"] == ""
+    assert metrics["duration_s"] is None
 
 
 def test_a_behaviours_table_is_still_counted_when_present(tmp_path):
     module = _module()
     run = _run_dir(tmp_path, behaviours=True)
 
-    metrics = module._metrics_for_run(run, "ground_truth_poses", (2.5, 0.0))
+    metrics = _metrics(module, run)
 
     assert metrics["recovery_count"] == 2      # the two RUNNING transitions, not the third
     assert metrics["duration_s"] == 3.0        # from the first transition to the last
 
 
-def test_the_plugin_writes_a_metrics_row_for_such_a_run(tmp_path):
-    """End to end through the plugin, which is what the search loop calls."""
+def test_the_step_hands_over_a_metrics_row_for_such_a_run(tmp_path):
+    """End to end through the step, as a batch's postprocessing calls it."""
     module = _module()
     run = _run_dir(tmp_path, behaviours=False)
 
-    ok, note = module.NavMetrics()(str(run.parent.parent), str(tmp_path))
+    rows = derive(module.NavMetrics(), run.parent.parent)["nav_metrics"]
 
-    assert ok
-    assert "1 run(s)" in note
-    with open(run / "nav_metrics.csv", newline="", encoding="utf-8") as handle:
-        row = next(csv.DictReader(handle))
-    assert row["recovery_count"] == "0"
-
-
-def test_a_run_already_measured_is_left_unless_forced(tmp_path):
-    module = _module()
-    run = _run_dir(tmp_path)
-    plugin = module.NavMetrics()
-    plugin(str(run.parent.parent), str(tmp_path))
-
-    _ok, note = plugin(str(run.parent.parent), str(tmp_path))
-    assert "0 run(s) (1 up-to-date)" in note
-    _ok, note = plugin(str(run.parent.parent), str(tmp_path), force=True)
-    assert "for 1 run(s)" in note
+    assert rows[["config_name", "run_id"]].values.tolist() == [["c0", 0]]
+    assert rows["recovery_count"].tolist() == [0]
+    assert not (run / "nav_metrics.csv").exists(), "a step writes nothing into the run"
 
 
 def test_the_recorded_tables_are_read_from_the_recording(tmp_path):
@@ -131,10 +123,10 @@ def test_the_recorded_tables_are_read_from_the_recording(tmp_path):
     module = _module()
     run = nav_campaign(tmp_path / "nav-2026-01-01-00000000") / "cfg" / "0"
 
-    metrics = module._metrics_for_run(run, "ground_truth_poses", (2.5, 0.0))
+    metrics = _metrics(module, run)
 
     assert metrics is not None and metrics["collided"] == 1  # it records True twice
-    assert metrics["min_clearance"] == ""
+    assert metrics["min_clearance"] is None
 
 
 def test_a_missing_collision_oracle_is_still_refused(tmp_path):
@@ -144,13 +136,13 @@ def test_a_missing_collision_oracle_is_still_refused(tmp_path):
     run = _run_dir(tmp_path, collision=False)
 
     with pytest.raises(FileNotFoundError):
-        module._metrics_for_run(run, "ground_truth_poses", (2.5, 0.0))
+        _metrics(module, run)
 
 
 def test_a_missing_clearance_table_still_leaves_an_empty_cell(tmp_path):
     module = _module()
     run = _run_dir(tmp_path, clearance=False)
 
-    metrics = module._metrics_for_run(run, "ground_truth_poses", (2.5, 0.0))
+    metrics = _metrics(module, run)
 
-    assert metrics["min_clearance"] == ""
+    assert metrics["min_clearance"] is None

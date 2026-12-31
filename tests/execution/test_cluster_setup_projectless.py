@@ -80,6 +80,19 @@ def _deploy_stubs(monkeypatch):
     # API server; unstubbed, these tests wait out a connection timeout apiece.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
+    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
+    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
+                        "refuse_while_purging", lambda *a, **k: None)
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
+    # The placement is recorded as a label once the storage on it has been checked.
+    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
+                        "ensure_labeled", lambda *a, **k: [])
+    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
+                        "service_storage_from_cluster", lambda *a, **k: {})
     for name in ("apply_controller_rbac", "ensure_nvidia_device_plugin"):
         monkeypatch.setattr(cluster_setup, name, mock.Mock())
     # Returns a dict of what it changed, and setup logs its size -- a bare Mock has no len().
@@ -102,6 +115,8 @@ def _deploy_stubs(monkeypatch):
 
     # Placement now resolves against the live node list before anything is applied.
     _stub_placement(monkeypatch)
+    # So is the storage, on the node and in the claims; these tests are about placement.
+    monkeypatch.setattr(cluster_setup, "_check_storage", lambda *a, **k: None)
     config = mock.Mock()
     # Setup reports which image and digest the pod came up on, once it is serving. Two
     # more reads against the API server, and reporting-only -- they swallow their own
@@ -202,6 +217,19 @@ def test_gpus_are_provisioned_before_the_service_can_run_a_campaign(monkeypatch)
     # API server; unstubbed, these tests wait out a connection timeout apiece.
     monkeypatch.setattr(service_deploy, "verify_store_pod_infrastructure",
                         lambda *a, **k: None)
+    # Setup checks the live registry Deployment before it changes anything.
+    monkeypatch.setattr("robovast.execution.cluster_execution.store_pod."
+                        "refuse_a_pod_on_the_wrong_node", lambda *a, **k: None)
+    # And a pending purge, the storage it would recover, and the paths an upgrade mounts.
+    monkeypatch.setattr("robovast.execution.cluster_execution.data_purge."
+                        "refuse_while_purging", lambda *a, **k: None)
+    monkeypatch.setattr("robovast.execution.cluster_execution.storage_checks."
+                        "check_found_storage", lambda *a, **k: None)
+    # The placement is recorded as a label once the storage on it has been checked.
+    monkeypatch.setattr("robovast.execution.cluster_execution.node_placement."
+                        "ensure_labeled", lambda *a, **k: [])
+    monkeypatch.setattr("robovast.execution.cluster_execution.service_deploy."
+                        "service_storage_from_cluster", lambda *a, **k: {})
     monkeypatch.setattr(cluster_setup, "apply_node_id_labels", mock.Mock(return_value={}))
     monkeypatch.setattr(cluster_setup, "apply_job_node_aliases", mock.Mock(return_value=None))
     monkeypatch.setattr(cluster_setup, "ensure_nvidia_device_plugin",

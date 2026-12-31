@@ -41,6 +41,8 @@ import HelpOutlineRoundedIcon from '@mui/icons-material/HelpOutlineRounded'
 import PodcastsRoundedIcon from '@mui/icons-material/PodcastsRounded'
 import SensorsRoundedIcon from '@mui/icons-material/SensorsRounded'
 import SettingsRoundedIcon from '@mui/icons-material/SettingsRounded'
+import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded'
+import { ExportDialog } from '@/pages/ExportDialog'
 import { robovast, isRunning, resultsCampaigns, type CampaignSummary } from '@/lib/robovastClient'
 import {
   firstRunSelection,
@@ -297,6 +299,7 @@ export function RunView({
 }) {
   const queryClient = useQueryClient()
 
+  const [bagOpen, setBagOpen] = useState(false)
   const [runAnchor, setRunAnchor] = useState<HTMLElement | null>(null)
 
   // The campaigns every Results view offers (`resultsCampaigns`): recorded runs, or trials under
@@ -573,8 +576,23 @@ export function RunView({
             </IconButton>
           </Tooltip>
         ) : null}
+        {run && !live ? (
+          <Tooltip title="This run's whole bag: what it recorded, and the simulator's part written from its recording">
+            <IconButton size="small" aria-label="download bag" onClick={() => setBagOpen(true)}>
+              <DownloadRoundedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        ) : null}
         <RunSettingsMenu clock={clock} />
       </Stack>
+      {bagOpen && run ? (
+        <ExportDialog
+          campaignId={campaignId}
+          runKey={`${run.configName}/${run.runId}`}
+          open
+          onClose={() => setBagOpen(false)}
+        />
+      ) : null}
 
       <Popover
         open={!!runAnchor}

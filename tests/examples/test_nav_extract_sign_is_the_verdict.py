@@ -21,13 +21,14 @@ verdict inside a margin, which this objective exists to avoid.
 
 import pytest
 
-from tests.examples.nav_search_fixtures import example_module, write_run
+from tests.examples.nav_search_fixtures import example_module, rows_of, write_run
 
 
 def _score(tmp_path, name, **run):
     config_dir = tmp_path / name
     write_run(config_dir, 0, **run)
-    result = example_module("nav_extract").NavExtract(timeout=120.0).extract(config_dir)
+    result = example_module("nav_extract").NavExtract(timeout=120.0).extract(
+        config_dir, rows_of(config_dir))
     return result.objectives["robustness"], result.measures["failure_mode"]
 
 

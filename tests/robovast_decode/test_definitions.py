@@ -47,3 +47,12 @@ def test_a_type_nobody_defines_is_named_with_the_reason():
     missing = TypeCatalog().missing(["my_pkg/msg/Secret"])
     assert "my_pkg/msg/Secret" in missing
     assert "sidecar" in missing["my_pkg/msg/Secret"]
+
+
+def test_a_cbor_channel_decodes_without_a_definition():
+    catalog = TypeCatalog()
+    assert catalog.ensure("sim/msg/Nowhere", "cbor")
+    assert not catalog.ensure("sim/msg/Nowhere")
+    doc = catalog.deserialize(b"\xa1\x61\x74\xfb\x3f\xf8\x00\x00\x00\x00\x00\x00",
+                              "sim/msg/Nowhere", "cbor")
+    assert doc == {"t": 1.5}

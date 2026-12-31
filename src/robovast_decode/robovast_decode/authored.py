@@ -43,6 +43,7 @@ table carrying a quaternion gets its heading as ``orientation.yaw``.
 from __future__ import annotations
 
 import csv
+import itertools
 import hashlib
 import json
 import math
@@ -175,6 +176,12 @@ def jsonl_format(path: str) -> Optional[str]:
     return first.get("format") if isinstance(first, dict) else None
 
 
+def _after_preamble(lines):
+    """*lines* from a CSV's header on: only a ``#`` line before it is the producer's remark. One
+    after it is data, such as a line of a quoted text."""
+    return itertools.dropwhile(lambda line: line.startswith("#"), lines)
+
+
 def read_tables(path: str) -> Dict[str, list]:
     """A data file's tables, ``{table: rows}``; ``{}`` for a JSONL file of an unknown format.
 
@@ -194,7 +201,7 @@ def read_tables(path: str) -> Dict[str, list]:
             return {}
         return {table + suffix: rows for suffix, rows in layout.read(records).items()}
     with open(path, encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(line for line in fh if not line.startswith("#"))
+        reader = csv.DictReader(_after_preamble(fh))
         rows = list(reader)
         if any(None in row for row in rows):
             raise RaggedFile(f"a row has more fields than its header "
@@ -221,10 +228,7 @@ def header(path: str) -> Optional[List[str]]:
     if path.lower().endswith(".jsonl"):
         return None
     with open(path, encoding="utf-8", newline="") as fh:
-        for line in fh:
-            if not line.startswith("#"):
-                return next(csv.reader([line]), [])
-    return []
+        return next(csv.reader(_after_preamble(fh)), [])
 
 
 _ARROW = {INTEGER: pa.int64(), REAL: pa.float64(), TEXT: pa.string(), UNKNOWN: pa.null()}

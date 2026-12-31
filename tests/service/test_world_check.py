@@ -271,6 +271,23 @@ def test_output_reaches_the_caller_even_when_the_command_failed():
     assert any("cannot build" in line for line in lines)
 
 
+def test_stdouts_last_line_stays_apart_from_stderr():
+    """A JSON line printed without a trailing newline is still a line of its own.
+
+    Joined before splitting, stdout's last line would run into stderr's first, and the JSON
+    line the caller reads its answer from would no longer parse.
+    """
+    exec_call = _Exec(_Result(exit_code=1, stdout='setup\n{"components": []}',
+                              stderr="cannot build world\n"))
+    runner = ExecSlotContainerRunner(exec_call, workspace_id="ws-1",
+                                     config_path="a.vast")
+    lines = []
+    with pytest.raises(world_query.QueryCommandFailed) as failed:
+        runner.run(["roqsim"], lines.append)
+    assert lines == ["setup", '{"components": []}', "cannot build world"]
+    assert failed.value.output.splitlines() == lines
+
+
 # -- the check: what a caller is told ----------------------------------------
 
 
@@ -722,6 +739,16 @@ def test_a_recording_of_every_topic_says_which_streams_it_leaves_out(tmp_path, m
     assert "leaves out" in problem["message"]
     assert "/oakd/rgb/preview/image_raw (sensor_msgs/msg/Image)" in problem["message"]
     assert "/lidar/points" in problem["message"]
+
+
+def test_what_the_recording_gives_is_said_apart_from_the_on_demand_streams(tmp_path,
+                                                                          monkeypatch):
+    odom = {"topic": "/odom", "type": "nav_msgs/msg/Odometry", "given_as": "stored"}
+    drawn, given = _recording_check(monkeypatch, tmp_path, _parameters(), [_CAMERA, odom])
+    assert "/oakd/rgb/preview/image_raw" in drawn["message"] and "/odom" not in drawn["message"]
+    assert "/odom (nav_msgs/msg/Odometry)" in given["message"]
+    assert "simulator's own recording gives" in given["message"]
+    assert given["severity"] == "advice"
 
 
 def test_a_named_on_demand_stream_is_recorded_and_its_cost_said(tmp_path, monkeypatch):

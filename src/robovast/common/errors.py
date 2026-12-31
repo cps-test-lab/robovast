@@ -138,6 +138,23 @@ class ImageBuildFailed(RuntimeError):
     include_traceback = False
 
 
+class ProjectFileInvalid(ValueError):
+    """A ``.vast`` file has problems of its own, found by the checks that need no container.
+
+    Raised where a composition would otherwise first start or wait on an image build
+    (``config_validation.check_before_composing``). The message is one line per problem, each
+    as a validation reports it, so the first line is the first problem; *problems* keeps them
+    in the validation's ``{stage, config, field, message, severity}`` shape. A
+    ``ValueError``: the request is bad input, answered as such.
+    """
+
+    include_traceback = False
+
+    def __init__(self, message: str, problems: list):
+        super().__init__(message)
+        self.problems = list(problems)
+
+
 class ActionableError(Exception):
     """An error that knows the one command that would move the caller forward.
 
@@ -162,11 +179,25 @@ class ActionableError(Exception):
 class ImageNotBuilt(ActionableError):
     """Raised when a container's ``build:`` image is not in the deployment's own image store.
 
-    Never built implicitly: a diagnostic exec that quietly became a multi-minute image
-    build would answer a question nobody asked. What separates this from a dead end is the
-    *state* — no build known, one running, one failed, or one that succeeded and whose
-    image has since gone — and :func:`~robovast.service.image_build.not_built_message`
-    turns each into a different :attr:`ActionableError.next_step`.
+    An exec or a world description never builds implicitly: a diagnostic that quietly became a
+    multi-minute image build would answer a question nobody asked. (A validation or a preview
+    of a campaign whose simulator runs in its built image does build it, since the
+    configurations it reports are composed from the simulator's answers in that image.) Raised
+    as well where a composition asks the simulator in a built image that is not registered
+    or is still being built (``config_generation._resolve_built_spec``), with the next step
+    for that case. What separates an exec's refusal from a dead end is the *state* — no
+    build known, one running, one failed, or one that succeeded and whose image has since
+    gone — and :func:`~robovast.service.image_build.not_built_message` turns each into a
+    different :attr:`ActionableError.next_step`.
+    """
+
+
+class ExecContainersFull(ActionableError):
+    """An exec would start a container while callers already have as many as the service allows.
+
+    Refused rather than made room for: every container counted is some caller's -- held for
+    a source, or running a one-shot -- and taking one away would destroy work its caller is
+    still doing. The count is :func:`~robovast.service.container_exec.user_pool_max`.
     """
 
 

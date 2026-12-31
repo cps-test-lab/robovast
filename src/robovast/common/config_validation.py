@@ -38,10 +38,12 @@ This function is the shared core behind both the ``validate_config`` MCP tool
 and the ``vast configuration validate`` CLI command.
 """
 
+import functools
 import inspect
 import logging
 import os
 import re
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -518,10 +520,12 @@ def _generator_problems(raw, vast_dir):
 
     Resolution is checked here rather than left to composition because the failure it
     catches — a generator that is not installed *in the process that composes* — is
-    otherwise discovered after the user has already committed to a run.
+    otherwise discovered after the user has already committed to a run. A name a declared
+    ``plugins:`` spec may provide is reported as :func:`_resolution_problems` says.
     """
     from robovast.common.input_generation import (  # pylint: disable=import-outside-toplevel
-        load_input_generators, parse_generate_entry, resolve_input_generator, resolve_out_dir)
+        INPUT_GENERATORS_GROUP, load_input_generators, parse_generate_entry,
+        resolve_input_generator, resolve_out_dir)
 
     problems = []
     entries = ((raw.get("execution") or {}).get("generate")) or []
@@ -554,7 +558,9 @@ def _generator_problems(raw, vast_dir):
         try:
             resolve_input_generator(name, vast_dir, plugins)
         except Exception as e:  # noqa: BLE001
-            problems.append(_problem("generate", str(e), field=f"{field}.{name}"))
+            problems.extend(_resolution_problems(
+                "generate", "Input generator", name, INPUT_GENERATORS_GROUP, e, vast_dir,
+                raw.get("plugins") or (), field=f"{field}.{name}"))
         _warn_escaping_inputs(params.get("inputs"), vast_dir, f"{field}.{name}")
     return problems
 
@@ -1084,50 +1090,65 @@ def _scenario_parameter_names(scenario_file):
             if isinstance(p, dict) and "name" in p]
 
 
-def _unresolved_variation_problem(exc, vast_dir, declared_plugins, config_name):
-    """Turn an unresolved variation name into the *true* statement about it, or ``None``.
+def _unresolved_plugin_problem(stage, what, name, group, message, vast_dir, declared_plugins,
+                               *, config=None, field=None):
+    """Turn a plugin name that did not resolve into the *true* statement about it, or ``None``.
 
-    Three different situations reach here, and reporting them identically makes a correct
-    ``.vast`` look broken:
+    *what* names the kind of plugin (``"Variation class"``), *group* the entry-point group a
+    package registers it in, *message* the resolver's own refusal. Three different situations
+    reach here, and reporting them identically makes a correct ``.vast`` look broken:
 
     * **A staged plugin registers the name.** The project's ``.robovast_plugins/`` already
       holds the package (``vast workspace update``, or any earlier composition), so the name
       is real and composition will resolve it. This is not a problem with the file, so none
       is reported. It is deliberately not *confirmed* either: knowing the class behind the
-      name is a valid ``Variation`` needs the import, and validation must not import plugin
-      code into this long-lived process (see :mod:`robovast.common.config_plugins`).
+      name is valid needs the import, and validation must not import plugin code into this
+      long-lived process (see :mod:`robovast.common.config_plugins`).
     * **``plugins:`` declares specs that are not staged yet.** The name cannot be resolved
       *here* -- and the generic message's advice, "declare that package in ``plugins:``", is
       advice the author has already taken, so it reads as a wrong declaration or a missing
-      credential. It cost two re-uploads of a plugin that was correct all along. Say what is
-      actually true instead, and name what settles it.
-    * **Nothing declares it, or a staged project does not provide it.** The generic message is
-      right -- and for the second case it is better than the one above, since a staged project
-      has already composed and the name really is unknown. It also lists what does exist,
-      which is what a typo needs. Pass it through.
+      credential. Say what is actually true instead, and name what settles it: composing,
+      which installs the specs. So it is ``unchecked``, not an error, and does not stop the
+      preview that composes (:func:`check_before_composing`).
+    * **Nothing declares it, or a staged project does not provide it.** The resolver's
+      message is right -- and for the second case it is better than the one above, since a
+      staged project has already composed and the name really is unknown. It also lists what
+      does exist, which is what a typo needs. Pass it through.
     """
-    from robovast.common.config_plugins import \
-        staged_variation_type_names  # pylint: disable=import-outside-toplevel
+    from robovast.common.config_plugins import (  # pylint: disable=import-outside-toplevel
+        stages_plugins, staged_entry_point_names)
 
-    staged = staged_variation_type_names(vast_dir)
-    if exc.class_name and exc.class_name in staged:
+    if name and name in staged_entry_point_names(vast_dir, group):
         return None
-    # Only while nothing is staged. A project that *has* a plugin dir has already composed,
-    # so "this resolves once you compose" would be false there -- and a name that dir does
-    # not provide is genuinely unknown (a typo, most often), which the generic message
-    # serves better: it lists the names that do exist.
-    if declared_plugins and not staged:
+    # Only while nothing is staged, in any group. A project that *has* a plugin dir has
+    # already composed, so "this resolves once you compose" would be false there.
+    if declared_plugins and not stages_plugins(vast_dir):
         return _problem(
-            "variation",
-            f"Variation class '{exc.class_name}' did not resolve here. The .vast declares "
+            stage,
+            f"{what} '{name}' did not resolve here. The .vast declares "
             "'plugins:', and declared specs are installed during config *generation*, not by "
             "this check -- so this is expected until the project has composed once, and is "
             "not evidence that the declaration is wrong. What settles it: "
             "preview_configurations(limit=1) composes, installing the specs into "
-            ".robovast_plugins/ first, and then either expands the sweep or fails with the "
-            "plugin's own reason. Seconds, and no compute.",
-            config=config_name, field="variations")
-    return _problem("variation", str(exc), config=config_name, field="variations")
+            ".robovast_plugins/ first; validating again after that resolves the name or "
+            "reports it unknown. Seconds, and no compute.",
+            config=config, field=field, severity="unchecked")
+    return _problem(stage, message, config=config, field=field)
+
+
+def _resolution_problems(stage, what, ref, group, exc, vast_dir, declared_plugins, *, field):
+    """The problems -- none or one -- for a plugin *ref* a resolver refused with *exc*.
+
+    An entry-point name is reported as :func:`_unresolved_plugin_problem` says, since a
+    declared ``plugins:`` spec may provide it; a ``./path.py:Class`` file ref names no
+    package, and its refusal is the problem as it stands.
+    """
+    from robovast.common.plugin_ref import is_file_ref  # pylint: disable=import-outside-toplevel
+    if is_file_ref(ref):
+        return [_problem(stage, str(exc), field=field)]
+    problem = _unresolved_plugin_problem(stage, what, ref, group, str(exc), vast_dir,
+                                         declared_plugins, field=field)
+    return [] if problem is None else [problem]
 
 
 def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins=()):
@@ -1149,7 +1170,9 @@ def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins
     try:
         variation_classes = _get_variation_classes(config, vast_dir)
     except UnknownVariationClass as e:
-        problem = _unresolved_variation_problem(e, vast_dir, declared_plugins, name)
+        problem = _unresolved_plugin_problem(
+            "variation", "Variation class", e.class_name, "robovast.variation_types", str(e),
+            vast_dir, declared_plugins, config=name, field="variations")
         if problem is not None:
             problems.append(problem)
     except ValueError as e:
@@ -1178,7 +1201,8 @@ def _config_block_problems(config, vast_dir, valid_param_names, declared_plugins
     return problems
 
 
-def _postprocessing_problems(entries, vast_dir, field_prefix):
+def _postprocessing_problems(entries, vast_dir, field_prefix, declared_plugins=(),
+                             rows_only=False, handed=None):
     """Resolve every postprocessing command (entry-point name or local file ref).
 
     Uses the same resolver the runtime uses (``resolve_postprocessing_plugin``),
@@ -1189,14 +1213,23 @@ def _postprocessing_problems(entries, vast_dir, field_prefix):
     The decoder entries (``rosbags_*``, ``rosbags_process``) configure how the campaign's
     tables are built rather than naming a plugin, so they are checked as that configuration:
     a handler type the decoder does not know is reported here, before launch.
+
+    An entry-point name a declared ``plugins:`` spec may provide is reported as
+    :func:`_unresolved_plugin_problem` says. *rows_only* refuses a step that does not hand
+    its rows over, which a search's postprocessing keeps as its trace. *handed*, a list, is
+    given each step's tables, ``None`` for a step that is not known here (one a staged plugin
+    registers, say).
     """
     from robovast.results_processing.campaign_tables import (  # pylint: disable=import-outside-toplevel
         decoder_groups, is_decoder_command)
-    from robovast.results_processing.postprocessing import \
-        resolve_postprocessing_plugin  # pylint: disable=import-outside-toplevel
+    from robovast.results_processing.postprocessing import (  # pylint: disable=import-outside-toplevel
+        POSTPROCESSING_GROUP, resolve_postprocessing_plugin)
+    from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
+        hands_rows_over, output_name_problem)
     from robovast_decode.registry import plan_for  # pylint: disable=import-outside-toplevel
 
     problems = []
+    producers = {}
     for i, command in enumerate(entries or []):
         if isinstance(command, str):
             name = command
@@ -1218,26 +1251,122 @@ def _postprocessing_problems(entries, vast_dir, field_prefix):
                                          field=f"{field_prefix}[{i}]"))
             continue
         try:
-            resolve_postprocessing_plugin(name, vast_dir)
+            plugin = resolve_postprocessing_plugin(name, vast_dir)
         except Exception as e:  # noqa: BLE001 - surface any resolution error
+            if handed is not None:
+                handed.append(None)
+            problems.extend(_resolution_problems(
+                "postprocessing", "Postprocessing command", name, POSTPROCESSING_GROUP, e,
+                vast_dir, declared_plugins, field=f"{field_prefix}[{i}]"))
+            continue
+        handing = _step_form_problem(plugin, name)
+        if handing:
+            problems.append(_problem("postprocessing", handing, field=f"{field_prefix}[{i}]"))
+            continue
+        if rows_only and not hands_rows_over(plugin):
             problems.append(_problem(
-                "postprocessing", str(e), field=f"{field_prefix}[{i}]"))
+                "postprocessing",
+                f"{name} does not hand its rows over: a search's postprocessing keeps what "
+                f"each batch derived as its trace, so its steps name the tables they produce "
+                f"(outputs) and return their rows from derive().",
+                field=f"{field_prefix}[{i}]"))
+        elif hands_rows_over(plugin):
+            params = (command[name] or {}) if isinstance(command, dict) else {}
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} needs the parameter {param!r}, which the entry does not give.",
+                field=f"{field_prefix}[{i}]")
+                for param in _missing_params(plugin.derive, params))
+            problems.extend(_problem(
+                "postprocessing",
+                f"{name} takes no parameter {param!r}: its derive() does not, so the entry "
+                f"states something nothing reads. Remove it.",
+                field=f"{field_prefix}[{i}].{param}")
+                for param in _unread_params(plugin.derive, params))
+        if hands_rows_over(plugin):
+            for table in plugin.outputs:
+                problem = output_name_problem(table)
+                if problem:
+                    problems.append(_problem("postprocessing", f"{name}: {problem}.",
+                                             field=f"{field_prefix}[{i}]"))
+                elif table in producers:
+                    problems.append(_problem(
+                        "postprocessing",
+                        f"{producers[table]} and {name} both produce {table}: a table is one "
+                        f"step's. Rename one step's output.", field=f"{field_prefix}[{i}]"))
+                else:
+                    producers[table] = name
+    if handed is not None:
+        handed.append(set(producers))
     return problems
 
 
-def _search_problems(search, vast_dir):
+def _step_form_problem(plugin, name: str) -> str:
+    """What keeps a step that names ``outputs`` from handing their rows over, or ``""``."""
+    from robovast.results_processing.postprocessing_plugins import (  # pylint: disable=import-outside-toplevel
+        BasePostprocessingPlugin)
+    outputs = getattr(plugin, "outputs", ())
+    if not outputs:
+        return ""
+    if isinstance(outputs, str):
+        return (f"{name} names its outputs as a single string ({outputs!r}), which iterates as "
+                f"its characters. Use a tuple: ({outputs!r},).")
+    if not isinstance(outputs, Iterable):
+        return (f"{name} names its outputs as {type(outputs).__name__}. It is a tuple of table "
+                f"names.")
+    if getattr(type(plugin), "derive", None) is BasePostprocessingPlugin.derive:
+        return f"{name} names the tables it produces (outputs) and has no derive()."
+    if callable(getattr(plugin, "derive", None)):
+        try:
+            signature = inspect.signature(plugin.derive)
+        except (TypeError, ValueError):
+            return ""
+        try:
+            signature.bind_partial(None, None, None)
+        except TypeError:
+            return (f"{name}'s derive{signature} cannot be called: a step is given the tables, "
+                    f"the runs and the config directory, derive(self, data, runs, config_dir).")
+    return ""
+
+
+def _missing_params(func, params: dict) -> list:
+    """The parameters without a default a step's ``derive`` has and *params* does not give."""
+    try:
+        named = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return []
+    return [n for n, p in list(named.items())[3:]
+            if p.default is inspect.Parameter.empty and n not in params
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)]
+
+
+def _unread_params(func, params: dict) -> list:
+    """The keys of *params* a step's ``derive(data, runs, config_dir, **params)`` cannot
+    take, in order; none when it takes ``**kwargs``."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return []
+    named = signature.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in named.values()):
+        return []
+    taken = {n for n, p in named.items()
+             if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.KEYWORD_ONLY)} - {"data", "runs", "config_dir"}
+    return [key for key in params if key not in taken]
+
+
+def _search_problems(search, vast_dir, declared_plugins=(), produced=None):
     """Resolve and interface-check the search strategy and extractor plugins.
 
     Both are referenced like every other plugin (entry-point name or local
     ``./path.py:Class`` file ref) and are otherwise only resolved when a search
-    actually runs. Collect-all: never raises.
+    actually runs; one that does not resolve is reported as :func:`_resolution_problems`
+    says. Collect-all: never raises.
     """
-    from robovast.common.config import \
-        get_validated_config  # pylint: disable=import-outside-toplevel
     from robovast.search.extractor import Extractor  # pylint: disable=import-outside-toplevel
     from robovast.search.plugins import EXTRACTOR_GROUP  # pylint: disable=import-outside-toplevel
-    from robovast.search.plugins import STRATEGY_GROUP, load_ref
-    from robovast.search.strategy import SearchStrategy  # pylint: disable=import-outside-toplevel
+    from robovast.search.plugins import load_ref  # pylint: disable=import-outside-toplevel
 
     problems = []
 
@@ -1250,30 +1379,24 @@ def _search_problems(search, vast_dir):
             ensure_plugins_importable  # pylint: disable=import-outside-toplevel
         ensure_plugins_importable(vast_dir)
 
-    # -- strategy (+ its optional PARAMS_MODEL) ------------------------------
-    strategy = search.get("strategy")
-    if isinstance(strategy, str) and strategy:
-        try:
-            strategy_cls = load_ref(strategy, STRATEGY_GROUP, vast_dir)
-        except Exception as e:  # noqa: BLE001 - surface any resolution error
-            problems.append(_problem("search-strategy", str(e), field="search.strategy"))
-        else:
-            if not (inspect.isclass(strategy_cls)
-                    and issubclass(strategy_cls, SearchStrategy)):
-                problems.append(_problem(
-                    "search-strategy",
-                    f"'{strategy}' is not a subclass of SearchStrategy.",
-                    field="search.strategy"))
-            else:
-                params_model = getattr(strategy_cls, "PARAMS_MODEL", None)
-                params = search.get("strategy_parameters") or {}
-                if params_model is not None and isinstance(params, dict):
-                    try:
-                        get_validated_config(params, params_model)
-                    except ValueError as e:
-                        problems.append(_problem(
-                            "search-strategy-params", str(e),
-                            field="search.strategy_parameters"))
+    # -- strategy (+ its optional PARAMS_MODEL), the search's or each stage's ----
+    space = search.get("search_space") if isinstance(search.get("search_space"), dict) else {}
+    stages = search.get("stages")
+    if isinstance(stages, list):
+        for i, stage in enumerate(stages):
+            if not isinstance(stage, dict):
+                continue
+            over = [d for d in (stage.get("over") or []) if d in space]
+            problems.extend(_strategy_problems(
+                stage.get("strategy"), stage.get("strategy_parameters"),
+                {d: space[d] for d in over}, stage.get("budget"), stage.get("stopping"),
+                vast_dir, declared_plugins, field=f"search.stages[{i}]",
+                label=f"stage {stage.get('name')!r}: "))
+    else:
+        problems.extend(_strategy_problems(
+            search.get("strategy"), search.get("strategy_parameters"), space,
+            search.get("budget"), search.get("stopping"), vast_dir, declared_plugins,
+            field="search", label=""))
 
     # -- extractor ----------------------------------------------------------
     extract = search.get("extract")
@@ -1283,8 +1406,9 @@ def _search_problems(search, vast_dir):
             try:
                 extractor_cls = load_ref(plugin, EXTRACTOR_GROUP, vast_dir)
             except Exception as e:  # noqa: BLE001 - surface any resolution error
-                problems.append(_problem(
-                    "search-extractor", str(e), field="search.extract.plugin"))
+                problems.extend(_resolution_problems(
+                    "search-extractor", "Extractor", plugin, EXTRACTOR_GROUP, e, vast_dir,
+                    declared_plugins, field="search.extract.plugin"))
             else:
                 if not (inspect.isclass(extractor_cls)
                         and issubclass(extractor_cls, Extractor)):
@@ -1298,60 +1422,119 @@ def _search_problems(search, vast_dir):
                         f"'{plugin}' does not override the 'extract' method.",
                         field="search.extract.plugin"))
                 else:
+                    problems.extend(_extract_signature_problems(extractor_cls, plugin))
                     problems.extend(
-                        _requires_run_files_problems(extractor_cls, plugin))
+                        _requires_tables_problems(extractor_cls, plugin, produced))
 
     return problems
 
 
-def _requires_run_files_problems(extractor_cls, plugin):
-    """Refuse a malformed ``requires_run_files`` rather than checking nothing at runtime.
+def _strategy_problems(strategy, params, space, budget, stopping, vast_dir, declared_plugins,
+                       *, field, label):
+    """Resolve one strategy and check it against what it is asked to search and how it ends.
 
-    The declaration is what turns a file the extractor cannot find into a
-    ``NoSampleError`` instead of whatever its own code does with a missing path. A typo in
-    it therefore fails the way the thing it protects against fails -- silently, and
-    looking fine -- so it is checked here, where a wrong declaration is still cheap.
-
-    A bare string is refused rather than accepted: iterating one yields its characters, so
-    ``requires_run_files = "poses.csv"`` would ask for a run file called ``p``. An absolute
-    path or one climbing out of the run directory is refused too; the names are resolved
-    against a run directory and nothing else.
+    *field* is where the strategy is written (``search``, or ``search.stages[i]`` for a
+    stage), *label* the prefix that names the stage in each sentence. Collect-all.
     """
-    from pathlib import PurePosixPath  # pylint: disable=import-outside-toplevel
+    from robovast.common.config import \
+        get_validated_config  # pylint: disable=import-outside-toplevel
+    from robovast.search.plugins import (  # pylint: disable=import-outside-toplevel
+        STRATEGY_GROUP, load_ref)
+    from robovast.search.strategy import (  # pylint: disable=import-outside-toplevel
+        SearchStrategy, dimension_type_problems, needs_an_end)
 
-    declared = getattr(extractor_cls, "requires_run_files", ())
+    if not (isinstance(strategy, str) and strategy):
+        return []
+    try:
+        strategy_cls = load_ref(strategy, STRATEGY_GROUP, vast_dir)
+    except Exception as e:  # noqa: BLE001 - surface any resolution error
+        return _resolution_problems(
+            "search-strategy", "Search strategy", strategy, STRATEGY_GROUP, e, vast_dir,
+            declared_plugins, field=f"{field}.strategy")
+    if not (inspect.isclass(strategy_cls) and issubclass(strategy_cls, SearchStrategy)):
+        return [_problem("search-strategy",
+                         f"{label}'{strategy}' is not a subclass of SearchStrategy.",
+                         field=f"{field}.strategy")]
+    problems = [_problem("search-strategy", label + sentence,
+                         field=f"{field}.over" if label else "search.search_space")
+                for sentence in dimension_type_problems(strategy_cls, strategy, space)]
+    endless = needs_an_end(strategy_cls, budget, stopping)
+    if endless:
+        problems.append(_problem("search-strategy", label + endless, field=f"{field}.budget"))
+    params_model = getattr(strategy_cls, "PARAMS_MODEL", None)
+    params = params or {}
+    if params_model is not None and isinstance(params, dict):
+        try:
+            get_validated_config(params, params_model)
+        except ValueError as e:
+            problems.append(_problem("search-strategy-params", label + str(e),
+                                     field=f"{field}.strategy_parameters"))
+    return problems
+
+
+def _extract_signature_problems(extractor_cls, plugin):
+    """Refuse an extractor of the earlier form by name: one declaring the per-run files it
+    reads (``requires_run_files``), or whose ``extract`` cannot take the rows it is handed."""
+    field = "search.extract.plugin"
+    problems = []
+    if hasattr(extractor_cls, "requires_run_files"):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' declares requires_run_files: an extractor reads the rows the batch's "
+            f"steps hand over, not the runs' files. Name the tables it needs in "
+            f"requires_tables.", field=field))
+    try:
+        named = inspect.signature(extractor_cls.extract).parameters.values()
+    except (TypeError, ValueError):
+        return problems
+    positional = [p for p in named if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if (not any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in named)
+            and len(positional) < 3):
+        problems.append(_problem(
+            "search-extractor",
+            f"'{plugin}' extract() takes no rows: it is called as extract(config_dir, rows), "
+            f"with the rows the batch's steps handed over for the configuration's runs.",
+            field=field))
+    return problems
+
+
+def _requires_tables_problems(extractor_cls, plugin, produced=None):
+    """Refuse a malformed ``requires_tables`` rather than checking nothing at runtime.
+
+    The declaration is what turns a table the batch's steps did not hand over into a
+    ``NoSampleError`` instead of whatever the extractor's own code does with an empty table,
+    so a typo in it is checked here, where a wrong declaration is still cheap. A bare string
+    is refused: iterating one yields its characters. So is a table no step of the search hands
+    over (*produced*, where every step of it could be resolved): no cell would be scored.
+    """
+    declared = getattr(extractor_cls, "requires_tables", ())
+    if isinstance(declared, (property, functools.cached_property)):
+        return []       # known of the extractor once it is made, with its params
     field = "search.extract.plugin"
     if isinstance(declared, str):
         return [_problem(
             "search-extractor",
-            f"'{plugin}' declares requires_run_files as a single string "
-            f"({declared!r}), which iterates as its characters -- so it would ask for a "
-            f"run file named {declared[:1]!r}. Use a tuple: ({declared!r},).",
-            field=field)]
+            f"'{plugin}' declares requires_tables as a single string ({declared!r}), which "
+            f"iterates as its characters -- so it would ask for a table named "
+            f"{declared[:1]!r}. Use a tuple: ({declared!r},).", field=field)]
     try:
         names = list(declared)
     except TypeError:
         return [_problem(
             "search-extractor",
-            f"'{plugin}' declares requires_run_files as {type(declared).__name__}, which "
-            f"cannot be iterated. It is a tuple of per-run filenames.",
-            field=field)]
-    problems = []
-    for name in names:
-        if not isinstance(name, str) or not name:
-            problems.append(_problem(
-                "search-extractor",
-                f"'{plugin}' declares a requires_run_files entry that is not a filename: "
-                f"{name!r}.", field=field))
-            continue
-        path = PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts:
-            problems.append(_problem(
-                "search-extractor",
-                f"'{plugin}' declares requires_run_files entry {name!r}, which is not "
-                f"relative to a run directory. The names are resolved inside one run's "
-                f"directory and nowhere else.", field=field))
-    return problems
+            f"'{plugin}' declares requires_tables as {type(declared).__name__}, which "
+            f"cannot be iterated. It is a tuple of table names.", field=field)]
+    malformed = [n for n in names if not isinstance(n, str) or not n or "/" in n]
+    return [_problem("search-extractor",
+                     f"'{plugin}' declares a requires_tables entry that is not a table name: "
+                     f"{name!r}.", field=field) for name in malformed] + [
+        _problem("search-extractor",
+                 f"'{plugin}' reads the table {name!r}, which no step of search.postprocessing "
+                 f"hands over{': they hand over ' + ', '.join(sorted(produced)) if produced else ''}"
+                 f".", field=field)
+        for name in names if produced is not None and name not in malformed
+        and name not in produced]
 
 
 def _plugin_ref_problems(raw, vast_dir):
@@ -1364,18 +1547,24 @@ def _plugin_ref_problems(raw, vast_dir):
     never raises.
     """
     problems = []
+    declared = raw.get("plugins") or ()
 
     results = raw.get("results_processing")
     if isinstance(results, dict):
         problems.extend(_postprocessing_problems(
             results.get("postprocessing"), vast_dir,
-            "results_processing.postprocessing"))
+            "results_processing.postprocessing", declared))
 
     search = raw.get("search")
     if isinstance(search, dict):
-        problems.extend(_postprocessing_problems(
-            search.get("postprocessing"), vast_dir, "search.postprocessing"))
-        problems.extend(_search_problems(search, vast_dir))
+        handed = []
+        steps = _postprocessing_problems(
+            search.get("postprocessing"), vast_dir, "search.postprocessing", declared,
+            rows_only=True, handed=handed)
+        problems.extend(steps)
+        problems.extend(_search_problems(search, vast_dir, declared,
+                                         None if steps or None in handed
+                                         else set().union(*handed)))
 
     return problems
 
@@ -1548,21 +1737,67 @@ def _plugins_problems(raw, vast_dir):
     return problems
 
 
-def validate_project_file(config_path):
+def validate_project_file(config_path, *, before_composing=None):
     """Validate a ``.vast`` project file, collecting *all* problems at once.
 
     Args:
         config_path: Path to the ``.vast`` file.
+        before_composing: Called once the checks that need no container pass, before the
+            file is composed -- where a service starts the build of the image composition asks
+            the simulator in, so a file with a problem of its own starts none.
 
     Returns:
         ``{valid, problems, configs, runs_per_config, total_trials}`` where
         ``problems`` is a list of ``{stage, config, field, message}``. When
         ``valid`` is True the counts mirror ``vast config info``.
     """
+    raw, problems = _problems_before_composing(config_path)
+    if problems:
+        return {"valid": False, "problems": problems,
+                "configs": 0, "runs_per_config": 0, "total_trials": 0, "jobs": 0}
+
+    # No problems — compute the same counts as ``vast config info``.
+    if before_composing is not None:
+        before_composing()
+    if raw.get("search"):
+        return _search_composition_report(config_path)
+    return _batch_composition_report(config_path)
+
+
+def check_before_composing(config_path):
+    """Raise :class:`~robovast.common.errors.ProjectFileInvalid` with the errors the checks
+    that need no container find in a ``.vast`` file; return when there are none.
+
+    These are what :func:`validate_project_file` reports before it composes, and why it
+    composes nothing: a caller about to start or wait on an image build to compose asks this
+    first, so a file with a problem of its own is told at once rather than after the build.
+    An ``unchecked`` problem is no error in the file but a check composing settles -- a
+    ``plugins:`` spec not installed yet, which composing installs -- so it does not stop one.
+    """
+    from robovast.common.errors import ProjectFileInvalid  # pylint: disable=import-outside-toplevel
+    problems = [p for p in _problems_before_composing(config_path)[1]
+                if p.get("severity", "error") == "error"]
+    if problems:
+        raise ProjectFileInvalid("\n".join(problem_line(p) for p in problems), problems)
+
+
+def problem_line(problem):
+    """One problem as one line: ``[stage] config=… field=…: message``."""
+    location = " ".join(filter(None, [
+        f"[{problem['stage']}]" if problem.get("stage") else None,
+        f"config={problem['config']}" if problem.get("config") else None,
+        f"field={problem['field']}" if problem.get("field") else None,
+    ]))
+    message = problem.get("message", "")
+    return f"{location}: {message}" if location else message
+
+
+def _problems_before_composing(config_path):
+    """``(raw, problems)``: the parsed file -- ``None`` when it does not parse -- and what the
+    checks that need no container find in it."""
     raw, parse_problem = _safe_load(config_path)
     if parse_problem is not None:
-        return {"valid": False, "problems": [parse_problem],
-                "configs": 0, "runs_per_config": 0, "total_trials": 0, "jobs": 0}
+        return None, [parse_problem]
 
     problems = _schema_problems(raw)
 
@@ -1611,15 +1846,7 @@ def validate_project_file(config_path):
     # act on: a repository, a ref that pins, and no two repos landing in one src/ directory.
     problems.extend(_ros_packages_problems(raw))
     problems.extend(_plugins_problems(raw, vast_dir))
-
-    if problems:
-        return {"valid": False, "problems": problems,
-                "configs": 0, "runs_per_config": 0, "total_trials": 0, "jobs": 0}
-
-    # No problems — compute the same counts as ``vast config info``.
-    if raw.get("search"):
-        return _search_composition_report(config_path)
-    return _batch_composition_report(config_path)
+    return raw, problems
 
 
 def _message_with_next_step(exc):
@@ -1634,6 +1861,27 @@ def _message_with_next_step(exc):
     message = str(exc)
     step = getattr(exc, "next_step", "")
     return f"{message} Next: {step}" if step else message
+
+
+def _image_not_built_report(exc, *, jobs=False):
+    """The report for a composition whose simulator is asked in an image not available here.
+
+    The simulator runs in the image the campaign builds (``config_generation.
+    _resolve_built_spec``), and it is not available here: a validation through a service has
+    started its build and not waited for it, or could not start it, or no service arranged the
+    composition at all.
+    The message says which, and what to do. The file is not composed without the
+    simulator's answers, since which streams a world renders only on demand and which files it
+    is made of are part of what the configurations are; it is reported unchecked, naming where
+    the check runs.
+    """
+    report = {"valid": False,
+              "problems": [_problem("generation", _message_with_next_step(exc),
+                                    severity="unchecked")],
+              "configs": 0, "runs_per_config": 0, "total_trials": 0}
+    if jobs:
+        report["jobs"] = 0
+    return report
 
 
 def _skipped_generator_problems(records):
@@ -1668,14 +1916,16 @@ def _batch_composition_report(config_path):
     """
     from robovast.common.config_generation import \
         generate_scenario_variations  # pylint: disable=import-outside-toplevel
-    from robovast.common.errors import \
-        ExecPathUnavailable  # pylint: disable=import-outside-toplevel
+    from robovast.common.errors import (  # pylint: disable=import-outside-toplevel
+        ExecPathUnavailable, ImageNotBuilt)
     from robovast.common.variation.base_variation import \
         VariationInfeasibleError  # pylint: disable=import-outside-toplevel
     unchecked = []
     try:
         campaign_data = generate_scenario_variations(
             variation_file=config_path, output_dir=None)
+    except ImageNotBuilt as e:
+        return _image_not_built_report(e)
     except ExecPathUnavailable as e:
         # Composed again without the queries that need one, exactly as the world query is
         # asked again without its overrides: the cartesian expansion this report exists to
@@ -1742,13 +1992,15 @@ def _search_composition_report(config_path):
     space, and the campaign tolerates it (skipping that param set) rather than
     dying.
     """
-    from robovast.common.errors import \
-        ExecPathUnavailable  # pylint: disable=import-outside-toplevel
+    from robovast.common.errors import (  # pylint: disable=import-outside-toplevel
+        ExecPathUnavailable, ImageNotBuilt)
     from robovast.search.compose import \
         preview_search_sample  # pylint: disable=import-outside-toplevel
     unchecked = []
     try:
         sample = preview_search_sample(config_path)
+    except ImageNotBuilt as e:
+        return _image_not_built_report(e, jobs=True)
     except ExecPathUnavailable as e:
         # As the batch report: the draws this preview exists to compose need no container,
         # and a deployment that cannot exec should lose the run-file query rather than the
