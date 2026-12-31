@@ -22,16 +22,44 @@ def manager():
         yield mgr
 
 
-def test_it_delegates_to_the_exec_manager(manager):
-    """The call reaches the exec manager."""
+def test_it_stops_the_slot_of_the_source_it_names(manager):
+    """A campaign or an image family is its own key; nothing else is stopped."""
+    from robovast.service.container_exec import user_slot
     manager.stop.return_value = "stopped"
     transport = object.__new__(NullService)
 
-    assert transport.stop_exec_container() == "stopped"
-    manager.stop.assert_called_once_with()
+    assert transport.stop_exec_container(campaign_id="c-1") == "stopped"
+    manager.stop.assert_called_once_with(user_slot(("campaign", "c-1")))
+    manager.stop.reset_mock()
+    transport.stop_exec_container(image_family="family:x")
+    manager.stop.assert_called_once_with(user_slot(("image_family", "family:x")))
 
 
-def test_it_takes_no_arguments():
+def test_a_workspace_is_stopped_by_its_id_whatever_it_was_named_by(manager):
+    """The name and the id of one workspace address one container."""
+    from robovast.service.container_exec import user_slot
+    transport = object.__new__(NullService)
+    transport.store = MagicMock()
+    transport.store.registry.require.return_value = {"workspace_id": "ws-0001"}
+
+    transport.stop_exec_container(workspace_id="my-workspace")
+
+    transport.store.registry.require.assert_called_once_with("my-workspace")
+    manager.stop.assert_called_once_with(user_slot(("workspace", "ws-0001")))
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"workspace_id": "w", "campaign_id": "c"}])
+def test_it_refuses_anything_but_one_source(manager, kwargs):
+    """No source would leave nothing to stop by; two would be a guess between them."""
+    transport = object.__new__(NullService)
+    transport.store = MagicMock()
+
+    with pytest.raises(ValueError, match="exactly one of"):
+        transport.stop_exec_container(**kwargs)
+    manager.stop.assert_not_called()
+
+
+def test_it_takes_the_interfaces_arguments():
     """The signature the interface declares."""
     import inspect
 
@@ -39,13 +67,5 @@ def test_it_takes_no_arguments():
 
     declared = inspect.signature(RobovastInterface.stop_exec_container)
     actual = inspect.signature(NullService.stop_exec_container)
-    assert list(actual.parameters) == list(declared.parameters) == ["self"]
-
-
-def test_passing_one_is_rejected_rather_than_ignored():
-    """A caller passing an argument fails loudly rather than having it ignored."""
-    transport = object.__new__(NullService)
-
-    with pytest.raises(TypeError):
-        # pylint: disable-next=too-many-function-args  -- passing the removed argument is what this asserts
-        transport.stop_exec_container("local")
+    assert list(actual.parameters) == list(declared.parameters) == [
+        "self", "workspace_id", "campaign_id", "image_family"]

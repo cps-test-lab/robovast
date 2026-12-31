@@ -7,27 +7,27 @@ roster calls robots); one that does not publishes a ``*_gt`` frame on ``/tf``, w
 holds. Both come out with the same columns, in world frame, on sim seconds.
 """
 
-import json
 
 import pyarrow.parquet as pq
 import pytest
 
 from robovast_decode.build import available_tables, build
 from robovast_decode.ground_truth import COLUMNS, GROUND_TRUTH, TF_SOURCE, source_of
-from robovast_decode.tables import CONTEXT_COLUMNS
+from robovast_decode.tables import CONTEXT_COLUMNS, read_manifest
 
 from .conftest import (NAV_CONFIG, ROQSIM_SAMPLES, make_campaign, make_roqsim_campaign,
                        write_roqsim_mcap)
+from .conftest import run_table_file
 
 ROQSIM_TRUTH = {"groups": [], "ground_truth": {"table": "sim_poses", "entity_kind": "robot"}}
 
 
 def _table(campaign, table, config="cfg", run_id=0):
-    return pq.read_table(campaign / ".cache" / "tables" / table / config / f"{run_id}.parquet")
+    return pq.read_table(run_table_file(campaign, table, config, run_id))
 
 
 def _entry(campaign, key="cfg/0"):
-    manifest = json.loads((campaign / ".cache" / "MANIFEST.json").read_text())
+    manifest = read_manifest(str(campaign))
     return manifest["tables"][GROUND_TRUTH]["runs"][key]
 
 
@@ -121,3 +121,25 @@ def test_it_is_listed_where_its_source_is_and_built_again_for_another_source(tmp
 def test_a_malformed_source_is_refused(source):
     with pytest.raises(ValueError, match="ground_truth"):
         source_of({"ground_truth": source})
+
+
+def test_a_reader_has_a_run_that_gave_none_built_again_for_another_source(tmp_path):
+    """What one source could not give is no answer once the campaign names another."""
+    from robovast_data import Engine, Scope
+
+    run = tmp_path / "a" / "0"
+    run.mkdir(parents=True)
+    (run / "test.xml").write_text('<testsuite errors="0" failures="0" tests="1">'
+                                  '<testcase name="t" time="1.0"/></testsuite>')
+    (run / "metrics.csv").write_text(
+        "timestamp,frame,position.x,position.y\n1,robot_gt,1,1\n")
+    config = tmp_path / "_execution" / "tables.yaml"
+    config.parent.mkdir()
+
+    def problems():
+        return Engine([Scope(str(tmp_path))], workers=1).ensure([GROUND_TRUTH])
+
+    config.write_text("ground_truth: {table: sim_poses, frame_suffix: _gt}\n")
+    assert problems() and problems()
+    config.write_text("ground_truth: {table: metrics, frame_suffix: _gt}\n")
+    assert not problems()

@@ -602,8 +602,8 @@ def test_apply_accepts_every_setting_that_can_be_handed_to_it():
 
 
 def test_the_store_is_made_writable_before_the_daemon_opens_it():
-    """A `DirectoryOrCreate` hostPath is created by the kubelet as root:root, and the daemon
-    runs as uid 1000 -- so without this it dies at startup on
+    """A hostPath directory is created root:root, by the kubelet or by setup's node check, and
+    the daemon runs as uid 1000 -- so without this it dies at startup on
     "open .../buildkitd.lock: permission denied", which reads like a broken image rather than a
     property of the mount. Observed on a real deployment; no unit test could have shown it,
     which is why the remedy is pinned here.

@@ -198,10 +198,6 @@ def test_the_real_surface_says_why_a_container_run_has_no_timeout():
         _call(mcp, "search_run_logs", {"campaign_id": "c", "top": 60})
     assert "There is no `top`: summarize=True" in str(excinfo.value)
 
-    with pytest.raises(Exception) as excinfo:
-        _call(mcp, "stop_container", {"workspace_id": "ws-1"})
-    assert "stop_container takes no arguments: exec_in_container holds one" in str(excinfo.value)
-
 
 def test_every_declaration_names_a_tool_and_an_argument_it_really_lacks():
     """A declaration outlives its reason the moment the tool gains the argument or is renamed,

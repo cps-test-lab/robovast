@@ -27,9 +27,12 @@ happens to finish. The protocol is three parties and one directory:
 * the file agent (``robovast/execution/data/file_agent.py``, container
   :data:`AGENT_CONTAINER`) ships the growth of the run's line files and bags while it runs, and
   writes ``/ipc/done.agent`` after its final drain once the others have finished;
-* this container waits for every marker it was told to, then streams ``/out`` as one tar
-  into ``PUT /campaigns/<id>/outputs`` (:func:`~.pod_access.deliver_command`). Waiting for
-  the agent too makes this tar the last delivery, the one that leaves every file whole.
+* this container waits for every marker it was told to, then delivers ``/out`` into
+  ``PUT /campaigns/<id>/outputs`` (:func:`~.pod_access.deliver_command`): it asks the data
+  plane what the campaign already holds and sends only the rest -- nothing of a file the
+  agent delivered in full, the tail of one it delivered in part, and every other file
+  whole. Waiting for the agent too makes this the last delivery, the one that leaves every
+  file whole.
 
 A marker that never comes -- a sidecar killed hard, an image whose entrypoint never ran --
 must not hold the result hostage: once ``done.main`` has existed for the grace period the
@@ -38,18 +41,20 @@ upload proceeds with what is there, saying which markers were missing.
 The upload retries on the schedule every transfer follows
 (:data:`~.pod_access.TRANSFER_ATTEMPTS`), because the service it delivers to is rolled by
 ``vast service upgrade`` while campaigns run, and a streamed body cannot be replayed: every
-attempt re-runs the whole ``tar | curl`` pipeline. A 507 is retried too: the results volume is
+attempt re-runs the whole pipeline, the check with it. A 507 is retried too: the results volume is
 full, the run's output is sound, and space freed within the retry window is space this
 upload lands in -- giving up would throw away a run that already cost its compute. Only a
 4xx is terminal: the request itself is wrong, and retrying it would only repeat the
 answer. The container exits non-zero when the result could not be delivered, so a lost
 result is a failed Job and never a quiet one.
 
-Runs from the sidecar image, so this is POSIX ``sh`` for busybox, with ``curl`` and GNU
-``tar``.
+Runs from the sidecar image, so this is POSIX ``sh`` for busybox, with ``curl`` and the
+image's ``python3`` for the sender, ``/config/deliver.py``, which the pod's inputs carry
+from the campaign's ``_transient/`` beside the file agent.
 """
 
-from robovast.common.execution import FILE_AGENT_SCRIPT, IPC_DIR, MAIN_CONTAINER, done_marker
+from robovast.common.execution import (DELIVER_SCRIPT, FILE_AGENT_SCRIPT, IPC_DIR, MAIN_CONTAINER,
+                                       done_marker)
 
 from .pod_access import TRANSFER_ATTEMPTS, TRANSFER_BACKOFF_S, deliver_command
 
@@ -65,16 +70,22 @@ AGENT_CONTAINER = "agent"
 #: ``/config`` with the rest of the run's scripts.
 AGENT_SCRIPT = f"/config/{FILE_AGENT_SCRIPT}"
 
-#: What a ``tar | curl`` of a results tree needs: a little CPU and a bounded heap, whatever
-#: the tree's size, because both stream and neither compresses.
+#: Where the pod's inputs land: the uploader runs the sender from there, shipped the same
+#: way as the agent.
+CONFIG_DIR = "/config"
+
+#: What a delivery of a results tree needs: a little CPU and a bounded heap, whatever the
+#: tree's size, because the sender hashes and tars in chunks, ``curl`` streams, and neither
+#: compresses. No CPU limit, so the hashing may take a core while the node has one.
 UPLOADER_RESOURCES = {
     "requests": {"cpu": "100m", "memory": "64Mi"},
     "limits": {"memory": "256Mi"},
 }
 
-#: The env a test points at a scratch directory; a pod leaves both at their mounts.
+#: The env a test points at a scratch directory; a pod leaves each at its mount.
 IPC_DIR_ENV = "ROBOVAST_IPC_DIR"
 OUT_DIR_ENV = "ROBOVAST_OUT_DIR"
+CONFIG_DIR_ENV = "ROBOVAST_CONFIG_DIR"
 OUT_DIR = "/out"
 
 #: How long a sidecar may take to stop its workload and write its marker after
@@ -106,6 +117,7 @@ set -o pipefail
 
 IPC_DIR="${@@IPC_DIR_ENV@@:-@@IPC_DIR@@}"
 OUT_DIR="${@@OUT_DIR_ENV@@:-@@OUT_DIR@@}"
+CONFIG_DIR="${@@CONFIG_DIR_ENV@@:-@@CONFIG_DIR@@}"
 WAIT_FOR="@@WAIT_FOR@@"
 GRACE_S=@@GRACE_S@@
 ATTEMPTS=@@ATTEMPTS@@
@@ -167,10 +179,18 @@ wait_for_markers() {
     done
 }
 
-# One run of the pipeline. Its status is curl's, or tar's when tar is what failed
-# (pipefail); curl's stderr is kept so a 22 can be read for the HTTP status it stands for.
+# One run of the pipeline: the sender, curl, and the sender reading the data plane's answer.
+# Non-zero when any of them failed (pipefail) -- a resync named in the answer included; the
+# stderr of all of them is kept, so a 22 can be read for the HTTP status it stands for and
+# the sender's report printed.
 deliver() {
     ( cd "${OUT_DIR}" && @@DELIVER@@ ) 2>"${IPC_DIR}/.upload.err"
+}
+
+# What the sender said: how much of /out the data plane already held, and any check that
+# could not be made, which sends every file whole.
+sender_report() {
+    grep '^\[deliver\]' "${IPC_DIR}/.upload.err" | sed 's/^\[deliver\]/[uploader]/' || true
 }
 
 # The HTTP status behind a curl exit 22, or nothing when the failure was not an HTTP one.
@@ -196,12 +216,13 @@ upload_with_retries() {
         rc=0
         deliver || rc=$?
         if [ "${rc}" -eq 0 ]; then
+            sender_report
             log "delivered"
             delivered=1
             return 0
         fi
         status=$(http_status)
-        log "ERROR: delivery failed (curl exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+        log "ERROR: delivery failed (exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
         if [ "${status}" = "507" ]; then
             log "the service's results volume is full; retrying while space is freed"
         fi
@@ -221,18 +242,27 @@ upload_with_retries() {
 }
 
 # A TERM before the result was delivered: the pod is being torn down -- a stop, a restart
-# the runner acted on, a deadline -- and whatever /out holds is the evidence of why. One
-# attempt, of everything there: a recording cut short is readable up to its last complete
-# chunk, and is the forensics of the kill.
+# the runner acted on, a deadline -- and whatever /out holds is the evidence of why. Of
+# everything there the campaign does not hold yet: a recording cut short is readable up to
+# its last complete chunk, and is the forensics of the kill. A second attempt at once when
+# the first failed short of a 4xx: the file agent drains on the same TERM, so the
+# campaign's copy can move between the check and the PUT, which fails the first.
 upload_on_term() {
     log "WARNING: terminated before the result was delivered; uploading what ${OUT_DIR} holds"
-    rc=0
-    deliver || rc=$?
-    if [ "${rc}" -eq 0 ]; then
-        log "delivered on termination"
-        return 0
-    fi
-    log "ERROR: delivery on termination failed (curl exit ${rc}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+    for attempt in 1 2; do
+        rc=0
+        deliver || rc=$?
+        if [ "${rc}" -eq 0 ]; then
+            sender_report
+            log "delivered on termination"
+            return 0
+        fi
+        status=$(http_status)
+        log "ERROR: delivery on termination failed (exit ${rc}${status:+, HTTP ${status}}): $(tr '\n' ' ' < "${IPC_DIR}/.upload.err")"
+        if [ -n "${status}" ] && is_terminal "${status}"; then
+            return 1
+        fi
+    done
     return 1
 }
 
@@ -270,12 +300,15 @@ def uploader_script(campaign_id: str, wait_for: "list[str]", grace_s: int = UPLO
             .replace("@@OUT_DIR_ENV@@", OUT_DIR_ENV)
             .replace("@@IPC_DIR@@", IPC_DIR)
             .replace("@@OUT_DIR@@", OUT_DIR)
+            .replace("@@CONFIG_DIR_ENV@@", CONFIG_DIR_ENV)
+            .replace("@@CONFIG_DIR@@", CONFIG_DIR)
             .replace("@@MAIN@@", MAIN_CONTAINER)
             .replace("@@WAIT_FOR@@", " ".join(names))
             .replace("@@GRACE_S@@", str(int(grace_s)))
             .replace("@@ATTEMPTS@@", str(int(attempts)))
             .replace("@@BACKOFF_S@@", str(int(backoff_s)))
-            .replace("@@DELIVER@@", deliver_command(".", route)))
+            .replace("@@DELIVER@@", deliver_command(["python3", "@@SENDER@@"], ".", route)
+                     .replace("@@SENDER@@", f'"${{CONFIG_DIR}}/{DELIVER_SCRIPT}"')))
 
 
 def uploader_command(campaign_id: str, wait_for: "list[str]",
@@ -301,6 +334,7 @@ def agent_command(wait_for: "list[str]", grace_s: int = AGENT_GRACE_SECONDS) -> 
 
 
 __all__ = ["AGENT_CONTAINER", "AGENT_GRACE_SECONDS", "AGENT_RESOURCES", "AGENT_SCRIPT",
+           "CONFIG_DIR", "CONFIG_DIR_ENV",
            "IPC_DIR_ENV", "OUT_DIR", "OUT_DIR_ENV", "UPLOADER_CONTAINER",
            "UPLOADER_RESOURCES", "UPLOAD_GRACE_SECONDS", "UPLOAD_TERMINATION_GRACE", "agent_command",
            "done_marker", "uploader_command", "uploader_script"]

@@ -987,6 +987,32 @@ figures are deliberately separate (``job_deadline_seconds``, which falls back, v
 ``declared_job_seconds``, which does not). A wedged local run with no declared timeout
 therefore stays alive to be inspected — end it with ``stop_campaign``.
 
+**Which stage is it in, and did it reach its last?** A search in stages (``search.stages``)
+is reported stage by stage:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Field
+     - Meaning
+   * - ``search_stage``
+     - ``{idx, name, of}``: the stage the search is in. ``budget``, ``best_objective``,
+       ``objective_name`` and ``batches_since_improvement`` are that stage's, and each
+       ``objective_history`` row names its ``stage``. A search without stages is one stage,
+       ``search``.
+   * - ``search_stages``
+     - Every stage of the file: what it searches, its ``outcome`` (``not_run`` for one the
+       search has not reached or ended before), the cell its answer selected.
+   * - ``ended_at_stage``, ``stage_rule``, ``stages_not_run``
+     - Present only when the search ended **before its last stage**: the stage that ended it,
+       the rule (``answer`` or ``region`` for a stage whose condition found no cell, else
+       ``stopped``, ``error`` or ``unproductive``) and the stages that never ran. Such a
+       campaign is ``finished`` (or ``stopped``) without having run its whole line, and
+       ``stop.reason`` says why. ``list_campaigns`` carries the same three on its row. A search
+       without stages never has them: its one stage is the whole search, and ``stop`` reports
+       how it ended.
+
 .. _mcp-health-findings:
 
 What a running campaign says is wrong
@@ -1485,17 +1511,21 @@ To ask why a *campaign* is wedged: ``get_campaign_status`` (``stalled`` / ``stal
 then ``get_job_state``, then ``get_campaign_log`` / ``get_job_log``; and to *see* what a
 finished run did, ``get_camera_frame`` or ``get_simulation_screenshot``.
 
-**At most one container exists at a time.** That is what keeps this from growing session
-ids, a listing tool, and a leak class. ``keep_alive=True`` holds it open; every result
-reports ``container.reused``, and ``reused: false`` on a ``keep_alive`` call means a fresh
-container — anything the previous one was running is gone. ``stop_container`` ends it, and
-``get_resource_usage`` reports it while it lives, so a cluster with no room for a campaign
-can be traced to your own held container instead of guessed at.
+**One container per source.** ``keep_alive=True`` holds a container for the workspace or
+campaign the call names, and only calls naming that source reach it: another caller's exec
+or stop on another source leaves it alone. Every result reports ``container.reused``, and
+``reused: false`` on a ``keep_alive`` call means a fresh container — anything the source's
+previous one was running is gone. A call without ``keep_alive`` runs in a container of its
+own and leaves the held one alone. ``stop_container`` with the same source ends it, and
+``get_resource_usage`` reports held containers (``exec_containers``) while they live, so a
+cluster with no room for a campaign can be traced to them instead of guessed at. The service
+caps how many exec containers its callers have at once; a call beyond the cap is refused
+with what to do next, never answered by taking someone else's container.
 
-Asking for a different project while something is still running in the held container is
-**refused**, naming ``stop_container``: replacing it would kill a scenario you deliberately
-started, inferred from a changed argument rather than asked for. An idle container is
-replaced freely.
+Asking the same source for a different configuration or image while something is still
+running in its held container is **refused**, naming ``stop_container``: replacing it would
+kill a scenario you deliberately started, inferred from a changed argument rather than asked
+for. An idle container is replaced freely.
 
 **Time limits are derived, not passed.** A command gets a fixed cap; a scenario gets the
 project's own ``execution.timeout``; a project that sets none gets the same fixed cap,
@@ -1519,7 +1549,7 @@ that started it, which looks like "the stack died" rather than "I killed it":
                      command="ros2 node list; ros2 topic list")
    # -> the live stack, reused: true
 
-   stop_container()
+   stop_container(campaign_id=cid)
 
 There are no ``grep`` / ``min_severity`` parameters, unlike the three log tools: the
 command *is* a shell, so ``| grep``, ``tail`` and ``sed`` are already available and

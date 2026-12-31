@@ -9,6 +9,7 @@ other job's, and a cell's file lands on the campaign's; an upload streams into t
 token scoped to one campaign reaches that campaign's routes and nothing else.
 """
 
+import hashlib
 import io
 import os
 import tarfile
@@ -242,6 +243,58 @@ def test_ranges_append_and_a_mismatch_is_answered_with_a_resync(client, root):
     assert not (root / _CAMPAIGN / "cell-a" / "1" / "metrics.csv").exists()
 
 
+def test_a_pod_asks_what_the_campaign_holds_before_it_delivers(client, root):
+    """``POST`` on the outputs route answers, per file, the copy's size and SHA-256 -- for a
+    copy no longer than the sender's, and for nothing a pod may not write."""
+    log = root / _CAMPAIGN / "cell-a" / "1" / "logs" / "system.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"one\n")
+    resp = client.post(Routes.campaign_outputs(_CAMPAIGN), json={"files": [
+        {"path": "cell-a/1/logs/system.log", "size": 8},
+        {"path": "cell-a/1/test.xml", "size": 3},
+        {"path": "_execution/controller.log", "size": 100},
+        {"path": "campaign.db", "size": 100},
+    ]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"files": [{"path": "cell-a/1/logs/system.log", "size": 4,
+                                      "sha256": hashlib.sha256(b"one\n").hexdigest()}]}
+
+
+def test_a_delivery_of_what_the_campaign_holds_writes_nothing_and_says_so(client, root):
+    xml = root / _CAMPAIGN / "cell-a" / "1" / "test.xml"
+    xml.parent.mkdir(parents=True)
+    xml.write_bytes(b"<testsuite/>")
+    inode = xml.stat().st_ino
+    resp = client.put(Routes.campaign_outputs(_CAMPAIGN),
+                      content=_tar([("cell-a/1/test.xml", b"<testsuite/>")]))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert (body["files"], body["held_files"], body["held_bytes"]) == (0, 1, 12)
+    assert xml.stat().st_ino == inode
+
+
+def test_a_slot_answers_what_it_holds(client, root):
+    slot = "aux-workspaces/pod-1"
+    assert client.put(Routes.staged(slot),
+                      content=_tar([("ws/exposed/world.yaml", b"w\n")])).status_code == 200
+    resp = client.post(Routes.staged(slot), json={"files": [
+        {"path": "ws/exposed/world.yaml", "size": 2}, {"path": "ws/out/new", "size": 1}]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"files": [{"path": "ws/exposed/world.yaml", "size": 2,
+                                      "sha256": hashlib.sha256(b"w\n").hexdigest()}]}
+
+
+def test_asking_about_a_campaign_that_is_not_here_is_a_404(client):
+    resp = client.post(Routes.campaign_outputs("camp-2026-09-09-000000"), json={"files": []})
+    assert resp.status_code == 404
+
+
+def test_a_question_that_is_not_one_is_a_422(client):
+    resp = client.post(Routes.campaign_outputs(_CAMPAIGN),
+                       json={"files": [{"path": "x", "size": -1}]})
+    assert resp.status_code == 422
+
+
 def test_outputs_for_a_campaign_that_is_not_here_are_a_404_before_the_body(client):
     resp = client.put(Routes.campaign_outputs("camp-2026-09-09-000000"),
                       content=_tar([("x", b"y")]))
@@ -326,6 +379,10 @@ def test_a_scoped_token_reaches_its_campaign_and_nothing_else(root):
         assert client.get(Routes.campaign_inputs(_CAMPAIGN), params=_JOB).status_code == 200
         assert client.put(Routes.campaign_outputs(_CAMPAIGN),
                           content=_tar([("cell-a/1/x", b"y")])).status_code == 200
+        assert client.post(Routes.campaign_outputs(_CAMPAIGN),
+                           json={"files": []}).status_code == 200
+        assert client.post(Routes.campaign_outputs(_OTHER),
+                           json={"files": []}).status_code == 403
         assert client.get(Routes.campaign_archive(_CAMPAIGN)).status_code == 200
         # Another campaign, a slot, the health check's neighbours: outside the scope.
         assert client.get(Routes.campaign_inputs(_OTHER), params=_JOB).status_code == 403

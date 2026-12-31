@@ -73,6 +73,16 @@ here by what they do:
   shows when nothing bounds the search. Hovering gives the
   rounds, the binding criterion with its unit and its **scope**, every other declared criterion
   including the ``stopping`` ones, the best objective, and the **objective-over-rounds chart**.
+  A search in stages names the stage it is in (``stage 2/4 human``); the budget and the best are
+  that stage's, and the chart draws one segment per stage, each on its own scale under its own
+  objective. In the Results Explorer a round is labelled with the stage that proposed it
+  (``human · batch 3``) and its best is taken in that stage's direction.
+
+  A search that **ended before its last stage** -- a stage whose answer or region found nothing,
+  or a stop in the middle of a stage -- never looks like one that ran every stage: its phase
+  indicator carries ``ended at stage 2/4 human (region)`` as it carries a failed step, its ring
+  is amber rather than green, the hover names the stage, the reason and the stages not run, and
+  the chart marks the stages after it ``not run`` and says under the stage that ended it why.
 
   The scope matters on the hover because a ``runs`` budget counts the *campaign's* runs while the
   meter beside the ring counts the *current batch's*: two run figures that otherwise look like they
@@ -1574,7 +1584,8 @@ incomplete for are listed, each with its reason: a build that failed for the run
 stopped decoding and left only the rows before it (:ref:`results-table-cache`). Hover a name for
 its description; click it to browse it. Among them are the ``runs`` **dimension table**
 (per-run ``status``/``duration_s`` and each varied parameter as a ``param_*`` column) and the
-campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …). Write
+campaign's record as schema ``campaign`` (``campaign.run``, ``campaign.unit``, …) and, for a
+search, its trace as schema ``search`` (``search.metrics``, …). Write
 **read-only SQL** — DuckDB's dialect (:ref:`results-querying`) — in the editor and **Run** it;
 the result shows as a table and, via the chart builder, as a chart — pick *x* / *y* / *color*
 columns and a mark. A warning above the result names what the answer lacks: the runs a table it

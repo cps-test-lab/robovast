@@ -24,9 +24,15 @@ cleared with the table cache. What it holds is decided by the request:
   same views a query reads (``COPY (SELECT * FROM <table>) TO ...``) after the engine built
   them for every run. ``runs`` is always written. Parquet is the tables as they are; CSV is
   the same rows as text.
-* **bags** -- each run's ``rosbag2/`` and ``roqsim_bag/`` and each job's ``logs/rosout_bag/``,
-  copied as recorded (``mcap``), or with every rosbag2 bag rewritten in rosbag2's sqlite3
-  storage from the mcap records (``sqlite3``): the raw CDR bytes are written through
+* **bags** -- each run's ``rosbag2/`` and ``roqsim_bag/`` and each job's ``logs/rosout_bag/``.
+  ``live`` copies them as recorded. ``mcap`` ships each run's *whole* bag: where a run's
+  ``recording.config`` says its live bag left out topics the simulator's recording gives, that
+  part is written from the recording by the service's bag writer -- in the run's own simulator
+  image, on the cluster (``ServiceBase._bag_writer``) -- and merged with the live bag
+  (:func:`robovast_decode.merge.merge_bags`); the status's ``bags`` follows it run by run, and a
+  run that cannot be written ships its live bag and is named. ``sqlite3`` is ``mcap`` with
+  every rosbag2 bag rewritten in rosbag2's sqlite3
+  storage from the mcap records: the raw CDR bytes are written through
   ``rosbags``, with each topic's definition taken from the recording, its sidecar or the
   distro's types. A channel whose definition none of the three carry is refused, naming the
   topic and the type, rather than left out. roqsim's recording is not a rosbag2 and is
@@ -61,7 +67,7 @@ from typing import Callable, Dict, Iterator, List, Optional
 
 from robovast.common.query_limits import query_limits
 from robovast.results_processing.campaign_tables import exports_root
-from robovast.service.interface import ExportRef, ExportRequest, ExportStatus, Routes
+from robovast.service.interface import ExportBags, ExportRef, ExportRequest, ExportStatus, Routes
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +132,11 @@ def read_status(campaign_dir, export_id: str) -> ExportStatus:
     if (path / EXPORT_FILE).is_file():
         with open(path / EXPORT_FILE, encoding="utf-8") as fh:
             manifest = json.load(fh)
+        bags = manifest.get("bags_whole")
         return ExportStatus(export_id=export_id, done=True, bytes=manifest.get("bytes", 0),
                             tables={name: entry["rows"]
                                     for name, entry in manifest.get("tables", {}).items()},
+                            bags=ExportBags(**bags) if bags else None,
                             started_at=manifest.get("started_at"),
                             finished_at=manifest.get("created_at"))
     started = None
@@ -291,6 +299,96 @@ def write_tables(engine, tables: List[str], fmt: str, out_dir: Path,
 
 # -- the recordings -----------------------------------------------------------------------------
 
+#: Where the bag writer delivers each run's whole bag, under the export's scratch.
+WHOLE_BAGS = "bags-whole"
+
+#: How a failed run's reason ends: what the user does to have every run's bag as recorded.
+AS_RECORDED = " (an export with bags live ships every run's bag as recorded)"
+
+
+@dataclass
+class RunBag:
+    """One run whose whole bag is written: its live bag, the simulator's recording, and the
+    topics the live bag left out that the recording gives."""
+    run_key: str
+    config_name: str
+    live: Path
+    #: ``None`` when the run has none; its ``problem`` says so.
+    recording: Optional[Path]
+    topics: List[str]
+    #: ``{topic: stored | rebuilt | on_demand}``, from the run's ``recording.config``.
+    given_as: Dict[str, str]
+    #: The live bag's span in sim seconds, which the written part is cut to.
+    window: Optional[tuple]
+    #: Why the run's whole bag cannot be written, found while planning; ``""`` when it can.
+    problem: str = ""
+
+
+def select_runs(campaign_dir, runs: Optional[List[str]]):
+    """The campaign's runs, or those of *runs* (``config/run``); ``KeyError`` naming any it
+    does not have."""
+    from robovast_decode.build import find_runs  # pylint: disable=import-outside-toplevel
+    found = find_runs(str(campaign_dir))
+    if runs is None:
+        return found
+    by_key = {run.key: run for run in found}
+    unknown = [key for key in runs if key not in by_key]
+    if unknown:
+        raise KeyError(f"no run {', '.join(repr(k) for k in unknown)} in this campaign")
+    return [by_key[key] for key in dict.fromkeys(runs)]
+
+
+def plan_run_bags(campaign_dir, runs: Optional[List[str]]) -> List[RunBag]:
+    """The selected runs whose whole bag needs a part written from the simulator's recording:
+    a live bag and a ``recording.config`` naming what the live bag left out; a run without
+    its recording is planned with its ``problem`` set, so it is named rather than shipped as
+    if whole.
+
+    Called while the request is answered, so it reads no recording: the span each part is cut
+    to is found as the export runs (:func:`span_run_bags`)."""
+    from robovast_decode.build import (  # pylint: disable=import-outside-toplevel
+        roqsim_recording, scenario_recording)
+    from robovast_decode.recording_topics import \
+        left_out  # pylint: disable=import-outside-toplevel
+    plans = []
+    for run in select_runs(campaign_dir, runs):
+        live, recording = scenario_recording(run), roqsim_recording(run)
+        given = left_out(campaign_dir, run.config_name)
+        if not (live and given):
+            continue
+        if not recording:
+            # The live bag left topics out to a recording the run does not have: it ships as
+            # recorded, named, rather than as if it were whole.
+            plans.append(RunBag(run.key, run.config_name, Path(live), None, sorted(given),
+                                given, None, problem="the run has no simulator recording to "
+                                "write the topics its live bag left out from" + AS_RECORDED))
+            continue
+        plans.append(RunBag(run.key, run.config_name, Path(live), Path(recording),
+                            sorted(given), given, None))
+    return plans
+
+
+def span_run_bags(plans: List[RunBag]) -> None:
+    """Set each plan's ``window``, the live bag's span on the simulator's clock, or its
+    ``problem`` when the span is not known. A bag recorded on wall time is mapped through the
+    recording's clock, which reads the recording: done as the export runs, not in the
+    request."""
+    from robovast_decode.build import bag_clock  # pylint: disable=import-outside-toplevel
+    from robovast_decode.handlers import HandlerError  # pylint: disable=import-outside-toplevel
+    from robovast_decode.recording_topics import \
+        UNREADABLE  # pylint: disable=import-outside-toplevel
+    for plan in plans:
+        if plan.problem:
+            continue
+        try:
+            plan.window = bag_clock(str(plan.live), str(plan.recording)).window
+        except HandlerError as exc:
+            plan.problem = f"the span to write is not known: {exc}{AS_RECORDED}"
+        except UNREADABLE as exc:
+            plan.problem = (f"the span to write is not known: {plan.recording.name}/roqsim.mcap "
+                            f"cannot be read: {type(exc).__name__}: {exc}{AS_RECORDED}")
+
+
 @dataclass
 class _Bag:
     """One recording of the campaign: where it is, and where it goes in the export."""
@@ -299,10 +397,11 @@ class _Bag:
     rosbag2: bool
 
 
-def campaign_bags(campaign_dir) -> List[_Bag]:
-    """Every recording the export ships, campaign-relative, each job's once."""
+def campaign_bags(campaign_dir, runs: Optional[List[str]] = None) -> List[_Bag]:
+    """Every recording the export ships, campaign-relative, each job's once: of every run, or
+    of those of *runs*."""
     from robovast_decode.build import (  # pylint: disable=import-outside-toplevel
-        find_runs, roqsim_recording, scenario_recording)
+        roqsim_recording, scenario_recording)
     root = Path(campaign_dir)
     bags: Dict[str, _Bag] = {}
 
@@ -312,7 +411,7 @@ def campaign_bags(campaign_dir) -> List[_Bag]:
         rel = os.path.relpath(path, root)
         bags.setdefault(rel, _Bag(Path(path), rel, rosbag2))
 
-    for run in find_runs(str(root)):
+    for run in select_runs(root, runs):
         add(scenario_recording(run), True)
         add(roqsim_recording(run), False)
         if run.job_dir:
@@ -376,6 +475,60 @@ def rewrite_sqlite3(bag_dir: Path, out_dir: Path) -> int:
     if sidecar:
         shutil.copy2(bag_dir / SIDECAR_NAME, out_dir / SIDECAR_NAME)
     return count
+
+
+def write_whole_bags(campaign_dir, request: ExportRequest, plans: List[RunBag],
+                     bag_writer: Optional[Callable], out_dir: Path,
+                     on_bags: Optional[Callable[[ExportBags], None]]):
+    """Have *bag_writer* write the whole bag of each run of *plans*; ``({live bag rel: whole
+    bag dir}, ExportBags)``, or ``({}, None)`` when the export writes none.
+
+    The writer delivers each run's bag under *out_dir* and answers ``{run: {"bag": dir or
+    None, "failed": why, "incomplete": what is missing}}``, calling its *report* argument with
+    the same shape for each run as it finishes, so the status moves while it works. A run it
+    gives no bag ships its live bag, named in ``failed``.
+    """
+    if request.bags not in ("mcap", "sqlite3") or not plans:
+        return {}, None
+    progress = ExportBags(runs=len(plans), stage="rebuilding")
+    if on_bags:
+        on_bags(progress)
+
+    seen = set()
+
+    def report(update: dict) -> None:
+        for key, result in update.items():
+            if key in seen:
+                continue
+            seen.add(key)
+            if result.get("failed"):
+                progress.failed[key] = result["failed"]
+            else:
+                progress.written += 1
+            if result.get("incomplete"):
+                progress.incomplete[key] = result["incomplete"]
+        if on_bags:
+            on_bags(progress)
+
+    span_run_bags(plans)
+    report({plan.run_key: {"failed": plan.problem} for plan in plans if plan.problem})
+    plans = [plan for plan in plans if not plan.problem]
+    if plans and bag_writer is None:
+        raise RuntimeError("this export writes whole bags and was started without a writer")
+    results = bag_writer(plans, out_dir, report) if plans else {}
+    whole = {}
+    root = Path(campaign_dir)
+    for plan in plans:
+        result = dict(results.get(plan.run_key) or {})
+        if not result.get("bag") and not result.get("failed"):
+            result["failed"] = "the bag writer gave no bag for this run" + AS_RECORDED
+        report({plan.run_key: result})
+        if result.get("bag"):
+            whole[os.path.relpath(plan.live, root)] = Path(result["bag"])
+    progress.stage = "done"
+    if on_bags:
+        on_bags(progress)
+    return whole, progress
 
 
 # -- the tarball ------------------------------------------------------------------------------
@@ -451,11 +604,14 @@ class ExportStore:
         return read_status(campaign_dir, export_id)
 
     def start(self, campaign_dir, campaign_id: str, request: ExportRequest,
-              tables: List[str]) -> ExportRef:
+              tables: List[str], bag_plans: Optional[List[RunBag]] = None,
+              bag_writer: Optional[Callable] = None) -> ExportRef:
         """Start building an export of *campaign_dir* as *request* asks; returns its handle.
 
         *tables* is the plan :func:`plan_tables` made from the request, so what is written
-        was checked against the catalog before this is called.
+        was checked against the catalog before this is called. *bag_plans* are the runs whose
+        whole bag is written (:func:`plan_run_bags`) and *bag_writer* what writes them: the
+        service's, ``(plans, out_dir, on_progress) -> {run: result}``.
         """
         export_id = secrets.token_hex(6)
         with self._lock:
@@ -470,13 +626,16 @@ class ExportStore:
             json.dump({"export_id": export_id, "campaign_id": campaign_id,
                        "request": request.model_dump(), "tables": tables,
                        "started_at": started_at}, fh, indent=2)
-        entry = _Running(status=ExportStatus(export_id=export_id, started_at=started_at),
-                         campaign_id=campaign_id)
+        entry = _Running(status=ExportStatus(
+            export_id=export_id, started_at=started_at,
+            bags=ExportBags(runs=len(bag_plans), stage="queued") if bag_plans else None),
+            campaign_id=campaign_id)
         with self._lock:
             self._running[(campaign_id, export_id)] = entry
         entry.thread = threading.Thread(
             target=self._build, name=f"export-{export_id}", daemon=True,
-            args=(Path(campaign_dir), campaign_id, export_id, request, tables, entry))
+            args=(Path(campaign_dir), campaign_id, export_id, request, tables, entry,
+                  bag_plans or [], bag_writer))
         entry.thread.start()
         return ExportRef(export_id=export_id,
                          url=Routes.campaign_export_download(campaign_id, export_id))
@@ -489,12 +648,15 @@ class ExportStore:
             live.thread.join(timeout)
 
     def _build(self, campaign_dir: Path, campaign_id: str, export_id: str,
-               request: ExportRequest, tables: List[str], entry: _Running) -> None:
+               request: ExportRequest, tables: List[str], entry: _Running,
+               bag_plans: List[RunBag], bag_writer: Optional[Callable]) -> None:
         path = export_dir(campaign_dir, export_id)
         try:
             manifest = build_export(campaign_dir, campaign_id, export_id, request, tables,
                                     on_table=lambda name, rows, file: self._table_done(
-                                        entry, name, rows, file))
+                                        entry, name, rows, file),
+                                    bag_plans=bag_plans, bag_writer=bag_writer,
+                                    on_bags=lambda bags: self._bags_progress(entry, bags))
             with self._lock:
                 entry.status.done = True
                 entry.status.bytes = manifest["bytes"]
@@ -512,6 +674,10 @@ class ExportStore:
             with self._lock:
                 self._running.pop((campaign_id, export_id), None)
 
+    def _bags_progress(self, entry: _Running, bags: ExportBags) -> None:
+        with self._lock:
+            entry.status.bags = bags.model_copy(deep=True)
+
     def _table_done(self, entry: _Running, name: str, rows: int, file: str) -> None:
         with self._lock:
             entry.status.tables[name] = rows
@@ -519,7 +685,10 @@ class ExportStore:
 
 
 def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: ExportRequest,
-                 tables: List[str], on_table: Callable[[str, int, str], None]) -> dict:
+                 tables: List[str], on_table: Callable[[str, int, str], None],
+                 bag_plans: Optional[List[RunBag]] = None,
+                 bag_writer: Optional[Callable] = None,
+                 on_bags: Optional[Callable[[ExportBags], None]] = None) -> dict:
     """Build one export in its directory; the ``export.json`` it wrote.
 
     The tables are written first, then the tarball is assembled in one pass -- the manifest,
@@ -544,13 +713,15 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
 
     write_tables(Engine([Scope(str(campaign_dir))], **query_limits()), tables, request.format,
                  scratch / TABLES_MEMBER, table_written)
-    bags = campaign_bags(campaign_dir) if request.bags != "none" else []
+    bags = campaign_bags(campaign_dir, request.runs) if request.bags != "none" else []
+    whole, progress = write_whole_bags(campaign_dir, request, bag_plans or [], bag_writer,
+                                       scratch / WHOLE_BAGS, on_bags)
     if request.bags == "sqlite3":
         for bag in bags:
             if bag.rosbag2:
                 out = scratch / "bags" / bag.rel
                 out.parent.mkdir(parents=True, exist_ok=True)
-                rewrite_sqlite3(bag.path, out)
+                rewrite_sqlite3(whole.get(bag.rel, bag.path), out)
     manifest = {
         "campaign_id": campaign_id,
         "export_id": export_id,
@@ -559,6 +730,7 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
         "data_contract": DATA_CONTRACT,
         "tables": written,
         "bags": [b.rel for b in bags],
+        "bags_whole": progress.model_dump() if progress is not None else None,
         "records": request.records,
         "started_at": started_at,
         "created_at": _now(),
@@ -575,7 +747,7 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
             add_records(tar, campaign_dir, campaign_id)
         for bag in bags:
             source = (scratch / "bags" / bag.rel if request.bags == "sqlite3" and bag.rosbag2
-                      else bag.path)
+                      else whole.get(bag.rel, bag.path))
             add_tree(tar, source, f"{campaign_id}/{bag.rel}")
 
     # Through the archive's pigz pipe, on every core: a CSV export can be gigabytes of text.
@@ -591,6 +763,8 @@ def build_export(campaign_dir: Path, campaign_id: str, export_id: str, request: 
     return manifest
 
 
-__all__ = ["ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "ExportStore", "build_export",
-           "campaign_bags", "export_dir", "export_file", "export_file_name", "iter_file",
-           "plan_tables", "read_status", "rewrite_sqlite3", "write_tables"]
+__all__ = ["AS_RECORDED", "ERROR_FILE", "EXPORT_FILE", "REQUEST_FILE", "WHOLE_BAGS",
+           "ExportStore", "RunBag",
+           "build_export", "campaign_bags", "export_dir", "export_file", "export_file_name",
+           "iter_file", "plan_run_bags", "plan_tables", "read_status",
+           "rewrite_sqlite3", "select_runs", "span_run_bags", "write_tables", "write_whole_bags"]

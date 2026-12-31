@@ -523,12 +523,21 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
                     if not topic_is_recorded(s["topic"], ros2.topics, ros2.exclude)
                     or s["type"] in ros2.exclude_types]
     problems = []
-    if left_out and records_every_ros2_topic(execution):
+    drawn = [s for s in left_out if s.get("given_as", "on_demand") == "on_demand"]
+    given = [s for s in left_out if s.get("given_as") in ("stored", "rebuilt")]
+    if drawn and records_every_ros2_topic(execution):
         problems.append(_problem(
             f"{world}: the run's ROS bag leaves out the simulator's on-demand streams "
-            f"{', '.join(_stream(s) for s in left_out)}. The simulator computes them only while "
+            f"{', '.join(_stream(s) for s in drawn)}. The simulator computes them only while "
             "subscribed, so recording them would make it render each one every frame. Name one "
             "in execution.recording.ros2.topics to record it.",
+            config=config, field=_RECORDING_FIELD, severity="advice"))
+    if given and records_every_ros2_topic(execution):
+        problems.append(_problem(
+            f"{world}: the run's ROS bag leaves out {', '.join(_stream(s) for s in given)}, "
+            "which the simulator's own recording gives: their tables are read from it, and a "
+            "run's whole bag is written from it on request (an export with bags mcap). Name "
+            "one in execution.recording.ros2.topics to record it live.",
             config=config, field=_RECORDING_FIELD, severity="advice"))
     problems += [_problem(
         f"{world}: this campaign records {_stream(s)}, which it names in "
@@ -536,7 +545,7 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
         "computes only while subscribed, so recording it makes the simulator render it every "
         "frame, whether or not the stack reads it.",
         config=config, field=_RECORDING_FIELD, severity="advice")
-        for s in streams if s not in left_out]
+        for s in streams if s not in left_out and s.get("given_as", "on_demand") == "on_demand"]
     return problems
 
 

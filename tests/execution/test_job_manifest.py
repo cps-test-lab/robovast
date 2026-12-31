@@ -273,8 +273,9 @@ def test_a_sidecar_knows_where_its_run_writes(monkeypatch):
 
 
 def test_the_pod_carries_one_uploader_that_waits_for_every_container(monkeypatch):
-    """One container delivers the pod's whole ``/out``, once, after every container of the
-    pod has written its marker -- so a Job is complete exactly when its results are home.
+    """One container delivers what the campaign does not hold of the pod's ``/out``, once,
+    after every container of the pod has written its marker -- so a Job is complete exactly
+    when its results are home. It runs the sender from ``/config``, read-only.
 
     A regular container rather than a native sidecar, because a Job is finished when its
     regular containers have exited and that is what the driver's wait loop reads.
@@ -292,7 +293,9 @@ def test_the_pod_carries_one_uploader_that_waits_for_every_container(monkeypatch
     assert uploader["command"] == pod_upload.uploader_command(
         r.campaign, [sc.name for sc in r.plan.sidecars])
     assert uploader["env"] == pod_access.campaign_pod_env("ns", r.campaign)
-    assert {m["name"] for m in uploader["volumeMounts"]} == {"out", "ipc"}
+    assert {m["name"]: m["mountPath"] for m in uploader["volumeMounts"]} == {
+        "out": "/out", "ipc": "/ipc", "config": pod_upload.CONFIG_DIR}
+    assert next(m for m in uploader["volumeMounts"] if m["name"] == "config")["readOnly"]
     # The window its TERM handler has to deliver what /out holds when a stop or a
     # deadline tears the pod down.
     assert spec["terminationGracePeriodSeconds"] >= pod_upload.UPLOAD_TERMINATION_GRACE

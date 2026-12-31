@@ -18,8 +18,9 @@
 
 The counterpart of :mod:`robovast.common.simulators`' ``sim``-block helpers, for the third
 surface a campaign can vary. A destination is ``<source>.<path>``: *source* names a config
-file the campaign declared (or the reserved ``env``), and *path* is addressed in that
-file's own syntax by its format.
+file the campaign declared, and *path* is addressed in that file's own syntax by its format.
+The source name ``env`` is reserved: a destination on it is refused, since the environment is
+not delivered per configuration.
 
 **A block on this channel is always flat.** ``sim:`` accepts a nested mapping and flattens
 it; this one cannot, and it is the single place the two channels genuinely differ. The part
@@ -33,16 +34,15 @@ import logging
 import os
 from dataclasses import dataclass, field
 
-from .config import (CONTAINER_ROLES, RESERVED_ENV_NAMES, SCENARIO_CONTAINER,
-                     SIMULATION_CONTAINER, SUT_CONTAINER)
+from .config import CONTAINER_ROLES, SCENARIO_CONTAINER, SIMULATION_CONTAINER, SUT_CONTAINER
 from .sut_formats import CannotAnswer, resolve_format
 
 logger = logging.getLogger(__name__)
 
-#: The reserved source name for the environment. Not declared in ``config_files:`` and not
-#: a format: a format loads a file, reports what it contains and writes it back, and every
-#: one of those is degenerate for an environment variable. It is the channel's *second
-#: carrier*, not another kind of document.
+#: The reserved source name for the environment. Not declared in ``config_files:``, and a
+#: destination on it is refused: no execution backend delivers an environment per
+#: configuration, so a factor written there would not vary. ``execution.env`` sets one
+#: campaign-wide.
 ENV_SOURCE = "env"
 
 #: Where a configuration's resolved ``sut`` block is recorded, beside ``sim.config``. A
@@ -92,14 +92,9 @@ class Source:
 
 @dataclass
 class SutContribution:
-    """What one configuration's resolved block produces.
-
-    Two carriers behind one result, so composition consumes one thing regardless of which
-    a cell's factors landed on: ``files`` are staged per configuration and mounted, ``env``
-    is merged into the environment for that cell's job.
-    """
+    """What one configuration's resolved block produces: its rewritten config files, staged
+    per configuration and mounted."""
     files: list = field(default_factory=list)   #: ``(deploy-relative path, absolute path)``
-    env: dict = field(default_factory=dict)     #: ``{name: value}``; ``None`` means unset
 
 
 def split_destination(destination: str):
@@ -109,8 +104,7 @@ def split_destination(destination: str):
     if not sep or not source or not remainder:
         raise SutChannelError(
             f"'{text}' is not a sut: destination: write '<source>.<path>', where <source> "
-            "is a file declared under execution.containers.<name>.config_files (or the "
-            "reserved 'env')")
+            "is a file declared under execution.containers.<name>.config_files")
     return source, remainder
 
 
@@ -139,7 +133,7 @@ def declared_sources(execution: dict, vast_dir: str) -> dict:
         for name, entry in declared.items():
             if name == ENV_SOURCE:
                 raise SutChannelError(
-                    f"'{ENV_SOURCE}' is a reserved source name -- it addresses the "
+                    f"'{ENV_SOURCE}' is a reserved source name -- it names the "
                     "environment, which is not a file and is never declared")
             if name in sources:
                 raise SutChannelError(
@@ -188,30 +182,25 @@ def source_paths(execution: dict, vast_dir: str) -> list:
 
 
 def resolve_sut_path(sources: dict, destination: str):
-    """``(Source or None, path)`` for *destination*; ``None`` for the environment.
+    """``(Source, path)`` for *destination*.
 
     Refuses a destination naming no declared source, listing the ones that exist -- the
     counterpart of :func:`~robovast.common.simulators.resolve_sim_path` refusing a key the
-    backend does not have.
+    backend does not have -- and one on the reserved ``env``, which no execution backend
+    delivers per configuration: a factor written there would not vary, reported nowhere.
     """
     name, path = split_destination(destination)
     if name == ENV_SOURCE:
-        # The same names `execution.env` refuses. This carrier reaches the run's
-        # environment by a different route, so the guard has to be applied here too --
-        # otherwise the channel would be a way around a rule the other route enforces, and
-        # a campaign could quietly repoint something RoboVAST sets for itself.
-        if path in RESERVED_ENV_NAMES:
-            raise SutChannelError(
-                f"'{destination}' writes '{path}', which RoboVAST sets itself and a "
-                "campaign may not override. Reserved names: "
-                + ", ".join(sorted(RESERVED_ENV_NAMES)))
-        return None, path
+        raise SutChannelError(
+            f"'{destination}' addresses the environment, which the sut: channel does not "
+            "deliver per configuration, so it would silently do nothing. Address a declared "
+            "config file instead, or set a campaign-wide value with execution.env.")
     if name not in sources:
         known = ", ".join(sorted(sources)) or "(none declared)"
         raise SutChannelError(
             f"'{destination}' names source '{name}', which this campaign does not declare. "
             f"Declared sources: {known}. Declare it under "
-            "execution.containers.<name>.config_files, or write 'env.<NAME>'.")
+            "execution.containers.<name>.config_files.")
     return sources[name], path
 
 
@@ -226,8 +215,6 @@ def check_destinations(execution: dict, vast_dir: str, destinations) -> None:
     docs: dict = {}
     for destination in destinations:
         source, path = resolve_sut_path(sources, destination)
-        if source is None:
-            continue
         if source.name not in docs:
             docs[source.name] = source.fmt.load(source.abs_path)
         try:
@@ -259,7 +246,7 @@ def merge_sut_block(authored: dict, values: dict) -> dict:
 
 def materialize(execution: dict, vast_dir: str, block: dict, out_dir: str,
                 config_name: str) -> SutContribution:
-    """Write one configuration's rewritten config files, and collect its environment.
+    """Write one configuration's rewritten config files.
 
     Destinations are applied in the order the block carries them, which is the order the
     variations ran -- so two factors writing into one file compose predictably.
@@ -269,9 +256,6 @@ def materialize(execution: dict, vast_dir: str, block: dict, out_dir: str,
     touched: dict = {}
     for destination, value in (block or {}).items():
         source, path = resolve_sut_path(sources, destination)
-        if source is None:
-            contribution.env[path] = None if is_absent(value) else value
-            continue
         if source.name not in touched:
             touched[source.name] = (source, source.fmt.load(source.abs_path))
         _source, doc = touched[source.name]

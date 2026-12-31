@@ -52,6 +52,7 @@ from robovast.common.execution import DEFAULT_IMAGE_PROJECT, FLOATING_IMAGE_TAG
 from robovast.execution.notify import DEFAULT_SERVER as DEFAULT_NTFY_SERVER
 from robovast.execution.share_providers.sftp import DEFAULT_SFTP_PORT
 
+from .container_exec import USER_POOL_MAX, USER_POOL_MAX_ENV
 from .scene_cache import DEFAULT_MAX_CACHE_BYTES
 from robovast.common.disk_reserve import DEFAULT_RESERVE_FRACTION, RESERVE_ENV
 
@@ -165,6 +166,9 @@ KNOWN: dict[str, Known] = {
         _CLUSTER, "Extra host=ip entries injected into pods' /etc/hosts."),
     "ROBOVAST_PUBLIC_URL": Known(
         _CLUSTER, "The origin this service declares to its clients."),
+    USER_POOL_MAX_ENV: Known(
+        _CLUSTER, "Exec containers callers may have at once, held and one-shot together; "
+        "an exec beyond it is refused.", default=str(USER_POOL_MAX)),
 
     # -- experiment image registry --------------------------------------------
     "ROBOVAST_REGISTRY_SERVER": Known(

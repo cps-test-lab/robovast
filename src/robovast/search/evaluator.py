@@ -64,42 +64,40 @@ class Evaluator:
         # reader knows which file to go and look at.
         self._plugin = cfg.extract.plugin
 
-    def _require_declared_files(self, config_dir: Path, completed) -> None:
-        """Refuse a cell whose extractor declared a file none of its runs has.
+    def _require_declared_tables(self, config_dir: Path, completed, rows) -> None:
+        """Refuse a cell whose extractor declared a table none of its runs has a row of.
 
-        A name absent from *every* completed run is the structural case, and the one that
-        has actually happened: the file is written by a ``postprocessing:`` step, and
-        extraction runs between batches, before postprocessing runs at all (see
-        :mod:`robovast.search.extractor`). Nothing about that was visible -- the
-        extractor's own code met a path that was not there and returned a number, so the
-        objective was the same value for every parameter set in the space and the search
-        had no gradient to climb while reporting itself converged.
-
-        Missing from only some runs is not touched: that is one trial's data being odd,
-        and an extractor aggregating over runs is where the decision about it belongs.
+        A table absent for *every* completed run is the structural case: the step that
+        derives it failed, or is not configured, or names it otherwise. The extractor's own
+        code would meet an empty table and return a number, and the objective would be the
+        same value for every parameter set in the space. Missing for only some runs is left
+        to the extractor: that is one trial's data being odd, and an extractor aggregating
+        over runs is where the decision about it belongs.
         """
-        declared = getattr(self.extractor, "requires_run_files", ()) or ()
+        declared = getattr(self.extractor, "requires_tables", ()) or ()
         if isinstance(declared, str):  # a bare string iterates as characters
             declared = (declared,)
+        ran = {int(run_dir.name) for run_dir in completed}
         for name in declared:
-            if any((run_dir / name).exists() for run_dir in completed):
+            held = rows.get(name)
+            if held is not None and ran & set(held["run_id"].astype(int)):
                 continue
             raise NoSampleError(
                 f"{config_dir}: '{self._plugin}' declares it reads '{name}', and no "
-                f"completed run of this configuration has that file. If a "
-                f"`postprocessing:` step produces it, that is the whole explanation: "
-                f"extraction scores a batch so the strategy can be asked for the next "
-                f"one, and postprocessing runs once over the finished campaign -- so "
-                f"nothing it writes exists yet. Read what the runner wrote, or move the "
-                f"measurement into the scenario.")
+                f"completed run of this configuration has a row of it. It is what a "
+                f"search's `postprocessing:` step hands over for the batch: check that the "
+                f"step producing '{name}' is configured and that the batch's log says it "
+                f"derived it.")
 
-    def evaluate(self, config_dir: Path, params: ParamSet) -> Evaluation:
+    def evaluate(self, config_dir: Path, params: ParamSet, rows) -> Evaluation:
+        """Score one configuration from its runs and *rows* (``{table: DataFrame}``), what
+        the batch's steps derived for its runs."""
         completed = completed_run_dirs(config_dir)
-        # Before the extractor, not after: once it has been handed a directory whose files
-        # are not there, what happens is up to code this class did not write, and what
-        # that code does is return a number.
-        self._require_declared_files(config_dir, completed)
-        result = self.extractor.extract(config_dir)
+        # Before the extractor, not after: once it has been handed rows that are not there,
+        # what happens is up to code this class did not write, and what that code does is
+        # return a number.
+        self._require_declared_tables(config_dir, completed, rows)
+        result = self.extractor.extract(config_dir, rows)
         missing = [n for n in self.objective_names if n not in result.objectives]
         if missing:
             raise ValueError(

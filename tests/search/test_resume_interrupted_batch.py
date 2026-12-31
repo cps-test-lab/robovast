@@ -74,7 +74,7 @@ class _Scorer:
     def __init__(self):
         self.scored = []
 
-    def evaluate(self, config_dir, ps):
+    def evaluate(self, config_dir, ps, rows):  # noqa: ARG002
         self.scored.append(ps.id)
         return Evaluation(params=ps, objectives={"f": _digits(ps, 0)},
                           measures={"m1": _digits(ps, 1), "m2": _digits(ps, 2)}, n_samples=1)
@@ -252,6 +252,8 @@ def _to_schema_14(db, *, batches):
     conn = sqlite3.connect(db)
     conn.execute("ALTER TABLE batch DROP COLUMN complete")
     conn.execute("ALTER TABLE node DROP COLUMN calibration_json")
+    conn.execute("ALTER TABLE batch DROP COLUMN stage_id")
+    conn.execute("DROP TABLE stage")
     conn.execute("UPDATE campaign SET batches = ?", (batches,))
     conn.execute("PRAGMA user_version = 14")
     conn.commit()

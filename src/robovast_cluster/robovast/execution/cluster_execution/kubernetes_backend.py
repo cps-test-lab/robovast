@@ -814,9 +814,9 @@ class BatchJobRunner:
         )
         # Always cap a Job's wall-clock time so a scenario that never shuts itself
         # down is force-killed by Kubernetes (``DeadlineExceeded``) instead of hanging
-        # the campaign forever. ``execution.timeout`` is the budget for a whole Job, so
-        # it is used as declared -- this is the granularity Kubernetes can enforce at, and
-        # multiplying it out here would reconstruct a per-run figure nothing can act on.
+        # the campaign forever. ``execution.timeout`` is one run's budget, so this is the
+        # deadline of a Job of one run; each Job's manifest sets it again for the runs it
+        # holds (``create_job_manifest``).
         # The figure comes from ``common.config`` because the campaign status derives its
         # stall threshold from the same declaration -- were the two to diverge, a Job could
         # be killed while the status still called it healthy.
@@ -1150,11 +1150,12 @@ class BatchJobRunner:
             # sidecar reads secondary_entrypoint.sh from there.
             spec['initContainers'].append(secondary_spec)
 
-        # The uploader: one regular container that delivers the pod's whole /out to the
-        # campaign once every container of the pod has written its marker on /ipc. A
-        # regular container rather than a post-run step of each, so the tree is walked and
-        # sent once and a Job is complete only when its results are home -- the driver's
-        # wait loop reads a finished Job as delivered results. See `uploader_script`.
+        # The uploader: one regular container that delivers what the campaign does not
+        # hold of the pod's /out once every container of the pod has written its marker on
+        # /ipc. A regular container rather than a post-run step of each, so the tree is
+        # walked and sent once and a Job is complete only when its results are home -- the
+        # driver's wait loop reads a finished Job as delivered results. It runs the sender
+        # from /config, where the pod's inputs bring it. See `uploader_script`.
         spec['containers'].append({
             'name': pod_upload.UPLOADER_CONTAINER,
             'image': self._sidecar_image,
@@ -1166,6 +1167,7 @@ class BatchJobRunner:
             'volumeMounts': [
                 {'name': 'out', 'mountPath': '/out'},
                 {'name': 'ipc', 'mountPath': '/ipc'},
+                {'name': 'config', 'mountPath': pod_upload.CONFIG_DIR, 'readOnly': True},
             ],
         })
         # The file agent: ships the growth of the run's log and line files and bags to the campaign
@@ -4063,12 +4065,14 @@ class KubernetesBackend(ExecutionBackend):
 
     def table_builder(self, campaign_root: str, should_stop=None):
         """Build the campaign's tables in parts, one Job each (``table_jobs``), with the
-        sidecar the campaign ran with.
+        sidecar the campaign ran with: a search's batch's runs, the runs a campaign's end
+        still lacks, or every run.
 
         A part is sized from the campaign's own record of what its system under test was
         given on each node (:func:`~.table_jobs.recorded_sizing`), the record a
         postprocessing started later reads too. ``None`` when that record says nothing about
-        the size: the tables are built where the campaign is postprocessed.
+        the size: a batch's tables are then built by the controller's worker processes, and a
+        campaign's end builds them where the campaign is postprocessed.
         """
         from .table_jobs import cluster_pod_builder  # noqa: PLC0415
         return cluster_pod_builder(

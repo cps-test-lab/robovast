@@ -190,6 +190,9 @@ def _search_refusal(search, vast_path) -> "str | None":
     recorded (``SearchStrategy.resume``); nothing about the strategy is serialized. That
     reproduces the original search exactly, but only under two conditions, and both are
     checked here rather than discovered halfway through the second half of a campaign.
+
+    A search in stages names a strategy per stage and none of its own, and each stage
+    replays its own recorded batches, so every stage's strategy is asked.
     """
     from robovast.search.plugins import STRATEGY_GROUP, load_ref
 
@@ -199,15 +202,21 @@ def _search_refusal(search, vast_path) -> "str | None":
                 "re-seeds from entropy -- so the second half would be a different search "
                 "from the first rather than a continuation of it. Set search.seed to make "
                 "a campaign resumable (and reproducible at all).")
-    try:
-        strategy_cls = load_ref(search.strategy, STRATEGY_GROUP, str(Path(vast_path).parent))
-    except Exception as e:  # noqa: BLE001 - an unloadable strategy is a refusal, not a crash
-        return (f"its strategy {search.strategy!r} could not be loaded here, so whether it "
-                f"can be resumed cannot be answered ({e}).")
-    if not getattr(strategy_cls, "RESUMABLE", False):
-        return (f"its strategy {search.strategy!r} declares itself not resumable "
-                f"(RESUMABLE = False): it depends on something a seed does not fix, so "
-                f"replaying its recorded batches would rebuild a different search.")
+    if search.stages:
+        strategies = [(f"stage {stage.name!r}'s strategy", stage.strategy)
+                      for stage in search.stages]
+    else:
+        strategies = [("its strategy", search.strategy)]
+    for whose, strategy in strategies:
+        try:
+            strategy_cls = load_ref(strategy, STRATEGY_GROUP, str(Path(vast_path).parent))
+        except Exception as e:  # noqa: BLE001 - an unloadable strategy is a refusal, not a crash
+            return (f"{whose} {strategy!r} could not be loaded here, so whether it can be "
+                    f"resumed cannot be answered ({e}).")
+        if not getattr(strategy_cls, "RESUMABLE", False):
+            return (f"{whose} {strategy!r} declares itself not resumable "
+                    f"(RESUMABLE = False): it depends on something a seed does not fix, so "
+                    f"replaying its recorded batches would rebuild a different search.")
     return None
 
 

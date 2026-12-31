@@ -24,7 +24,7 @@ import pytest
 
 from robovast_decode.build import build
 
-from .conftest import FIXTURE, NAV_CONFIG
+from .conftest import FIXTURE, NAV_CONFIG, run_table_file
 
 EXPECTED = {
     "poses": "poses.csv",
@@ -83,7 +83,7 @@ def _same(expected, actual) -> bool:
 def test_table_matches_the_ros_converter(campaign, table, csv_name):
     report = build(str(campaign), tables=[table], config=NAV_CONFIG)
     assert not report.failed and not report.unknown
-    got = pq.read_table(campaign / ".cache" / "tables" / table / "cfg" / "0.parquet")
+    got = pq.read_table(run_table_file(campaign, table, "cfg", 0))
     with open(FIXTURE / "expected" / csv_name, encoding="utf-8") as fh:
         expected = list(csv.DictReader(fh))
 

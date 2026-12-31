@@ -246,7 +246,7 @@ def registry_volume(storage_path=DEFAULT_REGISTRY_HOST_PATH, storage_class=""):
                 "persistentVolumeClaim": {"claimName": REGISTRY_VOLUME_NAME}}
     return {"name": REGISTRY_VOLUME_NAME,
             "hostPath": {"path": storage_path or DEFAULT_REGISTRY_HOST_PATH,
-                         "type": "DirectoryOrCreate"}}
+                         "type": data_paths.host_path_type(storage_path)}}
 
 
 def registry_pvc_manifest(namespace, storage_class, size="50Gi"):
