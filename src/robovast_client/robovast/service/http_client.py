@@ -562,9 +562,13 @@ class HTTPTransport(RobovastInterface):
             self._post(Routes.EXEC, json=request.model_dump(),
                        timeout=COMMAND_LIMIT_S + 30))
 
-    def stop_exec_container(self):
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = ""):
         from robovast.service.interface import ExecStopResult
-        return ExecStopResult.model_validate(self._delete(Routes.EXEC))
+        params = {k: v for k, v in (("workspace_id", workspace_id),
+                                    ("campaign_id", campaign_id),
+                                    ("image_family", image_family)) if v}
+        return ExecStopResult.model_validate(self._delete(Routes.EXEC, **params))
 
     def resolve_image(self, request):
         from robovast.service.interface import ImageResolution
@@ -656,9 +660,12 @@ class HTTPTransport(RobovastInterface):
     def preview_configurations(
         self, workspace_id: str, max_configs: int = 0, path: str = "", wait: bool = True
     ) -> PreviewResponse:
+        # Waiting, the reply arrives once the campaign's image is built, which the service
+        # does first when its simulator runs in it; ``wait=False`` answers at once.
         return PreviewResponse.model_validate(self._post(
             Routes.workspace_preview(workspace_id),
-            json={"max_configs": max_configs, "path": path, "wait": wait}))
+            json={"max_configs": max_configs, "path": path, "wait": wait},
+            timeout=self.IMAGE_BUILD_TIMEOUT if wait else None))
 
     def describe_world(self, workspace_id: str, path: str = "", targets: str = "",
                        entities: bool = False) -> WorldDescription:
@@ -683,6 +690,13 @@ class HTTPTransport(RobovastInterface):
     #: with a ReadTimeout indistinguishable from a broken service. The web UI never hit
     #: this because ``fetch`` sets no timeout at all.
     DATA_TIMEOUT = 900.0
+
+    #: A preview that waits builds the campaign's image inside the request when its simulator
+    #: runs in it and it is not built yet: as long as an image build may
+    #: take, so a client does not report a timeout while the build is still going. A bound,
+    #: not a promise: a build that outlasts it is still running, and polling the preview
+    #: with ``wait=False`` follows it without one.
+    IMAGE_BUILD_TIMEOUT = 3600.0
 
     #: A screenshot renders inside the request, and on a node that has never run this
     #: campaign's simulator the first thing it does is pull the image. Same reasoning as
@@ -727,6 +741,13 @@ class HTTPTransport(RobovastInterface):
         self.raise_for_status(resp)
         return OutputsIngested.model_validate(resp.json())
 
+    def _held(self, route: str, query):
+        """POST *query* to a delivery route: the data plane reads each copy it answers for,
+        so the data timeout."""
+        from robovast.service.interface import Held
+        return Held.model_validate(self._post(route, json=query.model_dump(),
+                                              timeout=self.DATA_TIMEOUT))
+
     def campaign_tar_stream(self, campaign_id: str, raw: bool = False):
         """Stream the campaign archive through, chunk by chunk.
 
@@ -760,11 +781,17 @@ class HTTPTransport(RobovastInterface):
     def ingest_campaign_outputs(self, campaign_id: str, stream):
         return self._upload(Routes.campaign_outputs(campaign_id), stream)
 
+    def campaign_outputs_held(self, campaign_id: str, query):
+        return self._held(Routes.campaign_outputs(campaign_id), query)
+
     def staged_tar_stream(self, slot: str, path: str = ""):
         return self._stream(Routes.staged(slot), **({"path": path} if path else {}))
 
     def ingest_staged(self, slot: str, stream):
         return self._upload(Routes.staged(slot), stream)
+
+    def staged_held(self, slot: str, query):
+        return self._held(Routes.staged(slot), query)
 
     def campaign_frame(self, campaign_id: str, run: str, topic: str,
                        t: "float | None" = None) -> "tuple[float, bytes]":

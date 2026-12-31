@@ -19,7 +19,7 @@
 **The campaign directory is the database.** A query's connection is in-process and lives for
 that query. It sees, per campaign in scope:
 
-* every table as a view over the parquet files the campaign's ``.cache/MANIFEST.json`` names
+* every table as a view over the parquet files the campaign's table catalog names
   for the runs in scope -- never a directory listing, so a table being rewritten is seen whole
   or not at all;
 * ``runs``, computed from ``campaign.db`` (:mod:`robovast_decode.runs`);
@@ -54,8 +54,8 @@ from __future__ import annotations
 import multiprocessing
 import os
 import threading
-import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -65,14 +65,13 @@ import pyarrow as pa
 
 from robovast_decode.authored import header, run_files
 from robovast_decode.build import (CAMPAIGN_TABLES, DERIVED_TABLES, RECORDING_TABLE, Run,
-                                   available_tables, build, find_runs, settled)
-from robovast_decode.layout import decoder_config
+                                   FilesOfRuns, available_tables, build, find_runs, settled)
+from robovast_decode.layout import SEARCH_TRACE, decoder_config
 from robovast_decode.compact import CompactReport
 from robovast_decode.compact import compact as compact_campaign
 from robovast_decode.runs import RUNS_TABLE, StoreError, build_runs
-from robovast_decode.tables import (LIVE_STALE_S, MANIFEST, TABLES_DIR, FileCatalog,
-                                    RunCatalog, cache_root, compacted_runs, merge_fragments,
-                                    read_manifest, run_fragment, schema_of, written_here)
+from robovast_decode.tables import (CLEARED, LIVE_STALE_S, TABLES_DIR, cache_root,
+                                    compacted_runs, read_manifest, schema_of, written_here)
 
 from . import record, views
 from .statement import Narrowing, QueryError, Statement, parse
@@ -83,46 +82,18 @@ DEFAULT_TIMEOUT_S = 120.0
 #: The record's tables, as a query names them.
 RECORD_SCHEMA = "campaign"
 
+#: A search's trace, as a query names it (``search.<table>``).
+TRACE_SCHEMA = "search"
+
 #: Up to this many runs to build, a build runs in this process: starting worker processes
 #: costs more than it saves.
 _IN_PROCESS = 2
-
-#: While worker processes build, what they built is entered in the manifest at most this
-#: often: a reader sees progress, and the manifest is not rewritten once per run.
-_MERGE_EVERY_S = 2.0
 
 _MACROS = (
     "CREATE MACRO percentile(v, p) AS quantile_cont(v, greatest(0, least(100, p)) / 100.0)",
     "CREATE MACRO regexp(p, v) AS "
     "CASE WHEN v IS NULL OR p IS NULL THEN false ELSE regexp_matches(v, p) END",
 )
-
-_MANIFESTS: Dict[str, Tuple[tuple, dict]] = {}
-_MANIFESTS_LOCK = threading.Lock()
-
-
-def _manifest(campaign_dir: str) -> dict:
-    """The campaign's manifest, parsed once per version of the file and shared: the engine
-    reads it several times a query and never changes it.
-
-    A manifest is only ever replaced whole by a rename, so the file's identity, size and
-    modification time name one version of it.
-    """
-    path = os.path.join(cache_root(campaign_dir), MANIFEST)
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return read_manifest(campaign_dir)
-    key = (st.st_ino, st.st_size, st.st_mtime_ns)
-    with _MANIFESTS_LOCK:
-        held = _MANIFESTS.get(path)
-        if held is not None and held[0] == key:
-            return held[1]
-    manifest = read_manifest(campaign_dir)
-    with _MANIFESTS_LOCK:
-        _MANIFESTS[path] = (key, manifest)
-    return manifest
-
 
 def _quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
@@ -214,35 +185,11 @@ def _read_parquet(files: List[str]) -> str:
     return "read_parquet([" + ", ".join(_quote(f) for f in files) + "], union_by_name = true)"
 
 
-def _build_one(campaign_dir: str, tables: Sequence[str], run_key: str, config: dict,
-               fragment: dict):
-    """One run's build in a worker process, against its own entries in memory; what it
-    entered, for the parent to merge."""
-    catalog = RunCatalog(fragment)
-    build(campaign_dir, tables=list(tables), runs=[run_key], config=config, catalog=catalog)
-    return campaign_dir, catalog.manifest, catalog.superseded
-
-
-class _Merger:
-    """What worker processes built, entered in each campaign's manifest in batches."""
-
-    def __init__(self):
-        self.pending: Dict[str, List[Tuple[dict, List[str]]]] = {}
-        self.last = time.monotonic()
-
-    def add(self, campaign_dir: str, fragment: dict, superseded: List[str]) -> None:
-        self.pending.setdefault(campaign_dir, []).append((fragment, superseded))
-        if time.monotonic() - self.last >= _MERGE_EVERY_S:
-            self.flush()
-
-    def flush(self) -> None:
-        for campaign_dir, done in self.pending.items():
-            catalog = FileCatalog(campaign_dir)
-            with catalog.update() as manifest:
-                merge_fragments(manifest, (fragment for fragment, _ in done))
-            catalog.discard([rel for _, superseded in done for rel in superseded])
-        self.pending.clear()
-        self.last = time.monotonic()
+def _build_one(campaign_dir: str, tables: Sequence[str], run_key: str, config: dict) -> bool:
+    """One run's build in a worker process, committed there under the run's lock as a build
+    in this process commits it; whether a clear refused what it built."""
+    report = build(campaign_dir, tables=list(tables), runs=[run_key], config=config)
+    return any(failed.get(run_key) == CLEARED for failed in report.failed.values())
 
 
 class Engine:
@@ -250,14 +197,26 @@ class Engine:
 
     *workers* builds that many runs' tables at once in separate processes (``1`` builds in
     this process); *threads* and *memory_limit* bound what one query may use; *progress* is
-    called with ``(done, total)`` while tables are built.
+    called with ``(done, total)`` while tables are built. *in_process* is how many runs'
+    builds at most are done in this process rather than in worker processes: few runs build
+    faster without starting workers, and a caller whose thread must not decode -- a search's
+    controller -- asks for none. *should_stop*, read as each run's build ends, stops a build
+    of many runs: the runs being built finish and are entered, no other is started. *trace*
+    false leaves the search's trace out of :meth:`catalog`.
     """
 
     def __init__(self, scopes: Iterable[Scope], *, workers: Optional[int] = None,
                  threads: Optional[int] = None, memory_limit: Optional[str] = None,
                  timeout_s: Optional[float] = DEFAULT_TIMEOUT_S,
-                 progress: Optional[Callable[[int, int], None]] = None):
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 in_process: int = _IN_PROCESS,
+                 should_stop: Optional[Callable[[], bool]] = None, trace: bool = True):
         self.scopes = list(scopes)
+        #: Whether :meth:`catalog` lists the search's trace: a step reading its runs' tables
+        #: does not, and walks none of it.
+        self.trace = trace
+        #: ``(campaign dir, run key)`` of the runs a clear refused the built tables of.
+        self._cleared: set = set()
         if not self.scopes:
             raise ValueError("a query needs at least one campaign")
         for scope in self.scopes:
@@ -268,12 +227,27 @@ class Engine:
         self.memory_limit = memory_limit
         self.timeout_s = timeout_s
         self.progress = progress
+        self.in_process = in_process
+        self.should_stop = should_stop
 
     # -- which runs ------------------------------------------------------------------------
 
     def _runs(self, scope: Scope) -> List[Run]:
-        return [r for r in find_runs(scope.campaign_dir)
-                if scope.admits(r.config_name, r.run_id)]
+        """The runs in *scope*, from their own directories: a scope of one run or one
+        configuration costs the same in a campaign of any size."""
+        if scope.whole:
+            return find_runs(scope.campaign_dir)
+        if scope.run_id is None:
+            return find_runs(scope.campaign_dir, config_name=scope.config_name)
+        return find_runs(scope.campaign_dir, keys=[f"{scope.config_name}/{scope.run_id}"])
+
+    def _view(self, scope: Scope, runs: Optional[List[Run]] = None) -> dict:
+        """The catalog as far as *scope* reaches: a run's or a configuration's entries cost
+        what those runs' cost, whatever the campaign holds."""
+        if scope.whole:
+            return read_manifest(scope.campaign_dir)
+        runs = self._runs(scope) if runs is None else runs
+        return read_manifest(scope.campaign_dir, keys=[r.key for r in runs])
 
     # -- building ------------------------------------------------------------------------
 
@@ -285,9 +259,11 @@ class Engine:
         work: List[Tuple[Scope, dict, str, Tuple[str, ...]]] = []
         demanded: List[Tuple[Scope, str, str]] = []
         for scope in self.scopes:
-            manifest = _manifest(scope.campaign_dir)
+            runs = self._runs(scope)
+            manifest = self._view(scope, runs)
             config = decoder_config(scope.campaign_dir)
-            for run in self._runs(scope):
+            files = FilesOfRuns(scope.campaign_dir)
+            for run in runs:
                 todo = []
                 for table in tables:
                     narrowed = narrowing.get(table)
@@ -297,14 +273,14 @@ class Engine:
                     demanded.append((scope, table, run.key))
                     entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(
                         run.key)
-                    if settled(scope.campaign_dir, table, entry):
+                    if settled(scope.campaign_dir, table, entry, manifest, run.key,
+                               config=config, files=files):
                         # Final, or a live session is appending its parts as the run records:
                         # the query reads the parts written so far.
                         continue
                     todo.append(table)
                 if todo:
-                    work.append((scope, config, run.key, tuple(todo),
-                                 run_fragment(manifest, run.key)))
+                    work.append((scope, config, run.key, tuple(todo)))
         self._run_builds(work)
         return self._problems(demanded)
 
@@ -312,28 +288,60 @@ class Engine:
         total = len(work)
         if not total:
             return
-        if self.workers <= 1 or total <= _IN_PROCESS:
-            for done, (scope, config, key, todo, _) in enumerate(work, 1):
-                build(scope.campaign_dir, tables=list(todo), runs=[key], config=config)
+        if self.in_process and (self.workers <= 1 or total <= self.in_process):
+            for done, (scope, config, key, todo) in enumerate(work, 1):
+                if self.should_stop is not None and self.should_stop():
+                    return
+                if _build_one(scope.campaign_dir, todo, key, config):
+                    self._cleared.add((scope.campaign_dir, key))
                 if self.progress:
                     self.progress(done, total)
             return
-        merger = _Merger()
         # Spawned, not forked: the caller may hold DuckDB's threads, which a fork copies
         # mid-flight.
-        try:
-            with ProcessPoolExecutor(max_workers=min(self.workers, total),
-                                     mp_context=multiprocessing.get_context("spawn")) as pool:
-                futures = [pool.submit(_build_one, scope.campaign_dir, todo, key, config,
-                                       fragment)
-                           for scope, config, key, todo, fragment in work]
-                for done, future in enumerate(as_completed(futures), 1):
-                    merger.add(*future.result())
+        with ProcessPoolExecutor(max_workers=min(self.workers, total),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            # As many in flight as there are workers, the next one submitted as one ends: a
+            # stop then starts no other. Each worker commits its run itself, so what finished
+            # is entered even when another failed.
+            queued = iter(work)
+            running = {}
+            done = 0
+
+            def died(exc: BrokenProcessPool, *keys: str) -> BrokenProcessPool:
+                lost = [key for future, (_dir, key) in running.items()
+                        if not future.done() or future.exception() is not None]
+                return BrokenProcessPool(
+                    f"{exc} -- building the tables of {', '.join(sorted({*keys, *lost}))}")
+
+            def submit_next() -> None:
+                for scope, config, key, todo in queued:
+                    try:
+                        future = pool.submit(_build_one, scope.campaign_dir, todo, key, config)
+                    except BrokenProcessPool as exc:
+                        raise died(exc, key) from exc
+                    running[future] = (scope.campaign_dir, key)
+                    return
+
+            for _ in range(min(self.workers, total)):
+                if self.should_stop is not None and self.should_stop():
+                    break
+                submit_next()
+            while running:
+                finished, _pending = wait(set(running), return_when=FIRST_COMPLETED)
+                for future in finished:
+                    where = running.pop(future)
+                    try:
+                        cleared = future.result()
+                    except BrokenProcessPool as exc:
+                        raise died(exc, where[1]) from exc
+                    if cleared:
+                        self._cleared.add(where)
+                    done += 1
                     if self.progress:
                         self.progress(done, total)
-        finally:
-            # What finished is entered even when a worker failed, so it is not built again.
-            merger.flush()
+                    if self.should_stop is None or not self.should_stop():
+                        submit_next()
 
     def build(self, tables: Optional[Iterable[str]] = None, *, compact: bool = True,
               progress: Optional[Callable[[str, int, int], None]] = None) -> "Built":
@@ -349,8 +357,9 @@ class Engine:
         else:
             names = set()
             for scope in self.scopes:
+                keys = None if scope.whole else [r.key for r in self._runs(scope)]
                 names |= set(available_tables(scope.campaign_dir,
-                                              decoder_config(scope.campaign_dir)))
+                                              decoder_config(scope.campaign_dir), runs=keys))
         saved = self.progress
         self.progress = (lambda done, total: progress("build", done, total)) if progress else None
         try:
@@ -368,13 +377,15 @@ class Engine:
 
     def _problems(self, demanded) -> List[Problem]:
         problems = []
-        manifests: Dict[str, dict] = {}
+        manifests: Dict[Scope, dict] = {}
         for scope, table, key in demanded:
-            manifest = manifests.get(scope.campaign_dir)
+            manifest = manifests.get(scope)
             if manifest is None:
-                manifest = manifests[scope.campaign_dir] = _manifest(scope.campaign_dir)
+                manifest = manifests[scope] = self._view(scope)
             entry = manifest.get("tables", {}).get(table, {}).get("runs", {}).get(key) or {}
-            if entry.get("reason"):
+            if not entry and (scope.campaign_dir, key) in self._cleared:
+                problems.append(Problem(scope.campaign_id, table, key, CLEARED))
+            elif entry.get("reason"):
                 problems.append(Problem(scope.campaign_id, table, key, entry["reason"],
                                         partial=bool(entry.get("files"))))
         return problems
@@ -428,7 +439,7 @@ class Engine:
         """The parquet files of *table* for the scopes, and the schemas they were written with."""
         out = _Files()
         for scope in self.scopes:
-            manifest = _manifest(scope.campaign_dir)
+            manifest = self._view(scope)
             entries = manifest.get("tables", {}).get(table, {}).get("runs", {})
             in_scope = None if scope.whole else {r.key for r in self._runs(scope)}
             root = cache_root(scope.campaign_dir)
@@ -443,18 +454,21 @@ class Engine:
             if whole and whole.get("files"):
                 out.campaign.extend(os.path.join(root, f) for f in whole["files"])
                 out.schemas.append(schema_of(manifest, whole))
-                # A run compacted into the campaign file and written again since has its own
-                # files, and its rows are read from those.
-                compacted = compacted_runs(manifest, table)
-                out.rewritten.extend(f"{scope.campaign_id}/{key}"
-                                     for key in whole.get("compacted") or [] if key not in compacted)
+                # A run whose current entry is not the compacted one is not read from the
+                # compacted file: written again since -- with its own files, or with none, as a
+                # build that found no rows leaves it -- or before its entry says it is in it.
+                if whole.get("compacted"):
+                    compacted = compacted_runs(manifest, table)
+                    out.rewritten.extend(f"{scope.campaign_id}/{key}"
+                                         for key in sorted(entries)
+                                         if key not in compacted
+                                         and (in_scope is None or key in in_scope))
         return out
 
     def _examined(self, table: str) -> bool:
         """Has *table* been looked for in some run in scope, whether or not it has rows?"""
         for scope in self.scopes:
-            runs = _manifest(scope.campaign_dir).get("tables", {}).get(table, {}).get(
-                "runs", {})
+            runs = self._view(scope).get("tables", {}).get(table, {}).get("runs", {})
             keys = runs if scope.whole else [r.key for r in self._runs(scope) if r.key in runs]
             if any(runs[k].get("files") or runs[k].get("known") or runs[k].get("compacted")
                    for k in keys):
@@ -517,17 +531,46 @@ class Engine:
             where = " OR ".join(s.predicate() for s in self.scopes)
             con.execute(f"CREATE VIEW run_view AS SELECT * FROM ({run_view}) WHERE {where}")
 
+    def _trace_files(self, tables: Optional[Iterable[str]] = None
+                     ) -> Dict[str, Dict[str, List[str]]]:
+        """``{table: {campaign id: [files]}}`` of the scopes' campaigns' search traces, batch
+        by batch: of *tables*, or every table for ``None``. Nothing is looked at for none."""
+        wanted = None if tables is None else set(tables)
+        out: Dict[str, Dict[str, List[str]]] = {}
+        if wanted is not None and not wanted:
+            return out
+        for scope in {s.campaign_dir: s for s in self.scopes}.values():
+            root = os.path.join(scope.campaign_dir, SEARCH_TRACE)
+            for directory, dirs, names in os.walk(root):
+                dirs.sort()
+                for name in sorted(names):
+                    table = name[:-len(".parquet")]
+                    if name.endswith(".parquet") and (wanted is None or table in wanted):
+                        out.setdefault(table, {}).setdefault(
+                            scope.campaign_id, []).append(os.path.join(directory, name))
+        return out
+
+    def _define_trace(self, con, files: Dict[str, Dict[str, List[str]]]) -> None:
+        """The search's trace as the ``search`` schema: a view per table over every batch's
+        file, each row given the ``campaign_id`` of the campaign the file is in, narrowed to
+        the scopes' runs."""
+        con.execute(f"CREATE SCHEMA {TRACE_SCHEMA}")
+        where = ("" if all(s.whole for s in self.scopes)
+                 else " WHERE " + " OR ".join(s.predicate() for s in self.scopes))
+        for table, by_campaign in sorted(files.items()):
+            parts = [f"SELECT {_quote(campaign_id)} AS campaign_id, * FROM {_read_parquet(paths)}"
+                     for campaign_id, paths in sorted(by_campaign.items())]
+            body = " UNION ALL BY NAME ".join(parts)
+            con.execute(f"CREATE VIEW {TRACE_SCHEMA}.{_ident(table)} AS SELECT * FROM "
+                        f"({body}){where}")
+
     def _define_runs(self, con) -> None:
         parts = []
         for scope in self.scopes:
             try:
-                rows = build_runs(scope.campaign_dir)
+                rows = build_runs(scope.campaign_dir, scope.config_name, scope.run_id)
             except StoreError as exc:
                 raise QueryError(f"the runs of {scope.campaign_id} cannot be read: {exc}") from exc
-            if not scope.whole:
-                keep = [scope.admits(c, r) for c, r in zip(rows.column("config_name").to_pylist(),
-                                                           rows.column("run_id").to_pylist())]
-                rows = rows.filter(pa.array(keep))
             parts.append(rows)
         self._materialise(con, RUNS_TABLE, pa.concat_tables(parts, promote_options="default"))
 
@@ -538,6 +581,7 @@ class Engine:
         con.unregister("_incoming")
 
     def connect(self, relations: Iterable[str] = (), *, writable: Optional[str] = None,
+                every_trace: bool = False,
                 tables: Optional[Dict[str, object]] = None) -> duckdb.DuckDBPyConnection:
         """A locked-down connection defining *relations* (and what they read) for the scopes.
 
@@ -546,6 +590,8 @@ class Engine:
         the connection reads the campaigns' table files and writes there and nowhere else.
         *tables* are the caller's own relations (a DataFrame or an Arrow table each),
         registered under their names; a campaign table of the same name is not defined.
+        *every_trace* defines every table of the search's trace, as a listing of what can be
+        read does; otherwise only those *relations* names.
         """
         config = {"threads": self.threads}
         if self.memory_limit:
@@ -557,9 +603,15 @@ class Engine:
             # ``runs`` first: ``run_view`` reads its ``live`` column.
             self._define_runs(con)
             self._define_record(con)
+            relations = set(relations)
+            # Only the trace tables the statement names: a query that reads none walks no
+            # batch of the search's trace, however many there are.
+            named = {r.split(".", 1)[1] for r in relations
+                     if r.lower().startswith(TRACE_SCHEMA + ".")}
+            trace = self._trace_files(None if every_trace else named)
+            self._define_trace(con, trace)
             for name, rows in (tables or {}).items():
                 con.register(name, rows)
-            relations = set(relations)
             columns: Dict[str, set] = {}
             for table in self.tables_for(relations):
                 if tables and table in tables:
@@ -577,6 +629,9 @@ class Engine:
                     con.execute("CREATE VIEW pose_track_view AS " + pose_track)
             directories = [os.path.join(cache_root(d), TABLES_DIR) + os.sep
                            for d in sorted({s.campaign_dir for s in self.scopes})]
+            if trace:
+                directories += [os.path.join(d, SEARCH_TRACE) + os.sep
+                                for d in sorted({s.campaign_dir for s in self.scopes})]
             if writable:
                 directories.append(os.path.abspath(writable) + os.sep)
             allowed = ", ".join(_quote(d) for d in directories)
@@ -642,7 +697,7 @@ class Engine:
             keys = None if scope.whole else [r.key for r in self._runs(scope)]
             counts = available_tables(scope.campaign_dir, decoder_config(scope.campaign_dir),
                                       runs=keys)
-            manifest = _manifest(scope.campaign_dir)
+            manifest = self._view(scope)
             if RECORDING_TABLE in manifest.get("tables", {}):
                 recorded = manifest["tables"][RECORDING_TABLE]["runs"]
                 in_scope = [k for k in recorded if keys is None or k in keys]
@@ -682,7 +737,7 @@ class Engine:
         ready = [name for name, reads in views.VIEW_TABLES.items()
                  if all(out.get(t, {}).get("built", 0) >= out.get(t, {}).get("runs", 0)
                         for t in reads)]
-        con = self.connect(ready)
+        con = self.connect(ready, every_trace=self.trace)
         try:
             for name, kind in _relations(con):
                 if out.get(name, {}).get("kind") == "table":
@@ -711,11 +766,13 @@ def _relations(con) -> List[Tuple[str, str]]:
     rows = con.execute(
         "SELECT schema_name, table_name, 'table' FROM duckdb_tables() WHERE NOT internal "
         "UNION ALL SELECT schema_name, view_name, 'view' FROM duckdb_views() "
-        "WHERE NOT internal AND schema_name IN ('main', 'campaign') ORDER BY 1, 2").fetchall()
+        "WHERE NOT internal AND schema_name IN ('main', 'campaign', 'search') "
+        "ORDER BY 1, 2").fetchall()
     out = []
     for schema, name, kind in rows:
         qualified = name if schema == "main" else f"{schema}.{name}"
-        out.append((qualified, "record" if schema == RECORD_SCHEMA else kind))
+        # The trace is kept with the record, and listed as it is.
+        out.append((qualified, "record" if schema in (RECORD_SCHEMA, TRACE_SCHEMA) else kind))
     return out
 
 

@@ -1,0 +1,9 @@
+
+<mujoco>
+  <option timestep="0.01"/>
+  <worldbody>
+    <geom type="plane" size="5 5 .1"/>
+    <body name="box" pos="2 0 .4"><freejoint/><geom type="box" size=".3 .3 .3"/></body>
+    <body name="base" pos="0 0 .3"><site name="scan" pos="0 0 .3"/><site name="rear" pos="0 0 .4"/></body>
+  </worldbody>
+</mujoco>

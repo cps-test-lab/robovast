@@ -158,3 +158,26 @@ def test_the_app_binds_the_secret_before_the_service_adopts_anything(monkeypatch
 
     build_app(_Impl(), mount_mcp=False, auth_token="secret-1")
     assert order == [("bind", "secret-1"), ("start", None)]
+
+
+@pytest.mark.parametrize("route", [Routes.upload("tok"), Routes.campaign_archive_upload("tok")])
+def test_redeeming_an_upload_grant_needs_no_bearer(client, route):
+    """The grant's token is the credential: its URL goes to whatever moves the bytes.
+
+    An unknown token is refused by the route, not by the gate.
+    """
+    response = client.put(route, content=b"x")
+    assert response.status_code != 401, response.text
+    assert response.status_code >= 400
+
+
+@pytest.mark.parametrize("method, path", [
+    pytest.param("POST", Routes.UPLOADS, id="issuing-an-upload-grant"),
+    pytest.param("POST", Routes.CAMPAIGN_ARCHIVES, id="issuing-an-archive-grant"),
+    pytest.param("PUT", Routes.UPLOADS + "/", id="no-token"),
+    pytest.param("PUT", Routes.upload("tok") + "/more", id="a-deeper-path"),
+    pytest.param("GET", Routes.upload("tok"), id="another-method"),
+    pytest.param("DELETE", Routes.campaign_archive_upload("tok"), id="another-method-archive"),
+])
+def test_everything_else_around_a_grant_stays_gated(client, method, path):
+    assert client.request(method, path).status_code == 401

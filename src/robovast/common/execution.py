@@ -28,6 +28,8 @@ from importlib.resources import files
 from pathlib import Path
 from pprint import pformat
 
+from typing import NamedTuple, Optional
+
 import yaml
 
 from robovast.client.safe_path import UnsafePathError, check_segment, is_inside, safe_join
@@ -41,6 +43,7 @@ from robovast.client.safe_path import UnsafePathError, check_segment, is_inside,
 # pylint: disable=unused-import  # the re-export below is the documented import site
 from robovast.execution.data.collect_sysinfo import node_label  # noqa: F401
 from robovast.execution.campaign_archive import JOB_DOCUMENT_SUFFIXES
+from robovast.execution.jobs import build_jobs, declared_runs_per_job, pod_statements
 
 from .common import convert_dataclasses_to_dict, get_scenario_parameters
 from .config import (SIMULATION_CONTAINER, Ros2RecordingConfig, recording_config,
@@ -50,7 +53,7 @@ from .config_identifier import (compute_config_identifier, hash_file_content, ha
 from .sut_channel import SUT_CONFIG_FILE
 from .sut_channel import source_paths as sut_source_paths
 from .errors import CampaignConfigError, missing_input_error
-from .simulators import (SIM_CONFIG_FILE, SIM_OVERRIDES_MOUNT, backend_name,
+from .simulators import (SIM_CONFIG_FILE, SIM_OVERRIDES_MOUNT, backend_name, sim_job_overlay, simulator_image,
                          declares_on_demand_streams, scenario_use_sim_time)
 
 # The host <-> container protocol: what host scripts assume about an image's entrypoint,
@@ -72,7 +75,7 @@ from .simulators import (SIM_CONFIG_FILE, SIM_OVERRIDES_MOUNT, backend_name,
 # dropped, or this replaces a safe refusal with a broken run. Equality would be wrong for the
 # use case, but wrong in the safe direction. configs/examples/camera_smoke is the cheap
 # way to keep the claim true -- it runs a container and produces an artifact in seconds.
-COMPAT_VERSION = 3
+COMPAT_VERSION = 4
 
 #: The oldest image protocol this host still knows how to drive. Equal to
 #: :data:`COMPAT_VERSION` means "only the current one".
@@ -193,10 +196,12 @@ def is_floating_image_tag(reference: str) -> bool:
 
 # Marks an image ref that is *produced by a build* rather than pulled: ``build:<name>``,
 # where the name is the container whose packages produced it. Internal only -- no .vast
-# writes one, and it is resolved to a concrete image before reaching a pod/compose spec
-# by the build lifecycle (which knows the registry + digest). It survives as the guard
-# that catches an unresolved ref reaching a container spec, where it would otherwise be
-# used verbatim as an invalid image name.
+# writes one, and it is resolved to a concrete image before reaching a pod/compose spec:
+# by the build lifecycle for a run (which knows the registry + digest), and by the images a
+# service registers for composition for a simulator's query (``simulators.simulator_image``,
+# ``config_generation.set_built_images``). It survives as the guard that catches an
+# unresolved ref reaching a container spec, where it would otherwise be used verbatim as an
+# invalid image name.
 BUILD_IMAGE_PREFIX = "build:"
 
 
@@ -1118,19 +1123,44 @@ def scenario_env(campaign_data):
     return env
 
 
-#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``.
+#: Where a configuration records which streams its ROS bag left out, beside ``sim.config``; the
+#: decoder reads it under the same name (``robovast_decode.recording_topics.RECORDING_CONFIG``).
 RECORDING_CONFIG_FILE = "recording.config"
 
-#: Why a stream in that record is absent from the bag, stated with it.
-LEFT_OUT_REASON = ("computed by the simulator only while subscribed; left out of a recording "
-                   "of every topic so that recording does not make the simulator compute it. "
-                   "Name it in execution.recording.ros2.topics to record it.")
+#: Why a stream in that record is absent from the bag, by how the simulator gives it
+#: (``given_as``), stated with it.
+LEFT_OUT_REASONS = {
+    "stored": ("in the run's simulator recording as the simulator gave it; its tables are "
+               "read from there, and the run's whole bag, with it, is written on request "
+               "(an export with bags mcap). Name it in execution.recording.ros2.topics to "
+               "record it live."),
+    "rebuilt": ("drawn again from the run's simulator recording when the run's whole bag is "
+                "asked for (an export with bags mcap). Name it in "
+                "execution.recording.ros2.topics to record it live."),
+    "on_demand": ("computed by the simulator only while subscribed; left out of a recording "
+                  "of every topic so that recording does not make the simulator compute it. "
+                  "Name it in execution.recording.ros2.topics to record it."),
+}
+
+
+def write_recording_config(run_config_dir: str, left_out: list) -> str:
+    """Write *left_out* -- ``[{"topic", "type", "given_as"}, ...]`` -- as a configuration's
+    :data:`RECORDING_CONFIG_FILE`, with the reason for each kind it holds; its path."""
+    os.makedirs(run_config_dir, exist_ok=True)
+    path = os.path.join(run_config_dir, RECORDING_CONFIG_FILE)
+    kinds = sorted({row.get("given_as", "on_demand") for row in left_out})
+    with open(path, "w") as f:
+        yaml.dump({"ros2": {"left_out": list(left_out),
+                            "reasons": {kind: LEFT_OUT_REASONS[kind] for kind in kinds}}},
+                  f, default_flow_style=False, sort_keys=False)
+    return path
 
 
 def recording_left_out(execution: dict, config: dict, base_dir: str = "") -> list:
     """The simulator streams this configuration's ROS bag leaves out, as composition froze them.
 
-    ``[{"topic", "type"}, ...]`` from the configuration's ``recording.ros2.left_out``; ``[]``
+    ``[{"topic", "type", "given_as"}, ...]`` from the configuration's
+    ``recording.ros2.left_out``; ``[]``
     when the campaign names its topics or the backend cannot say which streams are on demand.
     A configuration whose backend can say but which carries no answer was composed without
     asking, and is refused: running it would record the streams it exists to leave out.
@@ -1365,6 +1395,10 @@ DEFINITIONS_SCRIPT = "dump_message_definitions.py"
 #: The script a cluster pod's file agent container runs: it ships the growth of the run's
 #: line files and bags while the run runs (:mod:`robovast.execution.data.file_agent`).
 FILE_AGENT_SCRIPT = "file_agent.py"
+
+#: The script every delivery a pod makes runs: it asks the data plane what the target holds
+#: and writes a tar of the rest (:mod:`robovast.execution.data.deliver`).
+DELIVER_SCRIPT = "deliver.py"
 
 #: The rosbag2 storage preset both recorders of a run are started with: ``noChunking``, so
 #: each message reaches the bag file as it is written and a bag is readable while it records.
@@ -1822,6 +1856,11 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
     agent_src = str(files('robovast.execution.data').joinpath(FILE_AGENT_SCRIPT))
     shutil.copy2(agent_src, os.path.join(campaign_transient_dir, FILE_AGENT_SCRIPT))
 
+    # The sender of a scenario pod's delivery (see its module docstring): mounted at
+    # /config like the agent, from where the pod's uploader runs it.
+    deliver_src = str(files('robovast.execution.data').joinpath(DELIVER_SCRIPT))
+    shutil.copy2(deliver_src, os.path.join(campaign_transient_dir, DELIVER_SCRIPT))
+
     # The definitions writer the scenario container runs at the end of a run, beside each bag
     # (see its module docstring): mounted at /config like the monitor.
     definitions_src = str(files('robovast.execution.data').joinpath(DEFINITIONS_SCRIPT))
@@ -2031,16 +2070,13 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
                           default_flow_style=False, sort_keys=False)
 
         # What the run's ROS bag leaves out of "every topic", and why: the simulator's streams
-        # it computes only on demand (`recording_left_out`). Frozen at composition, so every
+        # its own recording gives or it computes only on demand (`recording_left_out`), each
+        # with how it is given. Frozen at composition, so every
         # run of this configuration records the same topic set, and a topic absent from the
         # bag is explained here rather than only in a log line.
         left_out = ((config_data.get("recording") or {}).get("ros2") or {}).get("left_out")
         if left_out is not None:
-            os.makedirs(run_config_dir, exist_ok=True)
-            with open(os.path.join(run_config_dir, RECORDING_CONFIG_FILE), "w") as f:
-                yaml.dump({"ros2": {"left_out": list(left_out),
-                                    "reason": LEFT_OUT_REASON}}, f,
-                          default_flow_style=False, sort_keys=False)
+            write_recording_config(run_config_dir, left_out)
 
         # The same, for how the system under test is configured. The rewritten files are
         # what the cell runs; this is what a reader consults to see which factor produced
@@ -2064,14 +2100,90 @@ def prepare_campaign_configs(out_dir, campaign_data, cluster=False,
                     yaml.dump(wrapped_config_data, f, default_flow_style=False, sort_keys=False)
 
 
-def build_job_parameter_documents(job, scenario_name):
-    """Build the scenario-parameter override documents for a job: one per run.
+#: Why a configuration that stages a file of its own keeps a pod nobody shares: its copies
+#: are at ``/config/<deploy path>``, where another configuration's run would read them.
+STAGES_OWN_FILE = "stages a file of its own"
 
-    Each document overrides ``scenario_name``'s parameters for the job's configuration and
+
+class PodKey(NamedTuple):
+    """What a configuration's pod is made of, and why that is nobody else's when it is."""
+    key: str
+    own_reason: Optional[str]
+
+
+def pod_key(execution: dict, config: dict, base_dir: str = "") -> PodKey:
+    """The pod a configuration's run would get, as a key: equal keys may share a job.
+
+    Made of everything a job's manifest reads off its configuration -- the resolved simulator
+    overlay (command, environment, overrides document), the simulator image, the recorder's
+    per-configuration environment -- and the configuration's own staged files. A
+    configuration that stages a file keys on its name as well, so it shares with nobody:
+    its copies are the cell's view of ``/config`` and no other cell's run may see them.
+    """
+    execution = execution or {}
+    overlay = sim_job_overlay(execution, config.get("sim") or {}, base_dir)
+    files = sorted(str(rel) for rel, _src in (config.get("_config_files") or []))
+    made_of = {
+        "image": simulator_image(execution),
+        "command": overlay["command"],
+        "env": overlay["env"],
+        "document": overlay["document"],
+        "recording": recording_env(execution, config, base_dir),
+        "files": files,
+    }
+    if files:
+        made_of["name"] = config.get("name", "")
+    return PodKey(json.dumps(made_of, sort_keys=True, default=str),
+                  STAGES_OWN_FILE if files else None)
+
+
+def pod_keys(execution: dict, configs: list, base_dir: str = "") -> dict:
+    """Configuration name -> :class:`PodKey`, for every configuration."""
+    return {config.get("name", ""): pod_key(execution, config, base_dir) for config in configs}
+
+
+def plan_keys(execution: dict, configs: list, base_dir: str = "") -> Optional[dict]:
+    """The keys :func:`~robovast.execution.jobs.build_jobs` groups by: ``None`` at one run
+    per job, where nothing shares and no backend is asked, else name -> key."""
+    if declared_runs_per_job(execution) == 1:
+        return None
+    return {name: pod.key for name, pod in pod_keys(execution, configs, base_dir).items()}
+
+
+def planned_jobs(execution: dict, configs: list, runs: int, base_dir: str = "") -> list:
+    """The campaign's jobs as the backend creates them, from the composed configurations."""
+    return build_jobs(configs, runs, declared_runs_per_job(execution),
+                      plan_keys(execution, configs, base_dir))
+
+
+def planned_job_count(execution: dict, configs: list, runs: int, base_dir: str = "") -> int:
+    """What a validation or a preview reports as ``jobs``: the plan's length."""
+    return len(planned_jobs(execution, configs, runs, base_dir))
+
+
+def planned_pod_statements(execution: dict, configs: list, runs: int,
+                           base_dir: str = "") -> list:
+    """The per-group statements a report carries beside ``jobs``: who shares a pod, and why
+    a configuration keeps its own. Empty at one run per job."""
+    runs_per_job = declared_runs_per_job(execution)
+    if runs_per_job == 1:
+        return []
+    keys = pod_keys(execution, configs, base_dir)
+    return pod_statements(configs, runs, runs_per_job,
+                          {name: pod.key for name, pod in keys.items()},
+                          {name: pod.own_reason for name, pod in keys.items() if pod.own_reason})
+
+
+def build_job_parameter_documents(job, scenario_name):
+    """Build the scenario-parameter override documents for a job: one per item.
+
+    Each document overrides ``scenario_name``'s parameters for its item's configuration and
     sets the special ``_output_dir`` key to ``<config-name>/<run_number>`` so
     scenario_execution writes that run's results into robovast's per-config/run layout. A
-    job of several runs is a parameter file of several documents, which scenario_execution
-    runs one after another in one process, resetting the simulator between them.
+    job of several items is a parameter file of several documents, which scenario_execution
+    runs one after another in one process, resetting the simulator between them; the
+    documents are in the items' order, so a job of several configurations changes
+    configuration where its items do.
 
     A file-valued parameter is carried **as the campaign wrote it**. It needs no
     rewriting: a scenario resolves a file parameter against its own directory, which is
@@ -2084,16 +2196,15 @@ def build_job_parameter_documents(job, scenario_name):
             the single-config ``scenario.config`` wrapping).
 
     Returns:
-        list[dict]: The override documents, in the runs' order, ready to dump as the
+        list[dict]: The override documents, in the items' order, ready to dump as the
         multi-document YAML ``--scenario-parameter-file`` reads.
     """
-    config = job.config.get("config") or {}
     documents = []
-    for run in job.runs:
-        config_dict = convert_dataclasses_to_dict(copy.deepcopy(config))
+    for item in job.items:
+        config_dict = convert_dataclasses_to_dict(copy.deepcopy(item.config.get("config") or {}))
         # _output_dir is consumed by scenario_execution to place this run's
         # results; relative paths resolve under -o/--output-dir.
-        config_dict["_output_dir"] = f"{job.config_name}/{run}"
+        config_dict["_output_dir"] = item.key
         documents.append({scenario_name: config_dict})
     return documents
 
@@ -2123,6 +2234,7 @@ JOB_LINKS_MANIFEST = "job_links.yaml"
 RESERVED_CONFIG_MOUNT_NAMES = frozenset({
     "entrypoint.sh", "secondary_entrypoint.sh",
     "collect_sysinfo.py", "monitor_resources.py", DEFINITIONS_SCRIPT, FILE_AGENT_SCRIPT,
+    DELIVER_SCRIPT,
     MCAP_STORAGE_CONFIG,
     "configurations.yaml", JOB_LINKS_MANIFEST,
     "scenario.config", "scenario.params.yaml",
@@ -2151,7 +2263,7 @@ def build_job_links(jobs, job_prefix="") -> dict:
     and the job-level artifacts (sysinfo, logs, resource monitor) live in
     ``_jobs[/<prefix>]/job-N``. This returns a ``{link: target}``
     mapping where the link is ``C/R/job`` and the target is that dir relative to the
-    link's directory, so a user can ``cd C/R/job`` to reach the job's artifacts. The runs
+    link's directory, so a user can ``cd C/R/job`` to reach the job's artifacts. The items
     of a job of several share its target: they ran on one host, in one process.
 
     Args:
@@ -2166,9 +2278,8 @@ def build_job_links(jobs, job_prefix="") -> dict:
     """
     links = {}
     for job in jobs:
-        for run in job.runs:
-            links[f"{job.config_name}/{run}/job"] = \
-                f"../../_jobs/{job_artifact_rel(job.index, job_prefix)}"
+        for item in job.items:
+            links[f"{item.key}/job"] = f"../../_jobs/{job_artifact_rel(job.index, job_prefix)}"
     return links
 
 

@@ -44,7 +44,7 @@ search:
       values: [$walker_dwell]
   postprocessing:
   # The rosbags_* entries configure the tables this batch's plugins read, built from its
-  # recordings the first time a plugin names them.
+  # recordings for the batch's runs before the plugins run.
   - rosbags_tf_to_csv:
       frames: all
       require: [base_link, odom]

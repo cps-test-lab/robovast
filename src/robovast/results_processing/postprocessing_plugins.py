@@ -35,7 +35,7 @@ Configuration format:
 """
 import os
 import subprocess
-from typing import List, Optional, Tuple
+from typing import List, Mapping, Optional, Tuple
 
 
 class BasePostprocessingPlugin:
@@ -45,7 +45,59 @@ class BasePostprocessingPlugin:
     signature.  Override :meth:`get_files_to_copy` to declare additional files
     that should be copied into the campaign ``_config/`` directory before
     execution (e.g. helper scripts referenced by the plugin).
+
+    :attr:`tables` names the tables the step reads. A search builds them for a batch's runs
+    before its steps run (:func:`~robovast.results_processing.campaign_tables.build_batch_tables`),
+    where the runs ran, so a step reads tables already built. ``None`` says nothing about it,
+    and a search then builds every table the batch's runs' records give. A step whose
+    tables depend on its parameters answers :meth:`tables_for` instead.
+
+    **A step that measures hands its rows over** rather than writing files: it names the
+    tables it produces (:attr:`outputs`) and returns their rows from :meth:`derive`. The
+    driver keeps them -- a search's batch as its trace (:mod:`robovast.search.trace`), which
+    the extractor scores; the campaign's end as each run's own file -- so the step reads only
+    what it is handed and the same code runs wherever the driver runs it. A search's
+    ``postprocessing:`` takes only such steps.
     """
+
+    #: The tables the step reads; ``None`` for a step that does not say.
+    tables: Optional[Tuple[str, ...]] = None
+
+    #: The tables the step hands rows over for (:meth:`derive`); empty for a step that runs.
+    outputs: Tuple[str, ...] = ()
+
+    #: ``{table: columns}`` of a step that has files of its own in the runs' directories: a
+    #: run's ``<table>.csv`` whose header is exactly these columns is the step's, and the
+    #: campaign's end writes it anew. Any other file postprocessing did not write is the run's.
+    own_headers: Mapping[str, Tuple[str, ...]] = {}
+
+    def tables_for(self, params: dict) -> Optional[List[str]]:  # noqa: ARG002
+        """The tables the step reads with *params*; :attr:`tables` unless overridden."""
+        return None if self.tables is None else list(self.tables)
+
+    def derive(self, data, runs, config_dir: str, **params) -> Mapping[str, object]:
+        """The rows of each of :attr:`outputs` for *runs*, as ``{table: rows}``.
+
+        Rows are a DataFrame or an Arrow table, each row naming its run in ``config_name``
+        and ``run_id``; a run with nothing to measure has no row, and a table with no row at
+        all is still returned, empty.
+
+        Args:
+            data: The runs' tables (a :class:`robovast_data.Data` over *runs*), with what an
+                earlier step of the same pass produced readable under its table's name;
+                ``data.of_run(run)`` is the same narrowed to one of them.
+            runs: The runs, each with ``key``, ``config_name``, ``run_id`` and ``path`` (its
+                directory, wherever the driver staged it; beside it, its configuration's
+                ``_config/``, the files the configuration was resolved to).
+            config_dir: Directory containing the .vast config file.
+            **params: The entry's own parameters from the config.
+
+        It reads nothing but these -- the tables *data* holds, the run directories and their
+        configurations' ``_config/``, and *config_dir* -- and writes nothing, so a part staged
+        for a Job gives the rows the campaign gives; what it cannot measure for want of an
+        input it raises, naming the input.
+        """
+        raise NotImplementedError(f"{type(self).__name__} hands no rows over")
 
     def __call__(
         self,
@@ -84,6 +136,28 @@ class BasePostprocessingPlugin:
             List of relative file paths (relative to *config_dir*) to copy.
         """
         return []
+
+
+def output_name_problem(table) -> Optional[str]:
+    """Why *table* cannot name a step's output, or ``None``: it is named as a run's own table
+    is, ``[a-z0-9_]`` not starting with a digit, so a run's ``<table>.csv`` reads back as it,
+    and is none the decoder builds itself (``runs``, ``run_health``, ``ground_truth_poses``
+    and the others), whose name the decoder would read a run's file of as its own table."""
+    # pylint: disable=import-outside-toplevel
+    from robovast_decode.authored import table_name
+    from robovast_decode.build import DERIVED_TABLES
+    if not isinstance(table, str) or not table or table_name(f"{table}.csv") != table:
+        return (f"{table!r} is not a table name: a step's table is named as a run's own table "
+                "is, in lower-case letters, digits and '_', not starting with a digit")
+    if table in DERIVED_TABLES:
+        return (f"{table!r} is a table the decoder builds itself, and a run's file of that "
+                "name is not read as it; name the step's table otherwise")
+    return None
+
+
+def hands_rows_over(plugin) -> bool:
+    """Whether *plugin* is a step that hands rows over (:meth:`BasePostprocessingPlugin.derive`)."""
+    return bool(getattr(plugin, "outputs", ())) and callable(getattr(plugin, "derive", None))
 
 
 class Command(BasePostprocessingPlugin):
@@ -129,7 +203,8 @@ class Command(BasePostprocessingPlugin):
             return [script]
         return []
 
-    def __call__(
+    # The base takes a step's parameters as keywords; this step's are named.
+    def __call__(  # pylint: disable=arguments-differ
         self,
         results_dir: str,
         config_dir: str,

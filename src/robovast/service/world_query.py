@@ -166,10 +166,13 @@ class ExecSlotContainerRunner:
             # The held pool, never the caller's container: this is a read-only question
             # and a one-shot would destroy whatever they are holding.
             query=True))
-        combined = (result.stdout or "") + (result.stderr or "")
+        stdout, stderr = result.stdout or "", result.stderr or ""
+        # Each stream split on its own: stdout's last line need not end in a newline, and
+        # joined first it would run into stderr's first line -- the JSON line among them.
         if progress_update_callback is not None:
-            for line in combined.splitlines():
+            for line in stdout.splitlines() + stderr.splitlines():
                 progress_update_callback(line)
+        combined = "\n".join(part for part in (stdout.rstrip("\n"), stderr.rstrip("\n")) if part)
         if result.exit_code != 0:
             self.command_failed = True
             raise QueryCommandFailed(result.exit_code, command, output=combined)
@@ -423,14 +426,8 @@ def world_problems(exec_call, *, resolve_call, workspace_id: str, config_path: s
                     f"{block.get('config') or 'this world'} does not load: {exc}",
                     config=config_name))
                 continue
-            # Genuinely unverifiable from here: no backend, no runner, an image that has to
-            # be built first. An advisory, naming what would settle it.
-            #
-            # One known over-refusal rides in here: describe_world_payload refuses a
-            # `build:` image outright, while the service resolves and would happily run an
-            # already-built one. It errs towards "not checked" rather than a wrong pass,
-            # so it is left as it is -- lifting it means teaching that function which
-            # images the service can reach.
+            # Genuinely unverifiable from here: no backend, no runner. An advisory, naming
+            # what would settle it.
             problems.append(_problem(
                 _unchecked(exc, getattr(exc, "next_step", "")),
                 config=config_name, severity="unchecked"))
@@ -494,7 +491,7 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
     from robovast.common.config_generation import (left_out_streams, query_on_demand_streams,
                                                    set_container_runner_factory)
     from robovast.common.config_validation import topic_is_recorded
-    from robovast.common.errors import ExecPathUnavailable
+    from robovast.common.errors import ExecPathUnavailable, ImageNotBuilt
 
     execution = parameters.get("execution", {}) or {}
     runner = ExecSlotContainerRunner(exec_call, workspace_id=workspace_id,
@@ -502,6 +499,9 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
     token = set_container_runner_factory(lambda _spec, _r=runner: _r)
     try:
         streams = query_on_demand_streams(execution, block, vast_dir)
+    except ImageNotBuilt as exc:
+        return [_problem(_unchecked(exc, exc.next_step), config=config, field=_RECORDING_FIELD,
+                         severity="unchecked")]
     except ExecPathUnavailable as exc:
         return [_problem(_unchecked(exc), config=config, field=_RECORDING_FIELD,
                          severity="unchecked")]
@@ -523,12 +523,21 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
                     if not topic_is_recorded(s["topic"], ros2.topics, ros2.exclude)
                     or s["type"] in ros2.exclude_types]
     problems = []
-    if left_out and records_every_ros2_topic(execution):
+    drawn = [s for s in left_out if s.get("given_as", "on_demand") == "on_demand"]
+    given = [s for s in left_out if s.get("given_as") in ("stored", "rebuilt")]
+    if drawn and records_every_ros2_topic(execution):
         problems.append(_problem(
             f"{world}: the run's ROS bag leaves out the simulator's on-demand streams "
-            f"{', '.join(_stream(s) for s in left_out)}. The simulator computes them only while "
+            f"{', '.join(_stream(s) for s in drawn)}. The simulator computes them only while "
             "subscribed, so recording them would make it render each one every frame. Name one "
             "in execution.recording.ros2.topics to record it.",
+            config=config, field=_RECORDING_FIELD, severity="advice"))
+    if given and records_every_ros2_topic(execution):
+        problems.append(_problem(
+            f"{world}: the run's ROS bag leaves out {', '.join(_stream(s) for s in given)}, "
+            "which the simulator's own recording gives: their tables are read from it, and a "
+            "run's whole bag is written from it on request (an export with bags mcap). Name "
+            "one in execution.recording.ros2.topics to record it live.",
             config=config, field=_RECORDING_FIELD, severity="advice"))
     problems += [_problem(
         f"{world}: this campaign records {_stream(s)}, which it names in "
@@ -536,7 +545,7 @@ def _recording_problems(exec_call, *, workspace_id: str, config_path: str, vast_
         "computes only while subscribed, so recording it makes the simulator render it every "
         "frame, whether or not the stack reads it.",
         config=config, field=_RECORDING_FIELD, severity="advice")
-        for s in streams if s not in left_out]
+        for s in streams if s not in left_out and s.get("given_as", "on_demand") == "on_demand"]
     return problems
 
 

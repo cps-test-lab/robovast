@@ -106,7 +106,8 @@ class RunDataContext:
 
         ``execute(sql, params)`` builds what the statement names and returns a cursor whose
         rows read by column name and by position. Parameters are ``?``; the campaign's record
-        is the schema ``campaign``; the engine is DuckDB.
+        is the schema ``campaign``, a search's trace the schema ``search``; the engine is
+        DuckDB.
 
         **The connection is confined to this handler's campaign**, so a query scoped to
         ``config_name``/``run_id`` alone answers about *this* run. Raises

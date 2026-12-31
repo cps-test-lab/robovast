@@ -36,8 +36,8 @@ search:
   - variations/wind.py:WindFieldVariation:
       wind_speed: $wind_speed
       turbulence: $turbulence
-  # Postprocessing writes per-run metrics.csv (raw trajectory.csv -> metrics);
-  # the extract step then reads those metrics into objectives (+ measures).
+  # A metrics row per run (raw trajectory.csv -> metrics), kept as search.metrics;
+  # the extract step scores those rows into objectives (+ measures).
   postprocessing:
   - search/metrics.py:QuadMetrics
   extract:
@@ -60,4 +60,5 @@ visualization:
           campaign: analysis/analysis_qd.ipynb
 results_processing:
   postprocessing:
+  - search/metrics.py:QuadMetrics  # each run's metrics.csv, the table the notebooks read
   - analysis/render.py:DescentVideo

@@ -328,3 +328,36 @@ def test_an_interrupted_import_is_failed_whatever_the_archived_outcome_says(tmp_
     st = reconstruct_status_from_disk(campaign)
     assert st.phase == Phase.FAILED
     assert "interrupted" in st.error and campaign.name in st.error
+
+
+# -- a search ends when its record says so, not when its runs so far are done ---
+
+def _search_store(campaign: Path, *, stop_kind) -> None:
+    """A search's ``campaign`` row, ended by *stop_kind* or (``None``) still running."""
+    import sqlite3
+    _store_with_runs(campaign, {"passed": 8})
+    with sqlite3.connect(campaign / "campaign.db") as conn:
+        conn.execute("CREATE TABLE campaign (id INTEGER PRIMARY KEY, mode TEXT, "
+                     "stop_kind TEXT, stop_reason TEXT)")
+        conn.execute("INSERT INTO campaign (mode, stop_kind) VALUES ('search', ?)",
+                     (stop_kind,))
+
+
+def test_a_search_whose_record_names_no_ending_is_crashed(tmp_path):
+    """Every run it launched has a verdict, and the next batch was never asked for.
+
+    Between two batches that is what a search looks like when its driver goes away: the
+    complete set of verdicts is evidence only that the last batch ended. Read as
+    ``finished``, the search is written up as over and no restart picks it up again.
+    """
+    campaign = tmp_path / "camp-2026-01-01-000007"
+    campaign.mkdir()
+    _search_store(campaign, stop_kind=None)
+    assert reconstruct_status_from_disk(campaign).phase == Phase.CRASHED
+
+
+def test_a_search_whose_record_names_its_ending_is_finished(tmp_path):
+    campaign = tmp_path / "camp-2026-01-01-000008"
+    campaign.mkdir()
+    _search_store(campaign, stop_kind="budget")
+    assert reconstruct_status_from_disk(campaign).phase == Phase.FINISHED

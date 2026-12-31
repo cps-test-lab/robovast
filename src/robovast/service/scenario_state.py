@@ -219,8 +219,8 @@ def _quote(text: str) -> str:
 
 def _build_reason(campaign_dir: str, table: str, run_key: str) -> Optional[str]:
     """Why the engine could not build *table* for the run, from the cache's own record."""
-    entry = read_manifest(campaign_dir).get("tables", {}).get(table, {}).get("runs", {}).get(
-        run_key) or {}
+    entry = read_manifest(campaign_dir, keys=[run_key]).get("tables", {}).get(table, {}).get(
+        "runs", {}).get(run_key) or {}
     return entry.get("reason")
 
 

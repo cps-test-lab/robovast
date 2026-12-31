@@ -40,8 +40,10 @@ import json
 import logging
 import os
 import shutil
+import time
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import pyarrow as pa
 import yaml
@@ -56,8 +58,9 @@ from robovast_decode.derived import DERIVED
 from robovast_decode.layout import DECODER_CONFIG, MAIN_CONTAINER, decoder_config
 from robovast_decode.compact import CompactReport, compact
 from robovast_decode.tables import (CACHE_DIR, TABLES_DIR, cache_root, campaign_table_path,
-                                    manifest_lock, read_manifest, record_campaign_table,
-                                    write_manifest, write_table)
+                                    clear_catalog, commit_segment, generation, manifest_lock,
+                                    read_manifest,
+                                    record_campaign_table, write_table)
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +245,140 @@ def build_tables(campaign_dir: str, tables: List[str], *,
     return engine.ensure(engine.tables_for(tables))
 
 
+#: How many times a batch asks the cluster for its tables before it fails: each attempt asks
+#: only for what is still missing.
+TABLE_BUILD_ATTEMPTS = 3
+
+#: Seconds a batch waits before its second attempt at the cluster build, doubled before each
+#: one after: long enough for what fails for a while and then passes -- an image being pulled,
+#: a node coming back -- to pass before the batch fails by name.
+TABLE_BUILD_PAUSE_S = 30.0
+
+
+def _pause(seconds: float, should_stop: Optional[Callable[[], bool]]) -> bool:
+    """Wait *seconds*, or until *should_stop* says so; whether it did."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if should_stop is not None and should_stop():
+            return True
+        time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+    return bool(should_stop is not None and should_stop())
+
+
+class TableBuildFailed(RuntimeError):
+    """The backend's table builder failed: what was asked of it is not built."""
+
+
+def build_batch_tables(campaign_dir: str, runs: Iterable[str],
+                       tables: Optional[List[str]], *, table_builder=None,
+                       should_stop: Optional[Callable[[], bool]] = None,
+                       output: Callable[[str], None] = logger.info) -> List[str]:
+    """Build *tables* for *runs* (``config/run`` keys) -- every table their records give,
+    for ``None`` -- before a search's steps read them; the runs whose tables it settled.
+
+    Only the runs some of the tables is not yet settled for are built, so a batch resumed
+    mid-way builds what is missing and no more. *table_builder* is the backend's
+    (:meth:`~robovast.execution.backends.ExecutionBackend.table_builder`), which builds them
+    where the runs ran and enters them as segments of their own; without one they are built
+    by worker processes, never in the calling thread. A builder that fails is asked again for
+    what is still missing, up to :data:`TABLE_BUILD_ATTEMPTS` times in all, after a pause that
+    grows from :data:`TABLE_BUILD_PAUSE_S` and that a stop ends, and then fails the batch,
+    raising :class:`TableBuildFailed` with its reason: building the batch here instead would
+    put the decoding back on the service that the builder exists to keep it off. One that
+    stops because *should_stop* says so builds nothing more, and nor do the worker processes,
+    which finish the runs they have and start no other.
+    """
+    from robovast_decode.build import unsettled  # noqa: PLC0415
+
+    def scopes(keys):
+        out = []
+        for key in keys:
+            config_name, _, run_id = key.rpartition("/")
+            out.append(Scope(campaign_dir, config_name, int(run_id)))
+        return out
+
+    runs = sorted(set(runs))
+    if not runs:
+        return []
+    names = None
+    if tables is not None:
+        # A view a step reads is the tables it reads.
+        names = Engine(scopes(runs)).tables_for(tables)
+    if names == []:
+        return []                   # the steps read no table
+    config = decoder_config(campaign_dir)
+    todo = unsettled(campaign_dir, runs, names, config)
+    if not todo:
+        output("The batch's tables are built already")
+        return []
+    if should_stop is not None and should_stop():
+        output("The batch's table build stopped before it started")
+        return []
+
+    def settled_now(built: bool = False) -> List[str]:
+        left = unsettled(campaign_dir, todo, names, config)
+        if built and left:
+            # A build that succeeded and settled not all its runs: say which, so it is not
+            # read as the steps' own cost when they build them as they read.
+            shown = ", ".join(left[:10]) + (f" (+{len(left) - 10} more)" if len(left) > 10 else "")
+            logger.warning("the batch's tables of %s were built and %d run(s) still lack some, "
+                           "or have no verdict that makes them final: %s",
+                           campaign_dir, len(left), shown)
+            output(f"  {len(left)} run(s) still lack some of the tables after the build, or have no "
+                   f"verdict that makes them final: {shown}")
+        return sorted(set(todo) - set(left))
+
+    what = "every table" if names is None else f"{len(names)} table(s)"
+    if table_builder is not None:
+        missing = todo
+        for attempt in range(1, TABLE_BUILD_ATTEMPTS + 1):
+            again = f" (attempt {attempt} of {TABLE_BUILD_ATTEMPTS})" if attempt > 1 else ""
+            output(f"Building {what} of {len(missing)} run(s) on the cluster{again}")
+            try:
+                table_builder(names, runs=missing)
+            except Exception as exc:  # pylint: disable=broad-except
+                if should_stop is not None and should_stop():
+                    output(f"The batch's table build stopped: {exc}")
+                    return settled_now()
+                logger.warning("the batch's tables of %s could not be built on the cluster "
+                               "(attempt %d of %d): %s", campaign_dir, attempt,
+                               TABLE_BUILD_ATTEMPTS, exc)
+                missing = unsettled(campaign_dir, todo, names, config)
+                if not missing:
+                    return todo
+                if attempt == TABLE_BUILD_ATTEMPTS:
+                    raise TableBuildFailed(
+                        f"the batch's tables could not be built on the cluster in "
+                        f"{TABLE_BUILD_ATTEMPTS} attempts, {len(missing)} run(s) still lacking "
+                        f"them: {exc}") from exc
+                wait = TABLE_BUILD_PAUSE_S * 2 ** (attempt - 1)
+                output(f"  the cluster build failed ({exc}); trying again in {wait:g} s")
+                if _pause(wait, should_stop):
+                    output("The batch's table build stopped")
+                    return settled_now()
+                # Of all the batch's runs, as they are now: a clear takes what an attempt built.
+                missing = unsettled(campaign_dir, todo, names, config)
+                if not missing:
+                    return todo
+                continue
+            return settled_now(built=True)
+    output(f"Building {what} of {len(todo)} run(s) in worker processes")
+    try:
+        built = Engine(scopes(todo), in_process=0, should_stop=should_stop,
+                       **query_limits()).build(names, compact=False)
+    except BrokenProcessPool as exc:
+        raise TableBuildFailed(f"a worker process building the batch's tables died: {exc}") from exc
+    if should_stop is not None and should_stop():
+        output("The batch's table build stopped")
+        return settled_now()
+    if built.problems:
+        shown = "; ".join(str(p) for p in built.problems[:3])
+        more = f" (+{len(built.problems) - 3} more)" if len(built.problems) > 3 else ""
+        output(f"  {len(built.problems)} table(s) could not be built for some runs: "
+               f"{shown}{more}")
+    return settled_now(built=True)
+
+
 def replay_tables(campaign_dir: str, *,
                   progress: Optional[Callable[[int, int], None]] = None) -> List[Problem]:
     """Build every table the campaign's records can give, for every run, from the records.
@@ -271,7 +408,8 @@ def compact_tables(campaign_dir: str, *,
 
 
 def clear_tables(campaign_dir: str) -> int:
-    """Remove the campaign's built tables and its exports; the bytes freed.
+    """Remove the campaign's built tables, its exports, and the parts a table build left;
+    the bytes freed.
 
     Every table is built again on use, and an export is built again on request: both are
     derived from the records, and both live under ``.cache/``.
@@ -279,12 +417,15 @@ def clear_tables(campaign_dir: str) -> int:
     root = cache_root(campaign_dir)
     if not os.path.isdir(root):
         return 0
+    from robovast.results_processing.table_parts import (  # noqa: PLC0415
+        PARTS_CACHE_DIR, TABLE_PARTS_DIR)
     with manifest_lock(campaign_dir):
         freed = table_cache_bytes(campaign_dir)
-        shutil.rmtree(os.path.join(root, TABLES_DIR), ignore_errors=True)
+        clear_catalog(campaign_dir)
         shutil.rmtree(exports_root(campaign_dir), ignore_errors=True)
-        write_manifest(campaign_dir, {"version": read_manifest(campaign_dir)["version"],
-                                      "tables": {}})
+        # What a build that died left: the parts it planned and what they delivered.
+        shutil.rmtree(os.path.join(root, PARTS_CACHE_DIR), ignore_errors=True)
+        shutil.rmtree(os.path.join(campaign_dir, TABLE_PARTS_DIR), ignore_errors=True)
     return freed
 
 
@@ -296,13 +437,15 @@ def table_cache_bytes(campaign_dir: str) -> int:
 
 
 def _write_campaign_table(campaign_dir: str, table: str, rows: pa.Table, sources: dict) -> None:
-    rel = campaign_table_path(table)
-    write_table(campaign_dir, rel, rows)
+    # Under the catalog lock, which a clear takes too: the file has one name per table.
     with manifest_lock(campaign_dir):
-        manifest = read_manifest(campaign_dir)
-        record_campaign_table(manifest, table, files=[rel], rows=rows.num_rows,
+        since = generation(campaign_dir)
+        rel = campaign_table_path(table)
+        write_table(campaign_dir, rel, rows)
+        segment = {"schemas": {}, "tables": {}}
+        record_campaign_table(segment, table, files=[rel], rows=rows.num_rows,
                               schema=rows.schema, sources=sources)
-        write_manifest(campaign_dir, manifest)
+        commit_segment(campaign_dir, segment, since)
 
 
 def write_run_health(campaign_dir: str, vast_path: str) -> int:

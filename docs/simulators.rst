@@ -187,15 +187,24 @@ Hooks, all optional except as noted:
    of its own, whose ground truth is the ``*_gt`` frame its world publishes on ``/tf``. roqsim
    answers ``{table: sim_poses, entity_kind: robot}``: the robots' bodies in its recording.
 ``on_demand_streams(cfg, execution)`` / ``on_demand_from_reply(cfg, execution, reply)``
-   The ROS topics the simulator computes only while something subscribes, at a cost -- a
-   rendered camera image, a depth image, their compressed forms -- which a recording of every
-   topic :ref:`leaves out <recording-config>`: a list of ``{topic, type}`` with each topic
-   fully qualified, or a ``ContainerQuery`` answered at composition once per distinct ``sim``
-   block in the campaign's image, whose JSON reply ``on_demand_from_reply`` turns into that
-   list (by default it reads ``{"on_demand": [...]}``). A reply that cannot say fails
-   composition. ``None`` (the default) means the backend cannot say, and nothing is left out.
-   roqsim asks ``roqsim check --json`` with the configuration's overrides and leaves out every
-   ``lazy`` output whose ``cost`` is ``render``; its ray casts, a lidar scan among them, stay.
+   The ROS topics a recording of every topic :ref:`leaves out <recording-config>`, each with how
+   the simulator gives it (``given_as``): computed only while something subscribes, at a cost
+   (``on_demand``: a rendered camera image, a depth image, their compressed forms), or kept by
+   the simulator's own recording as published (``stored``) or to be drawn again (``rebuilt``).
+   A list of ``{topic, type, given_as}`` with each topic fully qualified, or a
+   ``ContainerQuery`` answered at composition once per distinct ``sim`` block in the campaign's
+   image, whose JSON reply ``on_demand_from_reply`` turns into that list (by default it reads
+   ``{"on_demand": [...]}``). A reply that cannot say fails composition. ``None`` (the default)
+   means the backend cannot say, and nothing is left out. roqsim asks ``roqsim check --json``
+   with the configuration's overrides: every ``lazy`` output whose ``cost`` is ``render`` is
+   ``on_demand``, and every other its recording keeps is its ``record``; ``/tf``,
+   ``/tf_static`` and ``/clock`` stay, and a report without ``record`` is refused.
+``rebuild_bag(cfg, execution, *, state, out, topics, start, stop)``
+   The command that writes, from a run's own recording, a ROS 2 bag of *topics* between
+   *start* and *stop*, as a ``ContainerQuery`` in the run's simulator image; what an export of
+   :ref:`whole bags <results-export>` runs for each run. ``None`` (the default) is a simulator
+   that cannot. roqsim's is ``roqsim rebuild --format rosbag``, whose JSON record says what its
+   cameras were drawn on against what the run drew on.
 ``default_panels(cfg, execution)``
    Run-view panels this backend contributes, as ``{<type>: <props>}`` entries — the panel
    that replays a recorded scene state, for a backend that records one; ``[]`` otherwise.
@@ -568,9 +577,17 @@ not as a debug line, which is indistinguishable from a check that passed.
 so an experiment shipping its own world package has worlds that exist in its built image and
 nowhere else -- described against a fixed base image, the ref does not resolve, the simulator
 answers nothing, and the check silently passed for exactly those campaigns. The query therefore
-takes the image from the container the simulator runs in, with the same precedence the run uses.
-An unresolved ``build:<tag>`` is reported as "build the experiment image first" rather than
-handed to a runner as an image name.
+takes the image from the container the simulator runs in, with the same precedence the run uses:
+for a container that adds packages, the image the campaign builds. A campaign asks it there once
+the image is built, and does not start if the answer is a failure. A preview through the
+service builds the image first when it is not built yet -- the build the campaign then reuses
+-- and fails, naming the build, if it does not build. A validation whose other checks pass
+starts that build, or joins it, without waiting, and reports the check as unchecked, naming
+the build, or why it cannot start (no registry, the storage reserve). ``vast configuration
+generate`` and the other local commands have no such image and refuse the campaign, naming a
+preview through the service; no other image is asked in its place. A replay asks the
+simulator in the image its source recorded for the query, which may be the base image the
+build starts from.
 
 The same description is what a *caller* can ask for directly, before writing an override at all:
 :meth:`~robovast.service.interface.RobovastInterface.describe_world`, surfaced as ``vast

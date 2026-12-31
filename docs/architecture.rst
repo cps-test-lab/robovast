@@ -224,9 +224,9 @@ What a cancelled postprocess leaves is bounded by the check points rather than b
 step is never interrupted by the pipeline, only not started, so a step that declares no
 ``should_stop`` runs to its end before the stop is seen. The campaign-end table build is not
 interrupted either — the check after it is what ends the pass — and nothing it wrote needs
-undoing: each table file is written to a temporary name and renamed into place, and
-``.cache/MANIFEST.json`` is replaced whole under a lock, so a table is either cataloged for a
-run or not built for it, and the next query that names it builds what is missing.
+undoing: each table file is written to a temporary name and renamed into place, and the
+catalog segment that names it is renamed into place after it, so a table is either cataloged
+for a run or not built for it, and the next query that names it builds what is missing.
 
 What no cancelled pass leaves is a campaign that *claims* derived data it does not have. The
 provenance record (``_transient/postprocessing.yaml``) is written last, after the table build
@@ -310,14 +310,33 @@ Four rules make those answers trustworthy:
   for an experiment whose world ships in its own built image.
   :func:`~robovast.common.simulators.simulator_image` is the one place that decides, because
   :func:`~robovast.common.simulators.apply_backend` applies the same precedence to the *run* and
-  a second copy would be free to disagree with it.
+  a second copy would be free to disagree with it. For a simulator container that adds packages
+  it answers the symbolic ``build:<container>``, and composition runs the query in the image the
+  service registered for that container over the span
+  (:func:`~robovast.common.config_generation.set_built_images`, installed by
+  ``ServiceBase._built_images_context``): the image a campaign pinned; for a preview, the one
+  the service's store holds, built and waited for when it is not
+  (``ServiceBase._build_for_composition``, through the same ``_start_build_images`` hook
+  ``start_campaign`` uses, so the campaign finds the image built) once the checks that need no
+  image pass (``config_validation.check_before_composing``); for a validation, the
+  stored one, or the build it starts or joins without waiting once the checks that need no
+  image pass (``ServiceBase._start_composition_builds``, called through
+  ``validate_project_file``'s ``before_composing``), which a query then refuses naming -- or
+  why the build cannot start, which the query refuses with; for an exec
+  or a description, the stored one or nothing. One that is not registered raises
+  :class:`~robovast.common.errors.ImageNotBuilt` and is never answered from another image --
+  in a process no service arranged, naming a preview through a service. A replay registers
+  the image its source asked the simulator in, by the auxiliary containers the source
+  recorded (``ServiceBase._replayed_built_images``). The composition cache is keyed on the
+  registered refs, so a rebuilt image is asked again.
 * **In the environment the run has.** Loading a world loads its plugins, and a ROS simulator's
   bridge is installed in the overlay a run's entrypoint sources. A runner enters a query's
   container without that entrypoint, so the query's command sets the environment up itself
   (:func:`~robovast.common.execution.run_env_prefix`, the same setup the entrypoint runs); asked
   without it, the world the query loads is not the one the run will.
 * **An unanswerable question says so.** ``WorldQueryUnavailable`` names which reason it is -- no
-  backend, an unbuilt ``build:<tag>``, no container runner here, a command that failed. A
+  backend, no container runner here, a command that failed -- and ``ImageNotBuilt`` names the
+  image the campaign has still to build, with the call that builds it. A
   pre-check that logged this at debug and carried on would be indistinguishable from a check
   that passed, and a misspelled plugin key would first surface in the container.
 * **Half an answer beats none.** A simulator that exits non-zero having still *printed* a payload
@@ -534,11 +553,18 @@ of that output.
 job's container or pod. To inspect a live stack, the caller starts that stack in its own exec
 container.
 
-**One container, so there is no state to manage.** At most one exists at a time, under a
-fixed name (``robovast-exec``). That removes
-session ids, a listing operation, and the leak class: a stray container is found and reaped
-by name at service start. Its cost is reported instead of hidden — ``ResourceUsage`` carries
-``exec_container``, so a cluster with no room can be attributed to the caller's own container.
+**One container per source, so there is no session to manage.** A held container belongs to
+the source the exec names -- a workspace, a campaign or an image family -- and is addressed by
+naming that source again, so no other caller's exec or stop reaches it. The source is the key,
+not the credential: every caller presents the same shared token, a principal's name is
+self-declared and may be absent, while a source is named on every call and is what access
+already turns on. A one-shot runs in a container of its own and touches no held one. Held
+and one-shot containers together are capped (``ROBOVAST_EXEC_CONTAINERS_MAX``, read by
+``user_pool_max`` in ``robovast.service.container_exec``), and a call beyond it is refused with
+``ExecContainersFull`` rather than taking anyone's container. Every exec container carries one
+label, so strays are found and reaped by it at service start. Their cost is reported instead
+of hidden — ``ResourceUsage`` carries ``exec_containers``, so a cluster with no room can be
+attributed to held containers.
 
 Two clocks bound it, and keeping them apart is load-bearing: an **idle** reap that runs
 only while nothing the tool started is alive (otherwise a running scenario would be killed
@@ -672,11 +698,13 @@ over HTTP:
      - what a scenario Job extracts into ``/config``: the campaign's ``_config/`` and
        ``_transient/`` flattened, with only the named ``job`` tags' own documents among the
        per-job ones, plus each cell's own declared files on top
+   * - ``POST /data/campaigns/{id}/outputs``
+     - which of a pod's files the campaign already holds: each copy's size and SHA-256
    * - ``PUT /data/campaigns/{id}/outputs``
-     - a pod's whole ``/out``, delivered once, extracted into the campaign
+     - what the campaign does not hold of a pod's ``/out``, extracted into the campaign
    * - ``GET /data/campaigns/{id}/archive``
      - the whole campaign's records, never its ``.cache/`` table cache
-   * - ``GET``/``PUT /data/staged/{slot}``
+   * - ``GET``/``POST``/``PUT /data/staged/{slot}``
      - the scratch trees a build, exec or auxiliary pod is handed and hands back
    * - ``GET /data/campaigns/{id}/live``
      - a run's tables as it records, as server-sent events -- the one route here that is
@@ -688,7 +716,7 @@ plane for the same reason the deliveries are: this is the process the appends re
 is reading (:mod:`robovast_decode.live`), each on a daemon thread over an inotify watch of
 the campaign directory, so a pod's delivery extracted by this very process wakes the watcher
 like any other write, and no second process has to be told. The watcher writes what it
-decodes as parquet parts the manifest names, so a query during the run reads the same rows
+decodes as parquet parts the run's live entries name, so a query during the run reads the same rows
 the stream carries. A reader is a bounded queue: one that falls behind is dropped with the
 reason rather than buffered, and a watcher nobody reads is kept warm for the next reader
 until its campaign is over, then stopped. ``runs.live`` -- no ``test.xml`` in the run's
@@ -796,13 +824,14 @@ The campaign directory is the database
 A campaign's **records** are its source of truth: each run's bags under ``<run>/rosbag2/``,
 ``test.xml``, ``behaviors.jsonl`` and the per-run CSV/JSONL files a scenario or a step
 writes; each job's ``logs/rosout_bag/`` (``/rosout`` and ``/clock``), ``system*.log`` and the
-monitor's ``resource_usage_<container>.csv`` / ``system_usage_<container>.csv``; and
-``campaign.db``, the store the controller writes as the campaign runs. There is no second
-database beside them. SQL is answered over the directory itself:
+monitor's ``resource_usage_<container>.csv`` / ``system_usage_<container>.csv``;
+``campaign.db``, the store the controller writes as the campaign runs; and a search's trace
+under ``_search/``, what each batch's steps handed over and its extractor scored. There is no
+second database beside them. SQL is answered over the directory itself:
 
-* **Tables are parquet files in** ``<campaign>/.cache/``, cataloged by
-  ``.cache/MANIFEST.json`` — per table and run, the files, their schema, and the reason when
-  a run has none. The decoder distribution ``robovast-decode`` builds them from the records:
+* **Tables are parquet files in** ``<campaign>/.cache/``, with a catalog beside them — per
+  table and run, the files, their schema, and the reason when a run has none. The decoder
+  distribution ``robovast-decode`` builds them from the records:
   pure Python over ``mcap``, ``rosbags`` and ``pyarrow``, a custom message type decoded from
   the definition embedded in the bag, so no ROS install, no image and no Docker. A topic it
   cannot decode is a row in the ``_recording`` table naming the topic, its type and why.
@@ -811,18 +840,48 @@ database beside them. SQL is answered over the directory itself:
   restricts them to by ``config_name``/``run_id`` equality or ``IN``), a notebook's
   ``table()``, or the campaign-end pass of postprocessing. A finished run's entry is final;
   a run still going is looked at again, which is why SQL works while a campaign runs. A run
-  followed as it records (:mod:`robovast_decode.live`) has its tables written in parts the
-  manifest names with a ``live`` stamp, read as they land and merged into one file when the
-  run is done.
+  followed as it records (:mod:`robovast_decode.live`) has its tables written in parts an
+  entry of that run's own names with a ``live`` stamp, read as they land and merged into one
+  file when the run is done.
+* **A search's batch has its tables built before its steps read them**
+  (``CampaignController._build_batch_tables``): the tables its ``search.postprocessing`` steps
+  say they read, for the batch's runs that lack them, by the backend's ``table_builder`` --
+  Jobs on a cluster, each part entered as a segment of its own and nothing compacted -- or by
+  worker processes, never in the controller's thread, where every campaign's controller shares
+  one interpreter. A stop during the build stops the batch, as one during its steps does.
+* **The catalog is segments, each written once** (:mod:`robovast_decode.tables`). A build
+  adds a segment with the entries it recorded — one per run it built, in this process or a
+  bulk build's workers — and never changes one that exists; for a table and a run the
+  newest segment wins. Each run is marked with the segments that hold it, so reading or
+  building one run reads that run's segments and the few holding campaign-wide entries,
+  whatever the campaign holds, and adding one takes that run's lock, not the campaign's
+  (:ref:`catalog-protocol`). Schemas are stored once by content. A process keeps the last
+  ``HELD_SEGMENTS`` segments it parsed; a whole-campaign read of a catalog holding more
+  parses the rest from disk each time, a cost in the segments, not in the rows.
 * **A finished campaign's table is compacted into one file** (:mod:`robovast_decode.compact`): the
   final run files merged, rows unchanged and in run order, and each compacted run's entry kept,
   naming no file of its own. A compacted run written again has its own file, and a view reads
   that run from there and every other from the compacted file; the next compaction folds it back in.
-  A bulk build gives each worker process its own run's entries and merges what they entered,
-  so the manifest is written a few times a build rather than several times a run.
+  Compaction writes every table's file first, then commits the files in one campaign-wide
+  segment and each run it folded in one segment of the run's own, for all its tables; a run
+  it carries over from an earlier compaction gets none. It then drops the segments nothing is
+  read from any more, so a compacted campaign holds about one segment per run, and reading or
+  building one run costs that run's entries after compaction too. Until it commits, the
+  campaign holds both the run files and the compacted ones.
 * **Queries run in-process on DuckDB** (:mod:`robovast_data.engine`), over views defined
-  per query from the manifest, never from a directory listing — so a table being rewritten
-  is seen whole or not at all.
+  per query from the catalog, never from a directory listing of tables — so a table being
+  rewritten is seen whole or not at all.
+
+**The simulator's topics are tables of the bag whether or not the bag holds them.** A roqsim
+run's live bag leaves out what roqsim's recording gives (:ref:`recording-config`), and the
+decoder reads those topics from ``roqsim_bag/`` (role ``roqsim_bag/ros2``,
+:mod:`robovast_decode.recording_topics`): the recording's own metadata lists them, and
+``roqsim_ros_messages`` -- the converter the run's bridge published with, installed in the
+controller image at the commit the simulator image pins -- gives their messages, which go to the
+same handlers a bag's do. A topic the bag holds is read from the bag. A run's whole bag is a
+merge of the two (:mod:`robovast_decode.merge`), written per run for an export by
+``ServiceBase._bag_writer``; on a cluster that is ``cluster_execution.bag_jobs``, on the same
+part and shrinking machinery as a campaign's table build.
 
 The ``rosbags_*`` entries of ``results_processing.postprocessing`` configure the decoder
 (frames, topics, what is required) and run nothing: they are written into
@@ -833,10 +892,152 @@ decoder reads its configuration from there.
 again, and every surface that clears it relies on exactly that: ``vast campaign tables
 clear``, the MCP ``clear_campaign_tables``, ``DELETE /campaigns/{id}/tables``, the admin
 page's table-cache entry, and ``force`` on a postprocessing re-run. A share archive carries
-the records and never ``.cache/``. A download carries the top-level cache's manifest and
-table files (``campaign_archive.download_skip``), so it opens without building anything;
+the records and never ``.cache/``. A download carries the top-level cache's catalog and
+table files (``campaign_archive.download_skip``), but not a live run's entries, so it opens
+without building anything;
 wherever it lands, an entry another decoder version wrote is not current there and is built
 again from the records, and ``--raw`` leaves the cache out altogether.
+
+.. _catalog-protocol:
+
+Who changes the catalog, and under which lock
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Four locks order every change of a campaign's catalog (:mod:`robovast_decode.tables`), always
+taken in this order and each re-entrant within a thread:
+
+* the **catalog lock** (``manifest_lock``): a change of the campaign as a whole;
+* a **run's lock** (``run_lock``), several in run-key order: one run's entries and files;
+* the **clear guard**, shared by every commit and taken whole by a clear, and the
+  **generation** a clear writes anew once it has removed everything: a writer reads the
+  generation, holding the guard, before it writes its files and commits only while it is the
+  same, else removes its files and reports
+  its runs not built (``CatalogCleared``);
+* a **live run's lock**: the entries a session following the run keeps in a file of their own.
+
+Each commit also writes the run's **head**, the name of the newest segment it committed for
+the run (``tables.head``), in place under the run's lock, the catalog lock for campaign-wide
+entries, under ``.cache/heads/`` with the catalog, so what carries the catalog carries the
+heads. Read by name under that lock it is current where a directory listing of a shared
+volume may still lag a rename by another host.
+
+Three rules follow, and every actor holds them. A run's entries are committed to a segment,
+and a file one of them names is moved into place or deleted, only under that run's lock, so a
+build, which holds it from reading the run's catalog to committing, never finds a file it read
+removed by another commit. Two actors are the exceptions the table names: a live session
+changes only its run's own live entries and parts, under the live lock, and a clear removes
+everything, after which a build's commit is refused. A segment is dropped and the files only it names are deleted under the same locks, so no
+committer finds the files of a dropped segment and commits over them. And no decision to drop
+or delete rests on a listing alone: a listing behind a run's head delays a read, a build or a
+sweep, and never loses a file or a segment.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 14 14 14 14 14 16
+
+   * - Actor
+     - Writes its files
+     - Moves them into place
+     - Marks its runs
+     - Commits
+     - Deletes
+     - Checks, holding the lock
+   * - A build's commit (``build.build``, a query's worker processes)
+     - run lock
+     - run lock (each file a new name)
+     - run lock, clear guard
+     - run lock, clear guard
+     - the files it superseded: run lock, after the commit
+     - generation read under the run lock before it read the catalog; its segment is
+       named above the run's head; of what the entries it read named, it deletes none the
+       run's live entries name, read under the live lock
+   * - A commit over a compaction
+     - none: a compaction commits a run's entries only under the run's lock, so it never
+       lands between a build's segment and its marks, and no build commits again above it
+     - --
+     - --
+     - --
+     - --
+     - --
+   * - A compaction (``compact.compact``)
+     - none (new names; a run file gone meanwhile leaves its table)
+     - none
+     - catalog lock, then each run's lock in turn
+     - files: catalog lock; each folded run: its lock, one segment for all tables
+     - a folded run's files: catalog and run lock; the earlier compacted file: catalog lock,
+       once every run it held was locked
+     - generation; the campaign-wide head the one it planned from, else the table is left;
+       per run, that its head is the one it planned from and its entry the planned one, else
+       the run is left
+   * - A merge (``compact.merge``)
+     - none (from the parts' directories)
+     - catalog and run lock
+     - catalog lock, then each run's lock in turn
+     - as a compaction
+     - as a compaction
+     - generation; the campaign-wide head the one it planned from, else it refuses; per
+       run, that its head is the one it planned from and its entry the planned one, else
+       its part is left
+   * - The adoption of a part (``compact.adopt``)
+     - none (built elsewhere)
+     - run lock, clear guard
+     - run lock, clear guard
+     - run lock, clear guard, one segment per run
+     - none
+     - generation the part was planned in
+   * - The live part writer (``live.PartWriter``)
+     - none (its run's parts, which only it writes)
+     - none
+     - run lock, clear guard (``finalise``)
+     - parts: live lock, clear guard; ``finalise``: run lock, clear guard
+     - parts its live entry named before, as it writes: none, they are its own and no
+       segment names them; all its parts, after ``finalise`` commits: run lock
+     - generation read when it began; it deletes only the parts its own live entry
+       named, read by name
+   * - The live watcher (``live.Watcher``), its derived tables
+     - none (new names)
+     - none
+     - run lock, clear guard (final)
+     - as the run goes: its live entries, live lock, clear guard; final: run lock, clear
+       guard, then its live entries, live lock
+     - what its live entries named before: none as the run goes, they are its own; final:
+       run lock, after the commit
+     - generation read before it derived; it deletes only what its live entries named,
+       read by name
+   * - A campaign-wide table (``run_health``, an imported export)
+     - catalog lock
+     - catalog lock
+     - catalog lock, clear guard
+     - catalog lock, clear guard
+     - none
+     - generation
+   * - The sweep of superseded and abandoned segments (``tables.drop_superseded``)
+     - --
+     - --
+     - --
+     - --
+     - a segment, its marks first, and the files only it names: catalog lock and the
+       locks of its runs, together
+     - per run, that the newest mark listed is its head, else the run waits for the next
+       sweep, as does one whose lock another holds; superseded: a newer segment, read, wins
+       for each entry; abandoned: a mark looked up by name is missing and the segment is
+       newer than the run's head, or no reader of its runs takes an entry from it
+   * - A clear (``tables.clear_catalog``)
+     - --
+     - --
+     - --
+     - a new generation, once everything is removed: catalog lock, clear guard whole
+     - every table and segment, marks first, and the heads: catalog lock, clear guard whole
+     - none: it removes everything, as asked
+
+A run's lock is held by a running build for as long as it decodes, so a compaction or a
+merge waits for the builds of the runs it holds; the sweep waits for the catalog lock only,
+never for a run's, and a reader takes no lock at all. A reader lists a run's marks, then reads the segments they name, and lists again
+when one is gone: a segment is dropped only after its marks. A mark whose segment is still gone
+on the next listing names nothing and is passed over. A download walks the catalog in the
+reverse of a commit's order -- heads, marks, segments, schemas, then the tables -- so a copy
+taken while builds commit carries every carried mark's segment, unless a drop took it meanwhile
+and the mark is passed over.
 
 .. _data-contract:
 
@@ -848,8 +1049,8 @@ change. The public part — the **data contract**, numbered by ``robovast_decode
 and reported by ``describe`` — is the table names, the column names and types, the views and
 ``runs``, reached through ``robovast-data``, SQL, the HTTP routes and the MCP tools, and the
 export's layout (``export.json``, the records, ``tables/<name>.parquet``). The private part is
-``.cache/`` — its layout, ``MANIFEST.json``, the parts a live run writes, how a frame is found
-— and the recordings' own formats: a change there bumps the decoder's version and the cache
+``.cache/`` — its layout, the catalog's segments, the parts a live run writes, how a frame is
+found — and the recordings' own formats: a change there bumps the decoder's version and the cache
 rebuilds, and nothing outside notices. No documentation, example, notebook or route names a
 ``.cache`` path.
 
@@ -894,6 +1095,11 @@ so it is lifted onto the ``campaign`` row. Applied to what a campaign writes:
      - Table — ``campaign.job``; "did the slow runs share a host?" is a join
    * - per-run CSV/JSONL files
      - Table — one per file stem, built for a run when a query names it
+   * - a search's trace, ``_search/<batch>/<table>.parquet``
+     - Table — ``search.<table>``, one view over every batch's file, each row naming its run,
+       its batch and the step that handed it over (:mod:`robovast.search.trace`); written
+       when a batch's steps have run, never into a run's directory, and carried as a record
+       by a download (raw or not), a share and an export
    * - ``_execution/execution.yaml``
      - Table — provenance columns on ``campaign.campaign`` (+ ``execution_json``)
    * - ``_transient/postprocessing.yaml``
@@ -996,14 +1202,16 @@ Analysis notebooks read the same tables through the ``robovast-data`` distributi
 notebook is the table the service reads, and the reverse.
 
 **Not migrated, because it is derived.** The table cache carries a version
-(``MANIFEST_VERSION`` in :mod:`robovast_decode.tables`) and no migration ladder — the
+(``CATALOG_VERSION`` in :mod:`robovast_decode.tables`) and no migration ladder — the
 deliberate difference from ``campaign.db``, whose
 :data:`~robovast.common.store.SCHEMA_VERSION` does carry one. The store is *authored*: written
 as the campaign runs, and the only record of what happened, so an old one must be upgraded in
-place. The tables are *derived* from records the campaign keeps, so a manifest of another
+place. The tables are *derived* from records the campaign keeps, so a segment of another
 version is refused with the instruction to clear the cache, and clearing it is the whole
 upgrade: every table is built again, by the installed decoder, the next time it is named. A
-migration here would be code maintained to reproduce what a build already does.
+cache laid out as one ``MANIFEST.json`` is removed by the first reader that finds it, with a
+warning naming the campaign, and rebuilt the same way. A migration here would be code
+maintained to reproduce what a build already does.
 
 **Views carry the joins, so a caller cannot omit one.** ``run_view`` (one row per run:
 config, status, duration, params, search round, host record, plus one run-less row per unit
