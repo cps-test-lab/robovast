@@ -14,9 +14,9 @@ a search minimising the margin then chases.
 nav2 accepting the goal, its last the tree finishing or the trial ending it, and both are on
 the log's own clock, where the pose track's clock is the recording's and may not be. A run
 without a transition has no measured navigation and no duration; the
-extractor drops that margin for the run and refuses a cell where every run lacks it, as it
-does for a missing clearance, rather than defaulting the duration to the timeout and scoring
-the margin at exactly the level a boundary search traces.
+extractor drops that margin for the run. A cell where every run lacks it is no sample where
+none passed, and refused as a recording fault where one did, rather than defaulting the
+duration to the timeout and scoring the margin at exactly the level a boundary search traces.
 """
 
 import csv
@@ -24,6 +24,7 @@ import csv
 import pandas as pd
 import pytest
 
+from robovast.search.extractor import NoSampleError
 from tests.examples.nav_search_fixtures import (derive, example_module, rows_of,
                                                 write_metrics_row, write_scenario_config,
                                                 write_verdict)
@@ -109,13 +110,13 @@ def test_a_run_without_a_transition_has_no_duration_and_is_otherwise_measured(tm
 
 # -- the extractor's half ------------------------------------------------------------------
 
-def _cell(tmp_path, durations):
+def _cell(tmp_path, durations, passed=True):
     config_dir = tmp_path / "cell"
     for index, duration in enumerate(durations):
         run_dir = config_dir / str(index)
         run_dir.mkdir(parents=True)
         write_metrics_row(run_dir, clearance=0.9, duration=duration, to_goal=0.1, collided=False)
-        write_verdict(run_dir, passed=True)
+        write_verdict(run_dir, passed=passed)
     return config_dir
 
 
@@ -135,11 +136,19 @@ def test_a_run_without_a_duration_is_scored_on_its_other_margins(tmp_path):
     assert partial.measures["time_to_goal"] == 20.0
 
 
-def test_a_cell_whose_every_run_lacks_a_duration_is_refused_by_name(tmp_path):
+def test_a_cell_that_passed_without_a_recorded_navigation_is_refused_by_name(tmp_path):
     extractor = example_module("nav_extract").NavExtract(timeout=120.0)
 
     with pytest.raises(ValueError, match="navigation duration"):
         _extract(extractor, _cell(tmp_path, ["", ""]))
+
+
+def test_a_cell_whose_stack_never_came_up_is_no_sample(tmp_path):
+    """The one refusal a search carries on from: another parameter set may well come up."""
+    extractor = example_module("nav_extract").NavExtract(timeout=120.0)
+
+    with pytest.raises(NoSampleError, match="began to navigate"):
+        _extract(extractor, _cell(tmp_path, ["", ""], passed=False))
 
 
 def test_a_run_that_navigated_inside_the_timeout_is_not_a_timeout(tmp_path):

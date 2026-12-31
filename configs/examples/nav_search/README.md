@@ -83,7 +83,8 @@ strategy then hits the ceiling in a few draws, and the comparison between them s
 
 So the objective here is a **robustness margin**: the worst of one signed margin per failure
 mode (clearance, time, arrival), aggregated worst-case across repetitions rather than
-averaged. Continuous, signed, negative means failed, and it grades what a verdict cannot.
+averaged. Continuous, signed, negative means failed or closer than `contact_threshold`, and it
+grades what a verdict cannot.
 
 **Each margin is divided by a SCALE, never by its own threshold.** This is the whole design,
 and getting it wrong is not a detail — the same margins divided by thresholds score

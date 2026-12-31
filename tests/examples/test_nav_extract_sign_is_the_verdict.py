@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A negative robustness margin is a failed run, and a failed run has a negative margin.
+"""A failed run has a negative robustness margin; a passed run has one only where it came
+closer than the contact threshold.
 
 Nav2 declares arrival against its own pose estimate and its own tolerance; the arrival
 margin reads the ground-truth distance at the last recorded sample, which carries the
@@ -77,8 +78,19 @@ def test_a_collision_is_scored_from_its_clearance_not_its_arrival(tmp_path):
     (False, 0.2, 30.0, False), (False, 0.59, 30.0, False), (False, 2.0, 30.0, False),
     (False, 0.4, 125.0, False), (False, 0.1, 20.0, True), (False, 4.0, 20.0, True),
 ])
-def test_the_sign_is_the_verdict(tmp_path, passed, to_goal, duration, collided):
+def test_with_room_to_spare_the_sign_is_the_verdict(tmp_path, passed, to_goal, duration, collided):
     robustness, _ = _score(tmp_path, "run", clearance=-0.03 if collided else 0.3,
                            duration=duration, to_goal=to_goal, collided=collided,
                            passed=passed)
     assert (robustness < 0) == (not passed)
+
+
+def test_a_passed_run_closer_than_the_contact_threshold_is_negative_and_no_failure_mode(tmp_path):
+    """It arrived, and counts as unsafe: the clearance is measured, not bounded by the verdict,
+    so near misses stay ordered."""
+    near, mode = _score(tmp_path, "near", clearance=0.02, duration=30.0, to_goal=0.1,
+                        collided=False, passed=True)
+    nearer, _ = _score(tmp_path, "nearer", clearance=0.01, duration=30.0, to_goal=0.1,
+                       collided=False, passed=True)
+    assert nearer < near < 0
+    assert mode == "none"

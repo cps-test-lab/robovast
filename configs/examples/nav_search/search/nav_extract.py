@@ -29,8 +29,9 @@ barrier. So the objective is the STL-style minimum over one margin per failure m
                       (timeout - t_trial)        / timeout,
                       (arrival_radius - d_goal)  / path_scale )
 
-Continuous, signed, negative means failed, and it degrades gracefully: a run that merely
-*nearly* collided scores just above zero rather than jumping to "passed".
+Continuous, signed, negative means failed or closer than ``contact``, and it degrades
+gracefully: a run that merely *nearly* came too close scores just above zero rather than
+jumping to "passed".
 
 **There is no floor, and that is what keeps the values distinct.** A margin below -1 means
 what it says -- missed by more than the whole scale -- and stays ordered against its
@@ -71,9 +72,11 @@ whenever the robot did not arrive". Scaled by the range it can actually occupy (
 full-penetration contact reaches about -1.0 and the two failure modes are comparable, which
 is what lets an adversarial search prefer the dangerous one.
 
-**The sign is the verdict.** A recorded contact bounds the clearance at zero, and the trial's
-verdict bounds the arrival distance at the arrival radius -- a passed run's at most, a failed
-run's beyond -- so a negative margin is a failed run and a failed run has a negative margin.
+**A failed run is negative, a passed one only where it came too close.** A recorded contact
+bounds the clearance at zero, and the trial's verdict bounds the arrival distance at the
+arrival radius -- a passed run's at most, a failed run's beyond. So a failed run always has a
+negative margin, and a passed run has one exactly where its clearance fell below
+``contact_threshold``: a crossing that arrived and counts as unsafe.
 Both correct the input and leave the arithmetic continuous; neither puts a verdict into the
 score.
 
@@ -254,7 +257,7 @@ class NavExtract(Extractor):
             # most the radius, and a failed run's that did not collide -- it did not arrive,
             # whether it gave up or ran out the clock -- is beyond it. Beyond by the pose
             # track's own resolution, so a failed run's margin is strictly negative and a
-            # passed run's never is: the sign of the objective is the verdict.
+            # passed run's arrival margin never is.
             if to_goal is not None:
                 if passed:
                     to_goal = min(to_goal, goal_tol)
@@ -326,18 +329,27 @@ class NavExtract(Extractor):
                 f"in *search.postprocessing*, not only in results_processing -- the search "
                 f"loop scores each batch before the campaign-level block ever runs.")
 
+        if not durations and not any(read_test_result(r)['success'] for r in runs):
+            # No run of this cell began to navigate, and none passed: the stack did not come
+            # up. Nothing was measured of the crossing, so the search records the cell and
+            # carries on; the arrival margin alone would score a robot that never set off as
+            # one of the deepest failures there are.
+            raise NoSampleError(
+                f"{config_dir}: none of {len(runs)} run(s) began to navigate and none passed, "
+                f"so there is no crossing to score. The runs' logs say what kept the stack from "
+                f"coming up.")
         if not durations:
-            # Every run of this cell recorded a pose track and no navigation, which
-            # is the campaign's recording and not an unlucky draw: NavMetrics measures the
-            # duration from the first behaviour-tree transition, so without the tree's log the
-            # time margin is silently missing from every cell and a crossing that ran out the
+            # A run passed, so it navigated, and the behaviour-tree log does not show it: that
+            # is the campaign's recording and not an unlucky draw. Without the log the time
+            # margin is silently missing from every cell and a crossing that ran out the
             # clock scores like a prompt one. The same refusal as a missing clearance, for the
             # same reason.
             raise ValueError(
-                f"{config_dir}: no run recorded a navigation duration, so the robustness margin "
-                f"cannot include the time term. NavMetrics takes the navigation's start from the "
-                f"behaviour-tree log: /behavior_tree_log recorded, and rosbags_nav2bt_to_csv and "
-                f"nav2_bt_tree listed in *search.postprocessing* before NavMetrics.")
+                f"{config_dir}: a run passed and none recorded a navigation duration, so the "
+                f"robustness margin cannot include the time term. NavMetrics takes the navigation's "
+                f"start from the behaviour-tree log: /behavior_tree_log recorded, and "
+                f"rosbags_nav2bt_to_csv and nav2_bt_tree listed in *search.postprocessing* before "
+                f"NavMetrics.")
 
         failures = sum(1 for r in runs if not read_test_result(r)['success'])
         return ExtractResult(
