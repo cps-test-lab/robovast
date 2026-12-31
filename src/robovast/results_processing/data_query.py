@@ -336,7 +336,7 @@ _TABLE_DESCRIPTIONS = {
         "START HERE for per-run and per-configuration questions. One row per run, joined: "
         "config_name, run_id, status, passed, duration_s, errors, failures, tests, "
         "start_time, failure_message, params_json, channels_json, objective, paramset_id, "
-        "batch, job_dir, sysinfo_json. Query unqualified: FROM run_view. Answers while the "
+        "batch, stage, job_dir, sysinfo_json. Query unqualified: FROM run_view. Answers while the "
         "campaign runs. "
         "ALWAYS filter with config_name, not run_id alone: run_id restarts at 0 in every "
         "configuration, so run_id alone matches one run per config and returns rows you "
@@ -359,6 +359,9 @@ _TABLE_DESCRIPTIONS = {
         "campaign, NULL on a store predating the batch table. It is a search's history over "
         "time: SELECT batch, COUNT(*), AVG(objective) FROM run_view GROUP BY 1 ORDER BY 1. "
         "Whether batch means anything is campaign.campaign.mode ('search' | 'batch'). "
+        "stage is the name of the search stage that proposed the configuration (a search "
+        "without stages has one, 'search'), NULL in batch mode; campaign.stage says what "
+        "each stage searched and selected. "
         "status='killed' marks a run whose job an operator stopped by hand (stop_job): it "
         "delivered no result and is NOT a trial failure, so exclude it from pass-rate "
         "statistics rather than counting it against the system under test — "
@@ -431,7 +434,11 @@ _TABLE_DESCRIPTIONS = {
         "the run. in_window=0 is this run's bring-up, verdict and teardown; it is not the trial "
         "boundary either -- a failing run's verdict is stamped ~1ms after the window closes, "
         "so 'WHERE in_window=1' drops it. For where the trial ended join "
-        "scenario_timestamps. A run with no rows had no locatable job artifacts."),
+        "scenario_timestamps. A run whose job held several runs (execution.runs_per_job) has "
+        "its own share: from its window's start up to the next run's start, its verdict "
+        "included, and no /rosout lines; after a crash the job's last finished run also "
+        "holds what the crashed run logged, with in_window=0. A run with no rows had no "
+        "locatable job artifacts, or shared its job and has no test.xml."),
     ("main", "postprocessing_steps"): (
         "How each of this campaign's tables was produced. One row per step: plugin, output, "
         "table_name (the table it became; NULL when the output is not a table), sources_json, "
@@ -440,7 +447,8 @@ _TABLE_DESCRIPTIONS = {
         "table_name='poses'. Use DISTINCT: a step is recorded once per run. A table with "
         "no row here was produced by a step that recorded no provenance."),
     ("campaign", "job"): (
-        "One row per execution job, which is one run, holding that job's host record. "
+        "One row per execution job holding that job's host record; a job is one run unless "
+        "execution.runs_per_job packed several into it, which then share the row. "
         "sysinfo_json is TEXT holding JSON: sysinfo_json::JSON ->> 'cpu_name', ->> "
         "'available_cpus', ->> 'platform'. ->> yields TEXT, so cast before comparing a number: "
         "CAST(sysinfo_json::JSON ->> 'available_cpus' AS DOUBLE). job_dir is campaign-relative. "
@@ -513,10 +521,24 @@ _TABLE_DESCRIPTIONS = {
         "-> 'scenario' ->> 'image' for "
         "a known path, but do NOT 'SELECT config_json' — it exceeds the per-cell limit and "
         "returns truncated. Use config_view to explore it."),
+    ("campaign", "stage"): (
+        "One row per stage of a search, in the file's order (idx); a search without stages has "
+        "one, named 'search'. over_json: the dimensions it searched; space_json: their domains "
+        "as searched (declared, or the region of the stage named in within); point_json: the "
+        "value it stood on for every other dimension. answer_json is the cell it selected "
+        "({rule, unit_id, values, objective}) and region_json the region it left ({rule, "
+        "cells, box}). outcome: not_run (the campaign ended before this stage), running, "
+        "done, condition (its answer or region found no cell, which ended the campaign: "
+        "answer_json/region_json then hold the rule and what it saw), stopped, error, "
+        "unproductive. stop_kind/stop_reason say what ended the stage; batches, evaluations "
+        "and runs what it spent. The cells of one stage: SELECT * FROM run_view WHERE "
+        "stage = 'name'."),
     ("campaign", "batch"): (
         "One row per search batch/iteration; idx is the iteration index — the "
-        "search history over time. You rarely need this table: run_view already "
-        "carries idx as its `batch` column, so no join is required. complete=1 once "
+        "search history over time, counted across the whole campaign. stage_id is the "
+        "campaign.stage that proposed it. You rarely need this table: run_view already "
+        "carries idx as its `batch` column and the stage's name as `stage`, so no join is "
+        "required. complete=1 once "
         "every unit of the batch is recorded; a batch without it is still running or was "
         "interrupted, so its units are not what it ended with."),
     ("campaign", "unit"): (
@@ -570,7 +592,9 @@ _TABLE_DESCRIPTIONS = {
         "stepped in-process has none of its own, so its processes are in the 'robovast' "
         "rows). timestamp is sim seconds and is empty outside the clock map's range (boot, "
         "bring-up, after /clock stops), so ORDER BY wall_ts — epoch seconds, what the "
-        "monitor stamped. in_window=0 is bring-up and teardown, not the trial. "
+        "monitor stamped. in_window=0 is bring-up and teardown, not the trial; a run that "
+        "shared its job with other runs has the ticks from its window's start up to the "
+        "next run's start. "
         "Load per container over time: SELECT container, wall_ts, SUM(cpu_percent) FROM "
         "resource_usage WHERE config_name=? AND run_id=? AND in_window=1 GROUP BY 1,2. "
         "shm_used_bytes/shm_total_bytes are the exception to the row grain: /dev/shm is ONE "
@@ -627,7 +651,9 @@ _DESCRIBE_NOTE = (
     "(batch is meaningful only when campaign.campaign.mode is 'search'); how a table "
     "was produced -> postprocessing_steps; what the campaign ran on -> campaign.campaign. "
     "Join the 'runs' table (param_* columns + status/duration) to any metric table "
-    "on (config_name, run_id). The campaign's record is the schema 'campaign'. "
+    "on (config_name, run_id). The campaign's record is the schema 'campaign'; a search's "
+    "trace -- the rows each batch's steps handed over and its extractor scored -- is the "
+    "schema 'search' (search.<table>, with batch, batch_id and step columns). "
     "A TABLE IS BUILT THE FIRST TIME A QUERY NAMES IT: 'built' says for how many of its "
     "runs it already is, and a query naming it builds the rest -- only the runs its WHERE "
     "restricts it to with config_name = / run_id = / IN (...), so narrow a first look at a "

@@ -101,6 +101,21 @@ def test_step_golden(from_version, to_version):
     assert step(_load(source)) == _load(golden)
 
 
+@pytest.mark.parametrize("source", sorted(_FIXTURES.glob("v*_to_v*.*.input.vast")),
+                         ids=lambda path: path.name)
+def test_step_golden_case(source):
+    """A step's branch the ladder's single chain does not reach, pinned by a golden of its own.
+
+    ``v5_to_v6.packed_base.input.vast`` against ``v5_to_v6.packed_base.expected.vast``: the
+    input is a file of the step's own version, so the chain's goldens stay untouched.
+    """
+    from_version = int(source.name.split("_to_v")[0][1:])
+    golden = source.with_name(source.name.replace(".input.vast", ".expected.vast"))
+    assert golden.exists(), f"missing {golden.name}, the golden of {source.name}"
+    step = ladder._MIGRATIONS[from_version - BASELINE_CONFIG_VERSION]
+    assert step(_load(source)) == _load(golden)
+
+
 def test_baseline_reaches_supported_and_validates():
     """The whole chain, end to end: the oldest config becomes a valid current one."""
     upgraded, applied = upgrade_config(_load(_FIXTURES / f"v{BASELINE_CONFIG_VERSION}.vast"))

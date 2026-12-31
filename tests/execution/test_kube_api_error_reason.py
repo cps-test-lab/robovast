@@ -24,6 +24,7 @@ import pytest
 from robovast.common.errors import ExecPathUnavailable, ExecTargetGone
 from robovast.execution.cluster_execution import kube_client, kube_exec_runner
 from robovast.execution.cluster_execution.kube_client import api_error_reason, exec_stream
+from robovast.service.container_exec import user_slot
 
 pytest.importorskip("kubernetes")
 
@@ -254,7 +255,7 @@ def test_starting_an_exec_pod_classifies_a_handshake_the_same_way(monkeypatch):
     """
     runner, spec = _runner_refusing_to_create(monkeypatch, _HANDSHAKE_REPR)
     with pytest.raises(ExecPathUnavailable) as raised:
-        runner.start_held(spec, 60)
+        runner.start_held(spec, 60, user_slot(("workspace", "w")))
     message = str(raised.value)
     assert "no command can run in a container" in message
     assert "never upgraded" in message, "the cause travels with the verdict"
@@ -267,7 +268,7 @@ def test_a_pod_that_could_not_be_created_for_another_reason_names_that_call(monk
     an exec stream that was never opened."""
     runner, spec = _runner_refusing_to_create(monkeypatch, "exceeded quota: pods")
     with pytest.raises(RuntimeError) as raised:
-        runner.start_held(spec, 60)
+        runner.start_held(spec, 60, user_slot(("workspace", "w")))
     assert not isinstance(raised.value, ExecPathUnavailable)
     assert "could not start exec pod" in str(raised.value)
 

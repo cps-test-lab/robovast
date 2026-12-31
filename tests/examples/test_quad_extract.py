@@ -30,6 +30,7 @@ import pathlib
 import pytest
 
 from robovast.search.extractor import NoSampleError
+from tests.examples.nav_search_fixtures import rows_of
 
 EXAMPLE = (pathlib.Path(__file__).resolve().parents[2]
            / "configs" / "examples" / "quadrotor_landing")
@@ -68,7 +69,8 @@ def _m(max_tilt, drift_dist, landing_speed, control_effort):
 
 
 def _extract(config_dir, **params):
-    return _extractor_cls()(**params).extract(config_dir)
+    return _extractor_cls()(**params).extract(
+        config_dir, rows_of(config_dir, "metrics.csv", "metrics"))
 
 
 def test_a_cell_with_no_result_produces_no_sample(tmp_path):
@@ -142,4 +144,4 @@ def test_a_run_without_metrics_is_left_out_and_reported(tmp_path, caplog):
 
     assert result.measures["max_tilt"] == 0.10            # scored over the one it had
     assert result.objectives["failure_rate"] == 0.0       # but both runs count here
-    assert "1 of 2 run(s) produced no 'metrics.csv'" in caplog.text
+    assert "1 of 2 run(s) produced no 'metrics' row" in caplog.text

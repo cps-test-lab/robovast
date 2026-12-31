@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  bagsLine,
   buildExportRequest,
   exportableTables,
   initialExportState,
+  runBagState,
   selectAllTables,
   toggleTable,
 } from './campaignExport'
@@ -42,7 +44,7 @@ describe('the request the dialog builds', () => {
   // exported too rather than the list frozen at the moment the dialog was opened.
   it('names no table while every table is checked', () => {
     expect(buildExportRequest(all)).toEqual(
-      { tables: null, format: 'parquet', bags: 'none', records: true })
+      { tables: null, format: 'parquet', bags: 'none', records: true, runs: null })
   })
 
   it('names the checked tables once one is unchecked', () => {
@@ -60,7 +62,14 @@ describe('the request the dialog builds', () => {
   it('carries the format, the bags and the records as set', () => {
     const state = { ...all, format: 'csv' as const, bags: 'sqlite3' as const, records: false }
     expect(buildExportRequest(state)).toEqual(
-      { tables: null, format: 'csv', bags: 'sqlite3', records: false })
+      { tables: null, format: 'csv', bags: 'sqlite3', records: false, runs: null })
+  })
+
+  // The run view's "Download bag": that run's whole bag, without the campaign's records and
+  // with no table beyond `runs`, which the service always writes.
+  it("asks for one run's whole bag and nothing else", () => {
+    expect(buildExportRequest(runBagState(['poses', 'run_log'], 'goal-1/0'))).toEqual(
+      { tables: [], format: 'parquet', bags: 'mcap', records: false, runs: ['goal-1/0'] })
   })
 
   it('does not change the state it reads', () => {
@@ -68,6 +77,21 @@ describe('the request the dialog builds', () => {
     toggleTable(all, 'poses')
     selectAllTables(all, false)
     expect([...all.selected]).toEqual(before)
+  })
+})
+
+describe('the line on the bags', () => {
+  it('is absent from an export that writes no whole bag', () => {
+    expect(bagsLine(null)).toBeNull()
+    expect(bagsLine(undefined)).toBeNull()
+  })
+
+  it('counts the runs written and the failed, and the stage until done', () => {
+    const bags = { runs: 1000, written: 37, failed: { 'a/0': 'x', 'b/0': 'y' }, incomplete: {},
+                   stage: 'rebuilding' }
+    expect(bagsLine(bags)).toBe('bags: 37/1000 runs written (2 failed), rebuilding')
+    expect(bagsLine({ ...bags, written: 998, stage: 'done' }))
+      .toBe('bags: 998/1000 runs written (2 failed)')
   })
 })
 

@@ -268,7 +268,10 @@ else
         local _t=0 _pid=""
         while [ ! -d "${RUN_OUTPUT_DIR}/rosbag2" ]; do
             [ -n "${_pid}" ] || _pid="$(cat /tmp/scenario_bag.pid 2>/dev/null)"
-            if [ -n "${_pid}" ] && ! kill -0 "${_pid}" 2>/dev/null; then
+            # Exited is gone or a zombie: under a PID 1 that reaps nothing an exited daemon
+            # stays a zombie, which kill -0 still answers for.
+            if [ -n "${_pid}" ] && { ! kill -0 "${_pid}" 2>/dev/null \
+                    || [ "$(sed 's/.*) //' "/proc/${_pid}/stat" 2>/dev/null | cut -d' ' -f1)" = Z ]; }; then
                 log "ERROR: The scenario recorder (PID=${_pid}) exited before it opened ${RUN_OUTPUT_DIR}/rosbag2; its output is above."
                 exit 1
             fi
@@ -280,7 +283,12 @@ else
         done
         log "Scenario recording -> ${RUN_OUTPUT_DIR}/rosbag2 (PID=$(cat /tmp/scenario_bag.pid 2>/dev/null))"
     }
-    if [ -z "${RUN_OUTPUT_DIR:-}" ]; then
+    if [ -z "${RUN_OUTPUT_DIR:-}" ] && [ "${OUTPUT_RESULT_PER_SCENARIO:-}" = "true" ]; then
+        # A campaign job that names no run directory holds several runs
+        # (execution.runs_per_job), one after another in this process: one recorder started
+        # here would put them all into one bag, so none is started.
+        log "No scenario recording: this job holds several runs (execution.runs_per_job), and the scenario bag is recorded only by a job of one run."
+    elif [ -z "${RUN_OUTPUT_DIR:-}" ]; then
         log "No scenario recording: no run directory (RUN_OUTPUT_DIR) outside a campaign job."
     elif ! command -v ros2 > /dev/null 2>&1; then
         log "No scenario recording: no ros2 in this image."
@@ -303,12 +311,53 @@ else
     if [ "${OUTPUT_RESULT_PER_SCENARIO}" = "true" ]; then
         PER_SCENARIO_PARAM="--output-result-per-scenario"
     fi
-    # Optional simulation backend (execution.simulation in the .vast). Required by
-    # scenarios using wait_for_simulation_end(); passed as --simulation <module:Class>.
+    # Optional simulation backend (execution.simulation in the .vast), set when
+    # scenario-execution steps the simulation itself; passed as --simulation, either
+    # `module:Class` or `path/file.py` with or without `:Class`.
     SIMULATION="${SIMULATION:-}"
     SIMULATION_PARAM=""
     if [ -n "${SIMULATION}" ]; then
         SIMULATION_PARAM="--simulation ${SIMULATION}"
+    fi
+    # A job of several runs (execution.runs_per_job; a campaign job naming no run directory)
+    # needs each run's results in that run's directory, the simulator's recording among
+    # them: scenario-execution hands reset() each scenario's directory as `output_dir`, and the
+    # simulation's reset() takes it. An image lacking either would put every run's recording
+    # into the job's directory, so the job fails here instead. The simulation is resolved by
+    # scenario-execution's own resolve_simulation_class (1.10.0), as the runner resolves it, and
+    # is not instantiated. A reference that does not resolve is reported as such, not as an
+    # image lacking the capability.
+    if [ -z "${RUN_OUTPUT_DIR:-}" ] && [ "${OUTPUT_RESULT_PER_SCENARIO:-}" = "true" ]; then
+        if ! reason=$(python3 -c '
+import inspect, sys
+try:
+    import scenario_execution.scenario_execution_base as runner
+except ImportError as error:
+    sys.exit(f"its scenario-execution does not import here ({type(error).__name__}: {error})")
+if "output_dir" not in getattr(runner, "RUNNER_RESET_ARGS", ()):
+    sys.exit("its scenario-execution does not hand reset() an output_dir")
+spec = sys.argv[1]
+if not spec:
+    sys.exit(0)
+try:
+    from scenario_execution import SimulationSpecError, resolve_simulation_class
+except ImportError:
+    sys.exit("its scenario-execution is older than 1.10.0, which resolves a simulation "
+             "without starting it")
+try:
+    cls = resolve_simulation_class(spec)
+except SimulationSpecError as error:
+    sys.exit(f"its simulation {spec} does not resolve here ({error})")
+try:
+    reset_params = inspect.signature(cls.reset).parameters
+except (AttributeError, TypeError, ValueError) as error:
+    sys.exit(f"its simulation {spec} has no reset() to inspect ({type(error).__name__}: {error})")
+if "output_dir" not in reset_params:
+    sys.exit(f"its simulation {spec} has a reset() that takes no output_dir")
+' "${SIMULATION}" 2>&1); then
+            log "ERROR: This job holds several runs (execution.runs_per_job), and cannot give each run its own directory: ${reason}. Fix that, or use runs_per_job: 1."
+            exit 1
+        fi
     fi
     # Behaviour tree status log: scenario_execution writes <output-dir>/behaviors.jsonl
     # itself, with or without ROS. Always on, and defaulted here as well, so a container

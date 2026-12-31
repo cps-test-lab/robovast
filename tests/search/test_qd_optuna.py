@@ -144,7 +144,7 @@ def test_file_extractor_via_evaluator(tmp_path):
     ext.write_text(
         "from robovast.search.extractor import Extractor, ExtractResult\n"
         "class E(Extractor):\n"
-        "    def extract(self, config_dir):\n"
+        "    def extract(self, config_dir, rows):\n"
         "        return ExtractResult(objectives={'obj': 0.7}, measures={'m': 0.4})\n")
     cfg = SearchConfig(
         strategy="random", search_space={"x": {"type": "float", "low": 0, "high": 1}},
@@ -156,7 +156,7 @@ def test_file_extractor_via_evaluator(tmp_path):
     (config_dir / "0").mkdir(parents=True)
     (config_dir / "0" / "test.xml").write_text(
         '<testsuite errors="0" failures="1" tests="1"><testcase name="t" time="1"/></testsuite>')
-    ev = Evaluator(cfg, vast_dir=str(tmp_path)).evaluate(config_dir, ParamSet(values={"x": 0.5}))
+    ev = Evaluator(cfg, vast_dir=str(tmp_path)).evaluate(config_dir, ParamSet(values={"x": 0.5}), {})
     assert ev.objectives == {"obj": 0.7} and ev.measures == {"m": 0.4} and ev.n_samples == 1
 
 

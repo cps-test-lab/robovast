@@ -56,3 +56,23 @@ def test_a_path_dependency_the_script_does_not_know_is_refused(tmp_path):
     result = _run(tmp_path)
     assert result.returncode == 1
     assert "robovast-new" in result.stderr
+
+
+def test_a_siblings_constraint_on_a_sibling_is_pinned_to_the_release(tmp_path):
+    """robovast-sim-roqsim imports a module of robovast-decode that only the release it ships
+    with carries: its released wheel requires exactly that release."""
+    shutil.copy(REPO / "src" / "robovast_sim_roqsim" / "pyproject.toml",
+                tmp_path / "pyproject.toml")
+    result = subprocess.run([sys.executable, str(SCRIPT), "--constraints", "2.1.0rc1"],
+                            cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert 'robovast-decode = "==2.1.0rc1"' in _dependencies((tmp_path / "pyproject.toml")
+                                                            .read_text())
+
+
+def test_constraints_without_a_sibling_constraint_are_refused(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.poetry.dependencies]\npython = ">=3.12"\n')
+    result = subprocess.run([sys.executable, str(SCRIPT), "--constraints", "2.1.0rc1"],
+                            cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 1 and "no sibling version constraint" in result.stderr

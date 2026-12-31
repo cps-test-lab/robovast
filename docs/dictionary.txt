@@ -34,6 +34,7 @@ bookkept
 boto
 boxplot
 bt
+btrfs
 buildable
 buildkit
 buildkitd
@@ -44,6 +45,7 @@ callables
 cancelled
 catalogue
 centroids
+certbot
 cgroup
 changelog
 checkable
@@ -270,6 +272,7 @@ parameterizable
 parameterization
 params
 Parzen
+PersistentVolume
 pid
 Pids
 piecewise
@@ -295,6 +298,7 @@ preprocess
 prewarm
 prewarmed
 prober
+provisioner
 proxying
 pullable
 pushdown
@@ -393,9 +397,11 @@ subclasses
 subcommand
 subdirectories
 subdirectory
+submodules
 subprocess
 substring
 subtree
+subvolume
 SUT
 sut
 symlink
@@ -509,3 +515,11 @@ glTF
 meshopt
 WebP
 letterboxed
+WebGL
+esbuild
+iOS
+maskable
+precache
+tooltips
+recogniser
+resync

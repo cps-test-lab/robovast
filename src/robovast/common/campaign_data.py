@@ -31,6 +31,7 @@ from typing import Any, Optional
 import yaml
 
 from robovast_decode.junit import read_test_result
+from robovast_decode.layout import SEARCH_TRACE
 
 
 def read_execution_metadata(campaign_dir: Path) -> dict[str, Any]:
@@ -1663,12 +1664,7 @@ def get_vast_configuration_info(
 
     # Discover config directories if not provided
     if config_dirs is None:
-        reserved = {"_config", "_execution", "_transient"}
-        config_dirs = [
-            d for d in campaign_dir.iterdir()
-            if d.is_dir() and d.name not in reserved and not d.name.startswith(".")
-        ]
-        config_dirs = sorted(config_dirs)
+        config_dirs = list_config_dirs(campaign_dir)
 
     # Default run directory discovery
     def default_list_runs(cfg_dir: Path) -> list[Path]:
@@ -1769,7 +1765,7 @@ def get_vast_configuration_info(
 PROBE_DIR = "_calibration"
 
 RESERVED_CAMPAIGN_DIRS = {"_config", "_execution", "_transient", "_jobs", "_control",
-                          PROBE_DIR}
+                          PROBE_DIR, SEARCH_TRACE}
 
 
 def list_config_dirs(campaign_dir: Path) -> list[Path]:

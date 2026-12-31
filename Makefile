@@ -165,6 +165,10 @@ refresh-build-pins: ## Re-resolve base-image digests and the dated apt archives 
 release-images-update-versions: ## Move the commits release-images bakes (roqsim, scenario-execution) onto their branch heads (asks first; WRITE=1 to skip the question)
 	@python3 tools/refresh_source_pins.py $(if $(WRITE),--write,--ask) $(foreach b,$(BRANCH),--branch $(b))
 
+.PHONY: renew-tls
+renew-tls: venv/.robovast_installed ## Renew the Let's Encrypt certificate a published service serves from a TLS secret (interactive, DNS-01; CONTEXT=, NAMESPACE=; CHECK=1 only reports it)
+	@. venv/bin/activate && python tools/renew_ingress_tls.py $(if $(CHECK),--check) $(if $(CONTEXT),--context $(CONTEXT)) $(if $(NAMESPACE),--namespace $(NAMESPACE))
+
 .PHONY: new-config-migration
 new-config-migration: ## Scaffold a .vast config migration step (see migrations/README.md)
 	@python3 tools/new_config_migration.py
@@ -423,10 +427,10 @@ publish-client: build-client
 # (tools/pin_released_siblings.py), so the rehearsal uploads the wheel the release will --
 # a path dependency reaches the metadata as a direct reference, which the index refuses.
 #
-# Order follows the dependency edges: client, sim-roqsim, decode and data (pinned by
-# robovast; data requires decode), then robovast, then nav and cluster (which require it)
-# -- each has to be on the index by the time the next one's install is resolved. It does NOT depend on `build`, which builds at
-# the tree's plain version; every manifest is restored on the way out, including on failure.
+# Order follows the dependency edges: client, decode, sim-roqsim and data (pinned by
+# robovast; sim-roqsim and data require decode), then robovast, then nav and cluster (which
+# require it) -- each has to be on the index by the time the next one's install is resolved.
+# It does NOT depend on `build`, which builds at the tree's plain version; every manifest is restored on the way out, including on failure.
 #
 # DRY_RUN=1 stamps and builds but uploads nothing -- the check for "what would this
 # publish, and do the manifests come back afterwards?" that costs no version.
@@ -437,7 +441,7 @@ publish-test: ui-stage
 	base=$$(poetry version -s); \
 	stamp=$$(python3 tools/next_testpypi_version.py "$$base" robovast robovast-client robovast-nav robovast-cluster robovast-sim-roqsim robovast-decode robovast-data); \
 	echo "Rehearsing the set as $$stamp; every pyproject.toml stays at $$base."; \
-	for spec in "robovast-client:src/robovast_client" "robovast-sim-roqsim:src/robovast_sim_roqsim" "robovast-decode:src/robovast_decode" "robovast-data:src/robovast_data" "robovast:." "robovast-nav:src/robovast_nav" "robovast-cluster:src/robovast_cluster"; do \
+	for spec in "robovast-client:src/robovast_client" "robovast-decode:src/robovast_decode" "robovast-sim-roqsim:src/robovast_sim_roqsim" "robovast-data:src/robovast_data" "robovast:." "robovast-nav:src/robovast_nav" "robovast-cluster:src/robovast_cluster"; do \
 		dist=$${spec%%:*}; dir=$${spec#*:}; \
 		echo "Publishing $$dist $$stamp to TestPyPI..."; \
 		( cd "$$dir" && \
@@ -445,6 +449,7 @@ publish-test: ui-stage
 			trap 'mv pyproject.toml.rehearsal pyproject.toml' EXIT && \
 			poetry version "$$stamp" >/dev/null && \
 			{ test "$$dist" != robovast || python3 tools/pin_released_siblings.py "$$stamp"; } && \
+			{ test "$$dist" != robovast-sim-roqsim || python3 ../../tools/pin_released_siblings.py --constraints "$$stamp"; } && \
 			poetry build && \
 			poetry publish --repository testpypi $(if $(DRY_RUN),--dry-run,) ); \
 	done

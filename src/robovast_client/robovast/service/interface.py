@@ -275,7 +275,10 @@ class ExecRequest(BaseModel):
     #: Omitted always means the bare image; a config is never inferred, not even when
     #: the project has exactly one.
     config_name: str = ""
-    keep_alive: bool = False         # hold the one container open for follow-up calls
+    #: Hold the container open for follow-up calls: the one container of this call's
+    #: source, which only a call naming the same source reaches. Without it the command
+    #: runs in a container of its own and leaves the source's held one alone.
+    keep_alive: bool = False
     #: Which container to run in: ``scenario`` (the default -- where the scenario runs,
     #: and the only container a campaign without a simulator has), ``simulation``,
     #: ``sut``, or an ad-hoc container's name. The names are the same ones a scenario's
@@ -300,10 +303,10 @@ class ExecRequest(BaseModel):
 
 
 class ExecContainerState(BaseModel):
-    """State of the single exec container, as of one call.
+    """State of one exec container, as of one call.
 
     Also embedded in :class:`ResourceUsage`, so a caller that finds the cluster full can
-    attribute the shortfall to its own held container instead of guessing.
+    attribute the shortfall to held containers instead of guessing.
     """
 
     kept: bool = False               # container left running for follow-up calls
@@ -482,6 +485,11 @@ class CampaignSummary(BaseModel):
     #: predate the field. Carried on the listing because it decides how results are *read*:
     #: only for a search is a configuration's batch a meaningful grouping.
     mode: str = ""
+    #: Where a search that ended before its last stage ended: ``{stage, idx, of, rule, reason,
+    #: not_run}`` (see :func:`robovast.common.store.read_stage_end`). ``None`` for a campaign that
+    #: ran every stage, is still running, or is not a search in stages. On the listing because a
+    #: finished phase alone would show such a campaign as one that ran its whole line.
+    ended_at_stage: Optional[dict] = None
     num_runs: int = 0
     num_passed: int = 0
     num_failed: int = 0
@@ -783,6 +791,34 @@ class BatchObjective(BaseModel):
     #: False while the batch is running, or when it was interrupted and not yet resumed: its
     #: counts are what it has recorded so far.
     complete: bool = False
+    #: The stage that proposed the batch; ``min``/``max``/``mean``/``best_so_far`` are of that
+    #: stage's objective, and ``best_so_far`` starts again with each stage.
+    stage: Optional[str] = None
+
+
+class StageObjective(BaseModel):
+    """One stage of a search, as its history shows it: what it searched, and how it ended.
+
+    ``outcome`` is ``not_run`` for a stage the campaign ended before, ``condition`` for the stage
+    whose answer or region found nothing to stand on (``stop_reason`` names the rule), else
+    ``running``, ``done``, ``stopped``, ``error`` or ``unproductive``. ``unavailable`` is
+    ``multi_objective`` for a stage with several objectives, whose batches have no scalar to
+    trend.
+    """
+
+    idx: int
+    name: str
+    over: list[str] = Field(default_factory=list)
+    objective_name: Optional[str] = None
+    direction: Optional[str] = None
+    outcome: str = "not_run"
+    stop_kind: Optional[str] = None
+    stop_reason: Optional[str] = None
+    #: The cell its answer selected: ``{rule, unit_id, values, objective}``.
+    answer: Optional[dict] = None
+    #: The region it left: ``{rule, cells, box}``.
+    region: Optional[dict] = None
+    unavailable: Optional[str] = None
 
 
 class SearchHistory(BaseModel):
@@ -792,14 +828,16 @@ class SearchHistory(BaseModel):
     cannot. Read from ``campaign.db`` through the record directory, so it is live during a run
     and still there for a finished campaign after a service restart.
 
+    A search runs in one or more stages, each with its own objective, so the trajectory is per
+    stage: ``stages`` lists them in the file's order and each batch names its stage. A search
+    without stages has one, named ``search``.
+
     ``unavailable`` is set instead of returning an empty ``batches`` list, because an empty list
-    reads as "measured, and there was nothing": ``batch_mode`` (not a search), ``multi_objective``
-    (more than one objective, so there is no scalar column to trend — the values are in
-    ``objectives_json``), ``no_store`` (nothing readable).
+    reads as "measured, and there was nothing": ``batch_mode`` (not a search), ``no_store``
+    (nothing readable). A stage with several objectives says so on its own entry.
     """
 
-    objective_name: Optional[str] = None
-    direction: Optional[str] = None
+    stages: list[StageObjective] = Field(default_factory=list)
     batches: list[BatchObjective] = Field(default_factory=list)
     unavailable: Optional[str] = None
 
@@ -920,11 +958,19 @@ class ExportRequest(BaseModel):
     tables: Optional[list[str]] = None
     #: How each table is written: one parquet file (zstd) or one CSV file per table.
     format: Literal["parquet", "csv"] = "parquet"
-    #: Which recordings ship. ``mcap`` copies each run's ``rosbag2/`` and ``roqsim_bag/``
-    #: and each job's ``logs/rosout_bag/`` as recorded; ``sqlite3`` rewrites each rosbag2
-    #: bag in rosbag2's sqlite3 storage for a ROS 2 install without the mcap plugin (roqsim's
-    #: recording is not a rosbag2 and is copied as mcap); ``none`` ships no recording.
-    bags: Literal["none", "mcap", "sqlite3"] = "none"
+    #: Which recordings ship. ``mcap`` ships each run's whole bag: what the run recorded live,
+    #: and where it left out what the simulator's own recording gives, that part written from
+    #: the recording and merged in, on the cluster, as the export builds (``bags`` in its
+    #: status). ``live`` ships each run's ``rosbag2/`` as recorded, nothing written. Both ship
+    #: each run's ``roqsim_bag/`` and each job's ``logs/rosout_bag/`` as recorded.
+    #: ``sqlite3`` is ``mcap`` with each rosbag2 bag rewritten in rosbag2's sqlite3 storage, for
+    #: a ROS 2 install without the mcap plugin (roqsim's recording is not a rosbag2 and is
+    #: copied as mcap). ``none`` ships no recording.
+    bags: Literal["none", "live", "mcap", "sqlite3"] = "none"
+    #: The runs whose recordings ship, as ``config/run`` (``goal-1/0``); ``None`` is every run.
+    #: The tables and records are the campaign's either way. A run the campaign does not have,
+    #: an empty list, and runs with ``bags`` ``none`` are refused before anything is built.
+    runs: Optional[list[str]] = None
     #: Whether the campaign's records ship: ``campaign.db``, ``_config/``, ``_execution/``,
     #: the metadata documents and every run's own files -- everything the archive carries
     #: except the recordings and the table cache.
@@ -939,6 +985,27 @@ class ExportRef(BaseModel):
     url: str
 
 
+class ExportBags(BaseModel):
+    """Where writing the runs' whole bags has got to, in an export that writes any.
+
+    Only the runs whose recording gives a part their live bag left out are written; the
+    others ship as recorded and are not counted here.
+    """
+
+    #: Runs whose bag is written from the recording and the live bag.
+    runs: int = 0
+    #: Of those, the ones whose whole bag is written.
+    written: int = 0
+    #: ``{config/run: why}`` of runs whose whole bag could not be written; each ships its live
+    #: bag as recorded.
+    failed: dict[str, str] = Field(default_factory=dict)
+    #: ``{config/run: what is missing}`` of runs whose bag is written without some topics, which
+    #: the simulator could not give from its recording.
+    incomplete: dict[str, str] = Field(default_factory=dict)
+    #: ``queued``, ``rebuilding`` or ``done``.
+    stage: str = ""
+
+
 class ExportStatus(BaseModel):
     """Where one export has got to (poll like an image build's :class:`ImageBuildStatus`)."""
 
@@ -950,6 +1017,8 @@ class ExportStatus(BaseModel):
     bytes: int = 0
     #: Rows written per table, filled as the tables are written.
     tables: dict[str, int] = Field(default_factory=dict)
+    #: The runs' whole bags, when the export writes any (``bags`` ``mcap`` or ``sqlite3``).
+    bags: Optional[ExportBags] = None
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
 
@@ -1427,15 +1496,14 @@ class ResourceUsage(BaseModel):
     #: and the meters are one measurement; the same sentence is what a refused call carries.
     #: Names amounts, **never a node or a path**.
     storage_refusal: Optional[str] = None
-    #: The held container-exec container, when one exists. A diagnostic container can
-    #: hold a ROS stack's worth of memory, and a caller told only "the cluster is full"
-    #: has no way to discover that its own container is the reason.
-    exec_container: Optional[ExecContainerState] = None
+    #: The containers ``exec_in_container`` holds for its callers, one per source, keyed by
+    #: slot. A diagnostic container can hold a ROS stack's worth of memory, and a caller
+    #: told only "the cluster is full" has no way to discover that held ones are the reason.
+    exec_containers: dict[str, ExecContainerState] = Field(default_factory=dict)
     #: The service's *query* containers, held for read-only introspection (see
-    #: ``ExecRequest.query``), keyed by slot. Reported for the same reason as the one
-    #: above and never folded into it: they are not the caller's, they are reaped on their
-    #: own schedule, and a service holding three of them while reporting one would read as
-    #: having capacity it does not have.
+    #: ``ExecRequest.query``), keyed by slot. Reported for the same reason as the ones
+    #: above and never folded into them: they are no caller's and are reaped on their own
+    #: schedule.
     query_containers: dict[str, ExecContainerState] = Field(default_factory=dict)
 
 
@@ -1798,6 +1866,40 @@ class OutputsIngested(BaseModel):
     #: Files whose delivered range did not start where the file ends here; the sender
     #: sends each of them whole next time.
     resync: list[str] = Field(default_factory=list)
+    #: Whole files that arrived and were already held byte for byte, so nothing of them
+    #: was written; and the bytes received of whole members that were not written -- all of
+    #: a held one, the agreeing start of one extended in place.
+    held_files: int = 0
+    held_bytes: int = 0
+
+
+class HeldFile(BaseModel):
+    """A file a sender is about to deliver: its path in the tree and its size."""
+
+    path: str
+    size: int = Field(ge=0)
+
+
+class HeldQuery(BaseModel):
+    """What a sender asks before it delivers: which of these the tree already holds."""
+
+    files: list[HeldFile] = Field(default_factory=list)
+
+
+class HeldCopy(BaseModel):
+    """What the tree holds of one asked-about file: its copy's size and SHA-256."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+class Held(BaseModel):
+    """The answer to a :class:`HeldQuery`: one entry per file whose copy is a regular file
+    no longer than the sender's. A file not named is held by no answer, and is sent
+    whole."""
+
+    files: list[HeldCopy] = Field(default_factory=list)
 
 
 class ImportCampaignRequest(BaseModel):
@@ -1982,6 +2084,13 @@ class ValidationReport(BaseModel):
     configs: int = 0
     runs_per_config: int = 0
     total_trials: int = 0
+    #: The jobs the trials are dispatched as: one per trial, unless ``execution.runs_per_job``
+    #: packs runs into one.
+    jobs: int = 0
+    #: One sentence per pod group when ``execution.runs_per_job`` packs: which configurations
+    #: share a pod, and why one keeps its own. Empty at one run per job. Every client shows
+    #: these lines as they are, so the three surfaces say the same thing.
+    pods: list[str] = Field(default_factory=list)
 
 
 class RetriggerAxis(BaseModel):
@@ -2103,14 +2212,26 @@ class PreviewResponse(BaseModel):
     the background (``progress`` then counts its steps once the first is counted), ``ready``
     once every other field holds, and ``failed`` when the expansion raised, with ``error``
     saying why; the counts and ``configurations`` are empty in every state but ``ready``.
+    ``stage`` says what a ``composing`` preview waits on before it can compose: the build of
+    the image the campaign's simulator runs in, which the preview builds when it is not built
+    yet. ``search`` marks a search ``.vast``, whose configurations are one sample of what it
+    draws while it runs: their names are not ones a config filter can select.
     """
 
     state: Literal["composing", "ready", "failed"] = "ready"
     progress: Optional[StepProgress] = None
+    stage: str = ""
     error: str = ""
     configs: int = 0
     runs_per_config: int = 0
     total_trials: int = 0
+    #: The jobs the trials are dispatched as: one per trial, unless ``execution.runs_per_job``
+    #: packs runs into one.
+    jobs: int = 0
+    #: One sentence per pod group when ``execution.runs_per_job`` packs: which configurations
+    #: share a pod, and why one keeps its own. Empty at one run per job. Every client shows
+    #: these lines as they are, so the three surfaces say the same thing.
+    pods: list[str] = Field(default_factory=list)
     configurations: list[PreviewConfiguration] = Field(default_factory=list)
     truncated: bool = False
     #: Auxiliary containers this expansion actually ran — a variation's helper image, by
@@ -2118,6 +2239,7 @@ class PreviewResponse(BaseModel):
     #: generator to produce what it varies, and then the answer cost a container. Empty is
     #: the common case, and means nothing but this process expanded the file.
     aux_containers: list[str] = Field(default_factory=list)
+    search: bool = False
     #: The Config tab's third column, from ``visualization.config.panels`` of the same file —
     #: flattened, with a Module-Federation ``remote`` attached to a package-provided panel.
     config_panels: list[dict] = Field(default_factory=list)
@@ -3605,8 +3727,8 @@ class RobovastInterface(ABC):
         """Yield the campaign as a ``tar.gz``, in chunks, for ``GET .../archive``.
 
         What comes out is the campaign as this service holds it: its records, what
-        postprocessing derived from them, and its built tables (``.cache/MANIFEST.json`` and
-        ``.cache/tables``), so it opens in a notebook without building anything. *raw* is
+        postprocessing derived from them, and its built tables (the ``.cache/`` catalog and
+        its table files), so it opens in a notebook without building anything. *raw* is
         the records alone: no table cache and nothing postprocessing recorded producing, so
         an import postprocesses it afresh. Streamed, never buffered: the tree is tarred
         into the response as it is read.
@@ -3669,6 +3791,17 @@ class RobovastInterface(ABC):
         """
 
     @abstractmethod
+    def campaign_outputs_held(self, campaign_id: str, query: HeldQuery) -> Held:
+        """What the campaign already holds of the files a pod is about to deliver.
+
+        For each file of *query* whose copy is a regular file no longer than the sender's,
+        the copy's size and the SHA-256 of its bytes, read from the copy now; the sender
+        sends nothing of a file it holds whole and only the rest of one it holds a prefix
+        of. A file it may not write, and one whose copy could not be read, is left out, so
+        it is sent whole. ``KeyError`` for a campaign that is not here.
+        """
+
+    @abstractmethod
     def staged_tar_stream(self, slot: str, path: str = ""):
         """Yield a staged slot -- or *path* within it -- as a ``tar.gz``.
 
@@ -3679,6 +3812,10 @@ class RobovastInterface(ABC):
     @abstractmethod
     def ingest_staged(self, slot: str, stream) -> OutputsIngested:
         """Extract a tar *stream* into the staged slot *slot*, creating it."""
+
+    @abstractmethod
+    def staged_held(self, slot: str, query: HeldQuery) -> Held:
+        """:meth:`campaign_outputs_held` for the staged slot *slot*."""
 
     @abstractmethod
     def export_tar_stream(self, campaign_id: str, export_id: str):
@@ -3840,18 +3977,24 @@ class RobovastInterface(ABC):
         question against a copy, at no cost to the campaign. Reach for the live job when a fault
         does not reproduce here, which is itself the finding.
 
-        At most one exec container exists at a time (see :class:`ExecContainerState`);
-        ``keep_alive=False`` also stops a held one. Raises ``ValueError`` when the
-        request names no source, names both, names an unknown ``config_name``, or asks
-        for an empty command with no config staged.
+        ``keep_alive`` holds one container per source -- the workspace, campaign or image
+        family the request names -- and only a call naming that source reaches it;
+        ``keep_alive=False`` runs in a container of its own and leaves the held one alone.
+        Raises ``ValueError`` when the request names no source, names more than one, names
+        an unknown ``config_name``, or asks for an empty command with no config staged, and
+        :class:`~robovast.common.errors.ExecContainersFull` when callers already have as
+        many exec containers as the service allows.
         """
 
     @abstractmethod
-    def stop_exec_container(self) -> ExecStopResult:
-        """Stop the held exec container, if there is one.
+    def stop_exec_container(self, workspace_id: str = "", campaign_id: str = "",
+                            image_family: str = "") -> ExecStopResult:
+        """Stop the exec container held for one source, if there is one.
 
-        Idempotent: with nothing held this reports ``stopped=False`` rather than
-        failing. Never touches a campaign's container.
+        Exactly one of *workspace_id*, *campaign_id* or *image_family* names it, as the
+        :class:`ExecRequest` that held it did; ``ValueError`` otherwise. Containers held for
+        other sources are not touched. Idempotent: with nothing held this reports
+        ``stopped=False`` rather than failing. Never touches a campaign's container.
         """
 
     @abstractmethod
@@ -3964,6 +4107,15 @@ class RobovastInterface(ABC):
         Both containers are held, so a repeat validation of the same project pays an exec
         rather than a container start. Pass ``False`` while iterating on YAML to keep the
         call sub-second.
+
+        A simulator whose container adds packages runs in the image the campaign builds, and
+        is asked there. An image not built yet is started building, as :meth:`start_campaign`
+        builds it, or its running build joined, once the checks that need no image pass --
+        whatever ``check_world`` says, since composing the file asks the simulator too -- and
+        the call does not wait for it: the simulator's checks are ``unchecked`` problems naming
+        the build and how to follow its log, and a validation once it is built answers them.
+        A build that cannot start (no registry, the storage reserve) is the reason they name,
+        beside every other check's problems.
         """
 
     @abstractmethod
@@ -3976,13 +4128,23 @@ class RobovastInterface(ABC):
         nothing is executed or written. ``path`` selects which ``.vast`` (empty =
         the sole one); ``max_configs`` caps the returned list.
 
+        A simulator whose container adds packages runs in the image the campaign builds, and
+        is asked there: an image not built yet is built first, the same content-addressed
+        build :meth:`start_campaign` runs and then reuses, and a failed build fails the
+        preview with the build's id. First come the checks :meth:`validate_project` runs before
+        it composes, which need no container: a file with a problem of its own fails the
+        preview at once with those problems, one line each as validation words them, and
+        starts no build.
+
         With ``wait=False`` the call never waits on the expansion: the first call starts
-        it in the background and answers at once in state ``composing``; the caller polls
-        the same call until it is ``ready`` or ``failed``. A landed answer is served until
-        the ``.vast`` changes, and the next call after that composes again. That is how the
-        launcher learns the names its filter selects from without blocking on a helper
-        container. A search ``.vast`` draws its configurations while it runs, so it is
-        refused in that mode (``ValueError``); waiting for it previews a sample as before.
+        it in the background and answers at once in state ``composing``, with ``stage``
+        saying so while it builds; the caller polls the same call until it is ``ready`` or
+        ``failed``. A landed answer is given once, and the call after it composes again,
+        through the composition cache; one of a ``.vast`` edited since is not given. That is
+        how the launcher learns the names its filter selects from without blocking on a
+        helper container, and how the CLI and the MCP tool wait while saying what they wait
+        on. A search ``.vast`` previews a sample of what it draws, marked ``search``, in
+        either mode.
         """
 
     @abstractmethod
@@ -4036,8 +4198,9 @@ class RobovastInterface(ABC):
     ) -> DataQueryResult:
         """Run a read-only ``SELECT`` over a campaign's data.
 
-        The campaign record is reachable in the same query as schema ``campaign``. The
-        query sees **only** *campaign_id*'s files, so ``WHERE campaign_id = ...`` is never
+        The campaign record is reachable in the same query as schema ``campaign``, and a
+        search's trace -- what each batch's steps handed over and its extractor scored -- as
+        schema ``search``. The query sees **only** *campaign_id*'s files, so ``WHERE campaign_id = ...`` is never
         needed to keep another campaign's rows out.
 
         A query may span campaigns by naming them in *campaigns*. Deliberate rather than

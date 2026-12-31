@@ -43,8 +43,8 @@ import yaml
 from robovast_decode import DATA_CONTRACT
 from robovast_decode.layout import STORE
 from robovast_decode.runs import RUNS_TABLE
-from robovast_decode.tables import (cache_root, campaign_table_path, manifest_lock, read_manifest,
-                                    record_campaign_table, write_manifest)
+from robovast_decode.tables import (cache_root, campaign_table_path, commit_segment, generation,
+                                    manifest_lock, read_manifest, record_campaign_table)
 
 from . import bulk
 from .bulk import Frame, PointCloud
@@ -112,8 +112,9 @@ def _exported_campaign(export_dir: str) -> str:
             f"{export_dir} is an export without the campaign's records (made with "
             f"--no-records); nothing can be read from it without {export['campaign_id']}/{STORE}")
     with manifest_lock(campaign_dir):
+        since = generation(campaign_dir)
         manifest = read_manifest(campaign_dir)
-        changed = False
+        segment = {"schemas": {}, "tables": {}}
         for table, entry in export.get("tables", {}).items():
             if table == RUNS_TABLE or "campaign" in manifest["tables"].get(table, {}):
                 continue
@@ -130,13 +131,11 @@ def _exported_campaign(export_dir: str) -> str:
                     shutil.copy2(source, target)
             held = pq.read_table(target, columns=["config_name", "run_id"])
             record_campaign_table(
-                manifest, table, files=[rel], rows=int(entry.get("rows", 0)),
+                segment, table, files=[rel], rows=int(entry.get("rows", 0)),
                 schema=pq.read_schema(target),
                 sources={f"export:{export.get('export_id', '')}": int(entry.get("rows", 0))},
                 runs=held.group_by(["config_name", "run_id"]).aggregate([]).num_rows)
-            changed = True
-        if changed:
-            write_manifest(campaign_dir, manifest)
+        commit_segment(campaign_dir, segment, since)
     return campaign_dir
 
 
@@ -339,12 +338,12 @@ class Data(Reader):
         run's recording, whatever the span; a copy of the campaign without the recording
         (an export made without ``--bags``) says so rather than answering.
         """
-        return bulk.frames(self._recording(config, run), topic, start, end, every)
+        return bulk.frames(self._recording(config, run, topic), topic, start, end, every)
 
     def frame(self, config: str, run: int, topic: str, t: Optional[float] = None) -> Frame:
         """The frame of *topic* at or before *t* seconds (the first when none is; the last
         for ``None``)."""
-        return bulk.frame(self._recording(config, run), topic, t)
+        return bulk.frame(self._recording(config, run, topic), topic, t)
 
     def pointclouds(self, config: str, run: int, topic: str, start: Optional[float] = None,
                     end: Optional[float] = None, every: Optional[float] = None,
@@ -352,18 +351,28 @@ class Data(Reader):
         """Every point cloud of *topic* of run *config*/*run*, in order, one at a time: one
         array per field, and ``xyz`` stacked. *keep_nan* keeps the points a cloud spells "no
         return" with."""
-        return bulk.pointclouds(self._recording(config, run), topic, start, end, every,
+        return bulk.pointclouds(self._recording(config, run, topic), topic, start, end, every,
                                 keep_nan)
 
     def pointcloud(self, config: str, run: int, topic: str, t: Optional[float] = None,
                    keep_nan: bool = False) -> PointCloud:
         """The cloud of *topic* at or before *t* seconds (the first when none is; the last
         for ``None``)."""
-        return bulk.pointcloud(self._recording(config, run), topic, t, keep_nan)
+        return bulk.pointcloud(self._recording(config, run, topic), topic, t, keep_nan)
 
-    def _recording(self, config: str, run: int) -> str:
-        return bulk.run_recording(self._one_campaign("frames() and pointclouds()"), config,
-                                  int(run))
+    def _recording(self, config: str, run: int, topic: str) -> str:
+        """The run's recording; ``KeyError`` saying how to get the run's whole bag when its
+        live bag left *topic* out."""
+        from robovast_decode.build import recorded_topics  # pylint: disable=import-outside-toplevel
+        from robovast_decode.recording_topics import \
+            left_out_note  # pylint: disable=import-outside-toplevel
+        campaign_dir = self._one_campaign("frames() and pointclouds()")
+        bag_dir = bulk.run_recording(campaign_dir, config, int(run))
+        note = left_out_note(campaign_dir, config, f"{config}/{int(run)}", topic,
+                             recorded_topics(bag_dir))
+        if note:
+            raise KeyError(note)
+        return bag_dir
 
     def _one_campaign(self, what: str) -> str:
         campaigns = {s.campaign_dir for s in self.scopes}

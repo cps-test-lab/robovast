@@ -41,10 +41,10 @@ class _Recorder:
         self.calls["exec_in_container"] = request
         raise AssertionError("stop here: the request was built, which is what we assert")
 
-    # -- used by `vast exec stop-container`. No parameter, matching the interface: a
-    # fake that accepts more than the real transport hides a stale call site.
-    def stop_exec_container(self):
-        self.calls["stop_exec_container"] = True
+    # -- used by `vast container stop`. The interface's parameters and no more: a fake that
+    # accepts more than the real transport hides a stale call site.
+    def stop_exec_container(self, workspace_id="", campaign_id="", image_family=""):
+        self.calls["stop_exec_container"] = (workspace_id, campaign_id, image_family)
         raise AssertionError("stop here: the request was built, which is what we assert")
 
 
@@ -82,6 +82,6 @@ def test_exec_command_carries_no_backend_selector(recorder):
 
 
 def test_stop_container_takes_no_backend_selector(recorder):
-    CliRunner().invoke(container_cli.container, ["stop"])
-    assert recorder.calls.get("stop_exec_container"), (
+    CliRunner().invoke(container_cli.container, ["stop", "--campaign", "c-1"])
+    assert recorder.calls.get("stop_exec_container") == ("", "c-1", ""), (
         "never reached the client -- or was called with an argument it does not take")
