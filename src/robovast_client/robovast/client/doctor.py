@@ -48,7 +48,7 @@ if TYPE_CHECKING:  # the handshake type, for readers and type checkers only -- t
     # imports below stay local, so a client-only install never pays for robovast.service.
     from robovast.service.interface import VersionInfo
 
-#: Python this codebase requires (``pyproject.toml``: ``>=3.12,<3.14``).
+#: Python this codebase requires (``pyproject.toml``: ``>=3.12,<3.15``).
 MIN_PYTHON = (3, 12)
 
 #: The entry-point group other distributions contribute their checks through.
