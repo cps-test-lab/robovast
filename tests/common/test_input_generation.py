@@ -398,6 +398,45 @@ def test_mount_at_naming_no_declared_input_is_a_loud_typo(tmp_path):
         run_input_generators(str(tmp_path), entries)
 
 
+def test_a_mount_at_typo_is_reported_before_a_container_runner_is_made(tmp_path):
+    """A backend that cannot make a runner must not hide the mistake in the ``.vast``."""
+    (tmp_path / "world.yaml").write_text("x: 1\n")
+    entries = [{"shell": {"out": "files/scene", "inputs": ["world.yaml"],
+                          "mount_at": {"worlds.yaml": "/config"},
+                          "command": "true", "image": "example/img:1"}}]
+
+    def no_runner(spec):
+        raise RuntimeError("no container runner on this backend")
+
+    with pytest.raises(CampaignConfigError, match="not one of its 'inputs'"):
+        run_input_generators(str(tmp_path), entries, container_runner_factory=no_runner)
+
+
+@pytest.mark.parametrize("params, said", [
+    ({"inputs": ["world.yaml"], "mount_at": ["world.yaml"]}, "'mount_at' must map"),
+    ({"inputs": ["world.yaml"], "mount_at": "/config"}, "'mount_at' must map"),
+    ({"inputs": "world.yaml"}, "'inputs' must be a list"),
+    ({"inputs": 5}, "'inputs' must be a list"),
+])
+def test_a_parameter_of_another_shape_is_refused_by_name(tmp_path, params, said):
+    (tmp_path / "world.yaml").write_text("x: 1\n")
+    entries = [{"shell": {"out": "files/scene", "command": "true", **params}}]
+
+    with pytest.raises(CampaignConfigError, match=said):
+        run_input_generators(str(tmp_path), entries)
+
+
+def test_a_mount_at_typo_is_reported_where_no_container_is_asked(tmp_path):
+    """A composition that only reports skips a container's generator, not its mistakes."""
+    (tmp_path / "world.yaml").write_text("x: 1\n")
+    entries = [{"shell": {"out": "files/scene", "inputs": ["world.yaml"],
+                          "mount_at": {"worlds.yaml": "/config"},
+                          "command": "true", "image": "example/img:1"}}]
+
+    with pytest.raises(CampaignConfigError, match="not one of its 'inputs'"):
+        run_input_generators(str(tmp_path), entries, container_queries=False)
+
+
 def test_a_failed_command_carries_its_output_into_the_error(tmp_path):
     """`CalledProcessError` renders as "returned non-zero exit status 1" and nothing else.
 

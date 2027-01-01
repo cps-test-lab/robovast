@@ -110,6 +110,15 @@ class BaseInputGenerator:
         self.progress_update = logger.info
 
     @classmethod
+    def check_parameters(cls, parameters):
+        """Refuse a parameter dict this generator cannot run, before anything is arranged for it.
+
+        Called before the auxiliary container is made, so a mistake in the ``.vast`` is
+        reported as that mistake and not as whatever the infrastructure said when it was
+        asked for a container the entry would never have used.
+        """
+
+    @classmethod
     def get_required_container(cls, parameters):
         """Auxiliary container this generator needs, or ``None`` to run in-process.
 
@@ -393,6 +402,7 @@ def run_input_generators(vast_dir, entries, progress_update_callback=None,
         claimed[out] = index
 
         generator_cls = resolve_input_generator(name, vast_dir, plugins)
+        generator_cls.check_parameters(params)
         if not container_queries and generator_cls.get_required_container(params) is not None:
             # Recorded rather than dropped: what it would have written is missing from this
             # composition, and a caller that cannot see which entry went unrun would report
@@ -716,6 +726,31 @@ def _resolve_command(name):
         f"'command', or add 'image:' so the command runs in a container that has it.")
 
 
+def _mount_targets(inputs, mount_at) -> dict:
+    """``mount_at`` as ``{index of the declared input: target path}``.
+
+    An entry naming no declared input is a typo that would otherwise leave the tree
+    unmounted and fail inside the tool, so it is refused here, by name. So is either
+    parameter of another shape.
+    """
+    if not isinstance(inputs, (list, tuple, type(None))):
+        raise CampaignConfigError(
+            f"shell generator 'inputs' must be a list of paths, got {inputs!r}.")
+    if not isinstance(mount_at, (dict, type(None))):
+        raise CampaignConfigError(
+            f"shell generator 'mount_at' must map a declared input to its path in the "
+            f"container, got {mount_at!r}.")
+    declared_inputs = list(inputs or [])
+    targets = {}
+    for declared, target in (mount_at or {}).items():
+        if declared not in declared_inputs:
+            raise CampaignConfigError(
+                f"shell generator 'mount_at' names {declared!r}, which is not one "
+                f"of its 'inputs' ({declared_inputs}).")
+        targets[declared_inputs.index(declared)] = target
+    return targets
+
+
 class Shell(BaseInputGenerator):
     """Run a shell command that writes a campaign input — the generic escape hatch.
 
@@ -752,6 +787,10 @@ class Shell(BaseInputGenerator):
     FORMAT_VERSION = 1
 
     @classmethod
+    def check_parameters(cls, parameters):
+        _mount_targets(parameters.get("inputs"), parameters.get("mount_at"))
+
+    @classmethod
     def get_required_container(cls, parameters):
         image = (parameters or {}).get("image")
         if not image:
@@ -782,16 +821,9 @@ class Shell(BaseInputGenerator):
 
         if self.container_runner is not None:
             # `mount_at` is declared against the *input* as written; map it onto the
-            # resolved path the stager keys on. An entry naming no declared input is a
-            # typo that would otherwise leave the tree unmounted and fail inside the tool.
-            declared_inputs = list(inputs or [])
-            mounts = {}
-            for declared, target in (mount_at or {}).items():
-                if declared not in declared_inputs:
-                    raise CampaignConfigError(
-                        f"shell generator 'mount_at' names {declared!r}, which is not one "
-                        f"of its 'inputs' ({declared_inputs}).")
-                mounts[resolved[declared_inputs.index(declared)]] = target
+            # resolved path the stager keys on.
+            mounts = {resolved[index]: target
+                      for index, target in _mount_targets(inputs, mount_at).items()}
             container_out, container_inputs = stage_for_container(
                 self.container_runner, out_dir, resolved, mount_at=mounts)
             argv = [part.format(out=container_out, inputs=container_inputs)
