@@ -1216,8 +1216,8 @@ maintained to reproduce what a build already does.
 **Views carry the joins, so a caller cannot omit one.** ``run_view`` (one row per run:
 config, status, duration, params, search round, host record, plus one run-less row per unit
 that produced no run) and ``config_view`` (the ``.vast`` as one row per key) are queried
-unqualified, beside ``container_failure_view``, ``run_validity_view`` and
-``pose_track_view`` (:mod:`robovast_data.views`, :mod:`robovast_data.record`). They exist
+unqualified, beside ``container_failure_view``, ``run_validity_view``,
+``pose_track_view`` and ``run_rtf_view`` (:mod:`robovast_data.views`, :mod:`robovast_data.record`). They exist
 because a forgotten join does not raise — ``run_id`` is unique only *within* a
 configuration, so a query filtering on ``run_id`` alone silently returns rows from every
 configuration and averages across them. Making the join part of the schema removes that
