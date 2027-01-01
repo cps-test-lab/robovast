@@ -1106,6 +1106,13 @@ artifact.
         FORMAT_VERSION = 1
 
         @classmethod
+        def check_parameters(cls, parameters):
+            """Optional: refuse a parameter that cannot be right with ``CampaignConfigError``.
+
+            Called before a container is asked for, and also where none is.
+            """
+
+        @classmethod
         def get_required_container(cls, parameters):
             """Optional: an aux image, when the tool is not installed alongside RoboVAST.
 
