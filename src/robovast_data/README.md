@@ -75,8 +75,8 @@ the campaign on disk.
 - every table;
 - `runs`;
 - the campaign's record under the `campaign` schema (`campaign.run`, `campaign.unit`, ...);
-- the views `run_view`, `config_view`, `container_failure_view`, `run_validity_view` and
-  `pose_track_view`.
+- the views `run_view`, `config_view`, `container_failure_view`, `run_validity_view`,
+  `pose_track_view` and `run_rtf_view`.
 
 **What a query builds.** A query builds only the runs its `WHERE` clause restricts a table to,
 when it does so with `config_name = ...` or `run_id IN (...)`. Otherwise it builds every run in
