@@ -37,4 +37,5 @@ except PackageNotFoundError:  # a source tree that was never installed
 #: 4: campaign.node has calibration_json.
 #: 5: ground_truth_poses.
 #: 6: campaign.stage; campaign.batch has stage_id; run_view has stage.
-DATA_CONTRACT = 6
+#: 7: run_rtf_view, the realtime factor per simulated second.
+DATA_CONTRACT = 7
